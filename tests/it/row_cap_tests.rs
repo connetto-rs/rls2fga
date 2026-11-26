@@ -1296,10 +1296,7 @@ fn a_pair_membership_kept_while_a_setting_is_unset_gates_its_pairs() {
 /// decide the setting, is refused naming why.
 #[test]
 fn a_pair_arm_kept_while_a_setting_reads_bare_is_refused() {
-    let schema = FOUNDED_PAIRS.replace(
-        "(SELECT authz.acting_installation_id()) IS NULL",
-        "current_setting('app.installation_id', true)::uuid IS NULL",
-    );
+    let schema = bare_founded_pairs();
     let using = using_of(&schema, FOUNDED_HELPERS, "organization_notes_founded");
     assert_eq!(using.confidence, ConfidenceLevel::D, "{:?}", using.pattern);
     let reason = "declared helper 'authz.founded_organizations' keeps an arm's rows only where \
@@ -1657,51 +1654,32 @@ fn a_walk_over_pairs_keyed_by_two_columns_translates() {
 /// subtracts those pairs from each edge it follows.
 #[test]
 fn a_walk_over_pairs_skipping_excluded_parents_subtracts_them_from_each_edge() {
-    let schema = format!(
-        "{}
-         CREATE TABLE team_seals (team_namespace_id UUID NOT NULL, team_id UUID NOT NULL,
-           PRIMARY KEY (team_namespace_id, team_id));
-         GRANT SELECT ON team_seals TO authz_owner;
-         CREATE FUNCTION authz.sealed_teams() RETURNS TABLE (namespace_id UUID, id UUID)
-         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-           SELECT seal.team_namespace_id, seal.team_id FROM public.team_seals seal
-         $$;
-         ALTER FUNCTION authz.sealed_teams() OWNER TO authz_owner;",
-        pair_walk(&format!(
-            "{PAIR_WALK_UP}
-    WHERE NOT ((parent.parent_namespace_id, parent.parent_id)
-      IN (SELECT * FROM authz.sealed_teams()))"
-        )),
-    );
-    let mut helpers = PAIR_WALK_HELPERS.to_vec();
-    helpers.push("authz.sealed_teams");
-    let translator =
-        TranslatorBuilder::new(deployment([typed_caller("app.user_id", DataType::Uuid)]))
-            .with_min_confidence(ConfidenceLevel::B)
-            .with_declared_helpers(helpers)
-            .build();
-    let using = translator
-        .classify(&db_of(&schema))
-        .into_iter()
-        .find(|classified| classified.name() == "grantees_select")
-        .expect("grantees_select should classify")
-        .using_classification()
-        .expect("grantees_select USING should classify")
-        .clone();
-    assert_eq!(using.confidence, ConfidenceLevel::A, "{:?}", using.pattern);
-    let dsl = translator
-        .translate(&db_of(&schema))
-        .expect("the schema plans")
-        .outputs()
-        .expect("the schema translates")
-        .model()
-        .clone();
-    assert!(
-        relation_definitions(&dsl, "team_parents")
-            .iter()
-            .any(|(_, definition)| definition.contains("but not sealed_teams from ")),
-        "{dsl}"
-    );
+    for case in [excluded_parent_case(false), excluded_parent_case(true)] {
+        let database = case.source().expect("schema should parse");
+        let translator = case.translator;
+        let using = translator
+            .classify(&database)
+            .into_iter()
+            .find(|classified| classified.name() == "grantees_select")
+            .expect("grantees_select should classify")
+            .using_classification()
+            .expect("grantees_select USING should classify")
+            .clone();
+        assert_eq!(using.confidence, ConfidenceLevel::A, "{:?}", using.pattern);
+        let dsl = translator
+            .translate(&database)
+            .expect("the schema plans")
+            .outputs()
+            .expect("the schema translates")
+            .model()
+            .clone();
+        assert!(
+            relation_definitions(&dsl, "team_parents")
+                .iter()
+                .any(|(_, definition)| definition.contains("but not sealed_teams from ")),
+            "{dsl}"
+        );
+    }
 }
 
 /// A pair exclusion over a walk is read where every column the walk returns is `NOT NULL`,
@@ -1709,12 +1687,7 @@ fn a_walk_over_pairs_skipping_excluded_parents_subtracts_them_from_each_edge() {
 #[test]
 fn a_pair_exclusion_over_a_walk_needs_its_returned_columns_non_null() {
     let excluding = |schema: &str| {
-        let schema = format!(
-            "{schema}ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY grants_unreached ON grants AS RESTRICTIVE FOR SELECT
-               USING (NOT ((grantee_namespace_id, grantee_id)
-                 IN (SELECT * FROM authz.caller_grantees())));"
-        );
+        let schema = excluding_walk(schema);
         pair_walk_translator()
             .classify(&db_of(&schema))
             .into_iter()
@@ -1744,22 +1717,7 @@ fn a_pair_exclusion_over_a_walk_needs_its_returned_columns_non_null() {
 /// `CHECK` refuses returns no pair and the policy comparing a row with them denies.
 #[test]
 fn a_walk_over_pairs_from_a_seed_returning_nothing_denies() {
-    let seed = "WHERE grantee.id = (SELECT authz.caller_id()) AND grantee.kind = 'user'
-    UNION
-    SELECT member.team_namespace_id, member.team_id FROM public.team_members member
-    WHERE member.user_id = (SELECT authz.caller_id())
-    UNION";
-    assert!(PAIR_WALK.contains(seed), "the seed to replace is written");
-    let schema = PAIR_WALK
-        .replace(
-            "kind TEXT NOT NULL,",
-            "kind TEXT NOT NULL CHECK (kind IN ('user', 'team')),",
-        )
-        .replace(
-            seed,
-            "WHERE grantee.id = (SELECT authz.caller_id()) AND grantee.kind = 'robot'
-    UNION",
-        );
+    let schema = empty_seed_walk();
     let model = pair_walk_translator()
         .translate(&db_of(&schema))
         .expect("the schema plans")
@@ -1943,4 +1901,122 @@ fn refusal_reasons(pattern: &PatternClass) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+fn bare_founded_pairs() -> String {
+    FOUNDED_PAIRS.replace(
+        "(SELECT authz.acting_installation_id()) IS NULL",
+        "current_setting('app.installation_id', true)::uuid IS NULL",
+    )
+}
+
+fn excluding_walk(schema: &str) -> String {
+    format!(
+        "{schema}ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY grants_unreached ON grants AS RESTRICTIVE FOR SELECT
+           USING (NOT ((grantee_namespace_id, grantee_id)
+             IN (SELECT * FROM authz.caller_grantees())));"
+    )
+}
+
+fn empty_seed_walk() -> String {
+    let seed = "WHERE grantee.id = (SELECT authz.caller_id()) AND grantee.kind = 'user'
+    UNION
+    SELECT member.team_namespace_id, member.team_id FROM public.team_members member
+    WHERE member.user_id = (SELECT authz.caller_id())
+    UNION";
+    assert!(PAIR_WALK.contains(seed), "the seed to replace is written");
+    PAIR_WALK
+        .replace(
+            "kind TEXT NOT NULL,",
+            "kind TEXT NOT NULL CHECK (kind IN ('user', 'team')),",
+        )
+        .replace(
+            seed,
+            "WHERE grantee.id = (SELECT authz.caller_id()) AND grantee.kind = 'robot'
+    UNION",
+        )
+}
+
+fn excluded_parent_case(ordered: bool) -> crate::support::catalog::CatalogCase {
+    let seals = "
+         CREATE TABLE team_seals (team_namespace_id UUID NOT NULL, team_id UUID NOT NULL,
+           PRIMARY KEY (team_namespace_id, team_id));
+         GRANT SELECT ON team_seals TO authz_owner;
+         CREATE FUNCTION authz.sealed_teams() RETURNS TABLE (namespace_id UUID, id UUID)
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+           SELECT seal.team_namespace_id, seal.team_id FROM public.team_seals seal
+         $$;
+         ALTER FUNCTION authz.sealed_teams() OWNER TO authz_owner;";
+    let walk = pair_walk(&format!(
+        "{PAIR_WALK_UP}
+    WHERE NOT ((parent.parent_namespace_id, parent.parent_id)
+      IN (SELECT * FROM authz.sealed_teams()))"
+    ));
+    let schema = if ordered {
+        walk.replace(
+            "CREATE FUNCTION authz.caller_grantees()",
+            &format!("{seals}\nCREATE FUNCTION authz.caller_grantees()"),
+        )
+    } else {
+        format!("{walk}{seals}")
+    };
+    let mut helpers = PAIR_WALK_HELPERS.to_vec();
+    helpers.push("authz.sealed_teams");
+    crate::support::catalog::CatalogCase {
+        name: "row_cap::excluded_parents".into(),
+        schema: format!("{}{schema}", crate::support::deployment::ROLES),
+        translator: TranslatorBuilder::new(deployment([typed_caller(
+            "app.user_id",
+            DataType::Uuid,
+        )]))
+        .with_min_confidence(ConfidenceLevel::B)
+        .with_declared_helpers(helpers)
+        .build(),
+        session_time_zone: None,
+    }
+}
+
+pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
+    use crate::support::catalog::CatalogCase;
+
+    let mut cases: Vec<CatalogCase> = [
+        ("founded", FOUNDED_PAIRS.to_string(), FOUNDED_HELPERS),
+        ("bare_founded", bare_founded_pairs(), FOUNDED_HELPERS),
+        (
+            "administered",
+            ADMINISTERED_TEAMS.to_string(),
+            ADMINISTERED_HELPERS,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, schema, helpers)| CatalogCase {
+        name: format!("row_cap::{name}"),
+        schema: format!("{}{schema}", crate::support::deployment::ROLES),
+        translator: installation_translator(helpers),
+        session_time_zone: None,
+    })
+    .collect();
+    cases.push(excluded_parent_case(true));
+    cases.extend(
+        [
+            ("excluded_walk", excluding_walk(PAIR_WALK)),
+            (
+                "nullable_excluded_walk",
+                excluding_walk(&PAIR_WALK.replace(
+                    "  parent_namespace_id UUID NOT NULL, parent_id UUID NOT NULL,",
+                    "  parent_namespace_id UUID, parent_id UUID NOT NULL,",
+                )),
+            ),
+            ("empty_seed", empty_seed_walk()),
+        ]
+        .into_iter()
+        .map(|(name, schema)| CatalogCase {
+            name: format!("row_cap::{name}"),
+            schema: format!("{}{schema}", crate::support::deployment::ROLES),
+            translator: pair_walk_translator(),
+            session_time_zone: None,
+        }),
+    );
+    cases
 }

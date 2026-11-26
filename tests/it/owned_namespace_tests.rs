@@ -8,11 +8,12 @@ use rls2fga::classifier::patterns::{
 };
 use rls2fga::generator::tuple_generator::format_tuples;
 use rls2fga::parser::sql_parser::{Deployment, SessionSetting, SettingValue};
-use rls2fga::translator::{Outputs, TranslatorBuilder};
+use rls2fga::translator::{Outputs, Translator, TranslatorBuilder};
 use rls2fga::types::{ConfidenceLevel, TranslationNote};
 use sqlparser::ast::DataType;
 
-use crate::support::deployment::{db, json_setting, principal, typed_caller, typed_scalar};
+use crate::support::catalog::CatalogCase;
+use crate::support::deployment::{db, json_setting, principal, typed_caller, typed_scalar, ROLES};
 
 const RESERVED: &str = "'bc3cf2e2-768c-4af9-bf86-65f23378a212'";
 
@@ -151,14 +152,214 @@ fn classified(sql: &str) -> ClassifiedExpr {
     classified_under(installation_pair(), sql)
 }
 
+fn translator(deployment: Deployment) -> Translator {
+    TranslatorBuilder::new(deployment).build()
+}
+
 fn classified_under(deployment: Deployment, sql: &str) -> ClassifiedExpr {
-    TranslatorBuilder::new(deployment)
-        .build()
+    translator(deployment)
         .classify(&db(sql))
         .into_iter()
         .find(|policy| policy.table_name() == "objects")
         .and_then(|policy| policy.with_check_classification().cloned())
         .expect("the insert check classifies")
+}
+
+fn installation_lookups() -> [String; 2] {
+    [
+        INSTALLATIONS.to_string(),
+        INSTALLATIONS.replace(
+            "(SELECT authz.acting_installation_namespace_id())",
+            "NULLIF(current_setting('app.installation_namespace_id', true), '')::uuid",
+        ),
+    ]
+}
+
+fn unkeyed_lookup() -> String {
+    format!(
+        "SELECT u.owned_namespace_id FROM public.users u WHERE u.id = (SELECT authz.caller_id()) \
+         UNION ALL {}",
+        installations_without_caller()
+    )
+}
+
+fn document_deployment() -> Deployment {
+    Deployment::new(
+        "app",
+        ["app"],
+        [
+            typed_scalar("app.installation_namespace_id", DataType::Uuid),
+            json_setting(
+                "request.jwt.claims",
+                [(&["installation_id"], SettingValue::Scalar(DataType::Uuid))],
+            ),
+        ],
+    )
+    .expect("a valid deployment")
+}
+
+fn clock_deployment() -> Deployment {
+    Deployment::new(
+        "app",
+        ["app"],
+        [typed_scalar("app.installation_id", DataType::Text)],
+    )
+    .expect("a valid deployment")
+}
+
+fn variant_schema(variant: &str) -> String {
+    match variant {
+        "caller_beside_value" => schema(
+            "SELECT NULL::uuid",
+            "namespace_id IN (SELECT i.owned_namespace_id FROM public.app_installations i \
+             WHERE i.namespace_id = (SELECT authz.acting_installation_namespace_id()) \
+             AND i.id = (SELECT authz.caller_id()))",
+        ),
+        "accessor" => schema(&owned_namespace(), "namespace_id = (SELECT authz.caller_namespace())"),
+        "inline" => schema("SELECT NULL::uuid", &format!("namespace_id = ({})", owned_namespace())),
+        "unkeyed" => schema(&unkeyed_lookup(), "namespace_id = (SELECT authz.caller_namespace())"),
+        "set_order" => schema(
+            "SELECT NULL::uuid",
+            &format!("namespace_id = ({} ORDER BY generate_series(1, 2))", users()),
+        ),
+        "document" => schema(
+            "SELECT NULL::uuid",
+            "namespace_id IN (SELECT i.owned_namespace_id FROM public.app_installations i \
+             WHERE i.namespace_id = current_setting('app.installation_namespace_id')::uuid \
+             AND i.id = (current_setting('request.jwt.claims')::jsonb ->> 'installation_id')::uuid)",
+        ),
+        "clock" => "
+CREATE ROLE app NOLOGIN;
+CREATE TABLE installs (
+  id TEXT PRIMARY KEY,
+  owned TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE objects (id TEXT PRIMARY KEY, namespace_id TEXT NOT NULL);
+GRANT SELECT ON installs, objects TO app;
+ALTER TABLE objects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY objects_read ON objects FOR SELECT TO app USING (
+  namespace_id IN (SELECT i.owned FROM installs i
+    WHERE i.id = current_setting('app.installation_id')
+      AND i.expires_at > now() AND lower(i.kind) = 'app'));
+".to_string(),
+        "duplicate" => schema(
+            "SELECT NULL::uuid",
+            &format!("namespace_id IN ({INSTALLATIONS} AND i.id = (SELECT authz.acting_installation_id()))"),
+        ),
+        "join" => schema(
+            "SELECT NULL::uuid",
+            "namespace_id IN (SELECT i.owned_namespace_id FROM public.app_installations i \
+             JOIN public.namespaces ns ON ns.id = i.owned_namespace_id \
+             AND i.id = (SELECT authz.acting_installation_id()) \
+             WHERE i.namespace_id = (SELECT authz.acting_installation_namespace_id()))",
+        ),
+        "negated" => schema("SELECT NULL::uuid", &format!("NOT (namespace_id IN ({INSTALLATIONS}))")),
+        "installation" => installation_check(),
+        "no_reads" => format!(
+            "{}ALTER TABLE app_installations ENABLE ROW LEVEL SECURITY;\n", installation_check()
+        ),
+        "no_bridge" => installation_check().replace(
+            "  id UUID NOT NULL,\n  PRIMARY KEY (namespace_id, id)\n);",
+            "  id UUID NOT NULL\n);",
+        ),
+        "no_share" => {
+            let sql = installation_check();
+            let (head, installations) = sql
+                .split_once("CREATE TABLE app_installations")
+                .expect("the schema declares app_installations");
+            let installations = installations.replacen(" UNIQUE,", ",", 1).replacen(
+                "  PRIMARY KEY (namespace_id, id),\n", "", 1,
+            );
+            format!("{head}CREATE TABLE app_installations{installations}")
+        }
+        "guarded_key" => format!(
+            "{}ALTER TABLE namespaces ENABLE ROW LEVEL SECURITY;
+CREATE POLICY namespaces_read ON namespaces FOR SELECT TO app USING (id IN ({INSTALLATIONS}));
+",
+            installation_check()
+        ),
+        _ => panic!("unknown owned namespace variant {variant}"),
+    }
+}
+
+fn variant_deployment(variant: &str) -> Deployment {
+    match variant {
+        "document" => document_deployment(),
+        "clock" => clock_deployment(),
+        "unpaired" => Deployment::new(
+            "app",
+            ["app"],
+            settings(typed_scalar("app.installation_id", DataType::Uuid)),
+        )
+        .expect("a valid deployment"),
+        _ => installation_pair(),
+    }
+}
+
+pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
+    let mut cases: Vec<_> = [
+        "caller_beside_value",
+        "accessor",
+        "inline",
+        "unkeyed",
+        "set_order",
+        "document",
+        "clock",
+        "duplicate",
+        "join",
+        "negated",
+        "installation",
+        "no_reads",
+        "no_bridge",
+        "no_share",
+        "guarded_key",
+    ]
+    .into_iter()
+    .map(|variant| CatalogCase {
+        name: format!("owned_namespace/{variant}"),
+        schema: format!("{ROLES}{}", variant_schema(variant)),
+        translator: translator(variant_deployment(variant)),
+        session_time_zone: None,
+    })
+    .collect();
+    for (index, installation) in installation_lookups().into_iter().enumerate() {
+        cases.push(CatalogCase {
+            name: format!("owned_namespace/installation_lookup_{index}"),
+            schema: format!(
+                "{ROLES}{}",
+                schema(
+                    "SELECT NULL::uuid",
+                    &format!("namespace_id IN ({installation})")
+                )
+            ),
+            translator: translator(installation_pair()),
+            session_time_zone: None,
+        });
+    }
+    let both = format!("{} UNION ALL {INSTALLATIONS}", users());
+    for (index, check) in [
+        "namespace_id = (SELECT authz.caller_namespace())".to_string(),
+        format!("namespace_id = ({both})"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cases.push(CatalogCase {
+            name: format!("owned_namespace/both_{index}"),
+            schema: format!("{ROLES}{}", schema(&both, &check)),
+            translator: translator(installation_pair()),
+            session_time_zone: None,
+        });
+    }
+    cases.push(CatalogCase {
+        name: "owned_namespace/unpaired".into(),
+        schema: format!("{ROLES}{}", variant_schema("accessor")),
+        translator: translator(variant_deployment("unpaired")),
+        session_time_zone: None,
+    });
+    cases
 }
 
 fn refusal(classified: &ClassifiedExpr) -> &str {
@@ -202,13 +403,7 @@ fn installation_membership(pattern: &PatternClass) -> Option<Vec<(&str, &str)>> 
 /// the installation's namespace is the one whose owning row the request's pair names.
 #[test]
 fn a_membership_keyed_by_the_request_pair_reads_as_a_request_value_membership() {
-    for installation in [
-        INSTALLATIONS.to_string(),
-        INSTALLATIONS.replace(
-            "(SELECT authz.acting_installation_namespace_id())",
-            "NULLIF(current_setting('app.installation_namespace_id', true), '')::uuid",
-        ),
-    ] {
+    for installation in installation_lookups() {
         let classified = classified(&schema(
             "SELECT NULL::uuid",
             &format!("namespace_id IN ({installation})"),
@@ -284,12 +479,7 @@ fn a_principal_compared_alone_is_no_request_value_membership() {
 /// request values cannot sit beside in one membership.
 #[test]
 fn a_request_value_beside_the_caller_is_no_request_value_membership() {
-    let classified = classified(&schema(
-        "SELECT NULL::uuid",
-        "namespace_id IN (SELECT i.owned_namespace_id FROM public.app_installations i \
-         WHERE i.namespace_id = (SELECT authz.acting_installation_namespace_id()) \
-         AND i.id = (SELECT authz.caller_id()))",
-    ));
+    let classified = classified(&variant_schema("caller_beside_value"));
     assert!(
         installation_membership(&classified.pattern).is_none(),
         "{classified:?}"
@@ -301,10 +491,7 @@ fn a_request_value_beside_the_caller_is_no_request_value_membership() {
 /// the call is the one namespace the request owns.
 #[test]
 fn a_united_lookup_reads_as_either_membership() {
-    let accessor = classified(&schema(
-        &owned_namespace(),
-        "namespace_id = (SELECT authz.caller_namespace())",
-    ));
+    let accessor = classified(&variant_schema("accessor"));
     assert_eq!(accessor.confidence, ConfidenceLevel::A, "{accessor:?}");
     let PatternClass::ExpandedFunction(ExpandedFunction {
         function, inner, ..
@@ -312,11 +499,8 @@ fn a_united_lookup_reads_as_either_membership() {
     else {
         panic!("expected the expanded accessor, got {accessor:?}");
     };
-    assert_eq!(function, "caller_namespace");
-    let inline = classified(&schema(
-        "SELECT NULL::uuid",
-        &format!("namespace_id = ({})", owned_namespace()),
-    ));
+    assert_eq!(function, "authz.caller_namespace");
+    let inline = classified(&variant_schema("inline"));
     assert_eq!(&inline, inner.as_ref());
 
     let PatternClass::P8Composite(Composite {
@@ -415,7 +599,7 @@ fn owned_outside(exclusion: &str) -> String {
     )
 }
 
-fn blocks_translator(deployment: Deployment) -> rls2fga::translator::Translator {
+fn blocks_translator(deployment: Deployment) -> Translator {
     TranslatorBuilder::new(deployment)
         .with_declared_helpers(["authz.blocked_namespaces", "authz.blocked_installations"])
         .build()
@@ -644,16 +828,7 @@ fn united_lookups_that_can_both_select_a_row_are_refused() {
 /// Each united lookup has to select at most one row on its own.
 #[test]
 fn a_united_lookup_that_may_select_several_rows_is_refused() {
-    let unkeyed = format!(
-        "SELECT u.owned_namespace_id FROM public.users u WHERE u.id = (SELECT authz.caller_id()) \
-         UNION ALL {}",
-        installations_without_caller()
-    );
-    let reason = refusal(&classified(&schema(
-        &unkeyed,
-        "namespace_id = (SELECT authz.caller_namespace())",
-    )))
-    .to_string();
+    let reason = refusal(&classified(&variant_schema("unkeyed"))).to_string();
     assert!(reason.contains("more than one row of 'users'"), "{reason}");
 }
 
@@ -661,32 +836,23 @@ fn a_united_lookup_that_may_select_several_rows_is_refused() {
 /// accessor reading half of it is no declared read.
 #[test]
 fn a_pair_not_set_together_is_refused() {
-    let classified = classified_under(
-        Deployment::new(
-            "app",
-            ["app"],
-            settings(typed_scalar("app.installation_id", DataType::Uuid)),
-        )
-        .expect("a valid deployment"),
-        &schema(
-            &owned_namespace(),
-            "namespace_id = (SELECT authz.caller_namespace())",
-        ),
-    );
+    let schema = variant_schema("accessor");
+    let classified = classified_under(variant_deployment("unpaired"), &schema);
     assert_eq!(classified.confidence, ConfidenceLevel::D, "{classified:?}");
+    let quoted = schema.replace(
+        "authz.acting_installation(",
+        "\"authz\".\"acting_installation\"(",
+    );
+    let quoted = classified_under(variant_deployment("unpaired"), &quoted);
+    assert_eq!(quoted.confidence, ConfidenceLevel::D, "{quoted:?}");
+    assert_eq!(quoted, classified);
 }
 
 /// A set-returning call in what the lookup orders by returns several rows for the one its
 /// key selects, which `PostgreSQL` refuses as a scalar subquery.
 #[test]
 fn a_lookup_ordered_by_a_set_returning_call_is_refused() {
-    let classified = classified(&schema(
-        "SELECT NULL::uuid",
-        &format!(
-            "namespace_id = ({} ORDER BY generate_series(1, 2))",
-            users()
-        ),
-    ));
+    let classified = classified(&variant_schema("set_order"));
     assert!(refusal(&classified).contains("orders by"), "{classified:?}");
 }
 
@@ -694,27 +860,7 @@ fn a_lookup_ordered_by_a_set_returning_call_is_refused() {
 /// with one grades as such a read does elsewhere.
 #[test]
 fn a_membership_on_a_document_field_grades_b() {
-    let deployment = Deployment::new(
-        "app",
-        ["app"],
-        [
-            typed_scalar("app.installation_namespace_id", DataType::Uuid),
-            json_setting(
-                "request.jwt.claims",
-                [(&["installation_id"], SettingValue::Scalar(DataType::Uuid))],
-            ),
-        ],
-    )
-    .expect("a valid deployment");
-    let classified = classified_under(
-        deployment,
-        &schema(
-            "SELECT NULL::uuid",
-            "namespace_id IN (SELECT i.owned_namespace_id FROM public.app_installations i \
-             WHERE i.namespace_id = current_setting('app.installation_namespace_id')::uuid \
-             AND i.id = (current_setting('request.jwt.claims')::jsonb ->> 'installation_id')::uuid)",
-        ),
-    );
+    let classified = classified_under(document_deployment(), &variant_schema("document"));
     assert_eq!(classified.confidence, ConfidenceLevel::B, "{classified:?}");
     assert!(
         installation_membership(&classified.pattern).is_some(),
@@ -726,34 +872,11 @@ fn a_membership_on_a_document_field_grades_b() {
 /// the membership denies and says why.
 #[test]
 fn a_membership_on_request_values_whose_clock_no_gate_carries_is_disclosed() {
-    let sql = "
-CREATE ROLE app NOLOGIN;
-CREATE TABLE installs (
-  id TEXT PRIMARY KEY,
-  owned TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  expires_at TIMESTAMPTZ NOT NULL
-);
-CREATE TABLE objects (id TEXT PRIMARY KEY, namespace_id TEXT NOT NULL);
-GRANT SELECT ON installs, objects TO app;
-ALTER TABLE objects ENABLE ROW LEVEL SECURITY;
-CREATE POLICY objects_read ON objects FOR SELECT TO app USING (
-  namespace_id IN (SELECT i.owned FROM installs i
-    WHERE i.id = current_setting('app.installation_id')
-      AND i.expires_at > now() AND lower(i.kind) = 'app'));
-";
-    let outputs = TranslatorBuilder::new(
-        Deployment::new(
-            "app",
-            ["app"],
-            [typed_scalar("app.installation_id", DataType::Text)],
-        )
-        .expect("a valid deployment"),
-    )
-    .build()
-    .translate(&db(sql))
-    .expect("translation should plan")
-    .outputs_accepting_gaps();
+    let sql = variant_schema("clock");
+    let outputs = translator(clock_deployment())
+        .translate(&db(&sql))
+        .expect("translation should plan")
+        .outputs_accepting_gaps();
     assert!(
         outputs.notes().iter().any(|note| matches!(
             note,
@@ -767,12 +890,7 @@ CREATE POLICY objects_read ON objects FOR SELECT TO app USING (
 /// A comparison written twice compares one value once.
 #[test]
 fn a_request_comparison_written_twice_is_compared_once() {
-    let classified = classified(&schema(
-        "SELECT NULL::uuid",
-        &format!(
-            "namespace_id IN ({INSTALLATIONS} AND i.id = (SELECT authz.acting_installation_id()))"
-        ),
-    ));
+    let classified = classified(&variant_schema("duplicate"));
     assert_eq!(
         installation_membership(&classified.pattern),
         Some(vec![
@@ -787,23 +905,14 @@ fn a_request_comparison_written_twice_is_compared_once() {
 /// drop out of the gate.
 #[test]
 fn a_request_value_compared_in_a_join_is_refused() {
-    let classified = classified(&schema(
-        "SELECT NULL::uuid",
-        "namespace_id IN (SELECT i.owned_namespace_id FROM public.app_installations i \
-         JOIN public.namespaces ns ON ns.id = i.owned_namespace_id \
-         AND i.id = (SELECT authz.acting_installation_id()) \
-         WHERE i.namespace_id = (SELECT authz.acting_installation_namespace_id()))",
-    ));
+    let classified = classified(&variant_schema("join"));
     assert_eq!(classified.confidence, ConfidenceLevel::D, "{classified:?}");
 }
 
 /// Negation has no tuple to stand on, and the refusal names the membership it negates.
 #[test]
 fn a_negated_request_value_membership_is_refused_by_name() {
-    let classified = classified(&schema(
-        "SELECT NULL::uuid",
-        &format!("NOT (namespace_id IN ({INSTALLATIONS}))"),
-    ));
+    let classified = classified(&variant_schema("negated"));
     assert!(
         refusal(&classified).contains("membership row holding values the request carries"),
         "{classified:?}"
@@ -812,8 +921,7 @@ fn a_negated_request_value_membership_is_refused_by_name() {
 
 /// The schema translated under the installation pair, gaps kept.
 fn translated(sql: &str) -> Outputs {
-    TranslatorBuilder::new(installation_pair())
-        .build()
+    translator(installation_pair())
         .translate(&db(sql))
         .expect("translation should plan")
         .outputs_accepting_gaps()
@@ -842,10 +950,7 @@ fn the_report_names_a_request_value_membership() {
 /// shows the role no row admits nobody.
 #[test]
 fn a_request_value_membership_the_role_reads_no_row_of_admits_nobody() {
-    let outputs = translated(&format!(
-        "{}ALTER TABLE app_installations ENABLE ROW LEVEL SECURITY;\n",
-        installation_check()
-    ));
+    let outputs = translated(&variant_schema("no_reads"));
     assert!(
         outputs.notes().iter().any(|note| matches!(
             note,
@@ -861,10 +966,7 @@ fn a_request_value_membership_the_role_reads_no_row_of_admits_nobody() {
 /// the check admits nobody and says why.
 #[test]
 fn a_request_value_membership_over_rows_nothing_identifies_writes_no_bridge() {
-    let sql = installation_check().replace(
-        "  id UUID NOT NULL,\n  PRIMARY KEY (namespace_id, id)\n);",
-        "  id UUID NOT NULL\n);",
-    );
+    let sql = variant_schema("no_bridge");
     let outputs = translated(&sql);
     let tuples = format_tuples(outputs.tuple_queries());
     assert!(
@@ -896,21 +998,7 @@ fn relation<'m>(model: &'m str, type_name: &str, relation: &str) -> &'m str {
 /// writes no share.
 #[test]
 fn a_request_value_membership_in_rows_nothing_identifies_writes_no_share() {
-    let sql = installation_check();
-    let (head, installations) = sql
-        .split_once("CREATE TABLE app_installations")
-        .expect("the schema declares app_installations");
-    let installations = installations.replacen(" UNIQUE,", ",", 1).replacen(
-        "  PRIMARY KEY (namespace_id, id),\n",
-        "",
-        1,
-    );
-    let tuples = format_tuples(
-        translated(&format!(
-            "{head}CREATE TABLE app_installations{installations}"
-        ))
-        .tuple_queries(),
-    );
+    let tuples = format_tuples(translated(&variant_schema("no_share")).tuple_queries());
     assert!(
         tuples.contains("skipped request value shares for"),
         "{tuples}"
@@ -920,12 +1008,7 @@ fn a_request_value_membership_in_rows_nothing_identifies_writes_no_share() {
 /// A membership naming the guarded row's own key reaches the shares from that row.
 #[test]
 fn a_request_value_membership_keyed_by_the_guarded_row_reaches_its_shares() {
-    let sql = format!(
-        "{}ALTER TABLE namespaces ENABLE ROW LEVEL SECURITY;
-CREATE POLICY namespaces_read ON namespaces FOR SELECT TO app USING (id IN ({INSTALLATIONS}));
-",
-        installation_check()
-    );
+    let sql = variant_schema("guarded_key");
     let model = translated(&sql).model();
     let can_select = relation(&model, "namespaces", "can_select");
     assert!(

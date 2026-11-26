@@ -25,14 +25,10 @@ GRANT SELECT ON docs TO anon, authenticated;
 /// `policies` over [`KINDS`], translated for a deployment acting as `acting` that declares
 /// the scalar `app.read_caps`.
 fn acting_as(acting: &[&str], policies: &str) -> Outputs {
-    TranslatorBuilder::new(caller_deployment_acting_as(
-        acting,
-        [scalar("app.read_caps")],
-    ))
-    .build()
-    .translate(&db_of(&format!("{KINDS}{policies}")))
-    .expect("translation should plan")
-    .outputs_accepting_gaps()
+    translator(acting)
+        .translate(&db_of(&kinds_schema(policies)))
+        .expect("translation should plan")
+        .outputs_accepting_gaps()
 }
 
 /// `policies` over [`KINDS`], for a deployment acting as `anon` and `authenticated`.
@@ -45,11 +41,7 @@ fn kinds(policies: &str) -> Outputs {
 #[test]
 fn a_role_no_acting_role_reaches_leaves_the_policy_out() {
     let without = kinds("").model();
-    for policy in [
-        "CREATE POLICY staff ON docs FOR SELECT TO support_staff USING (true);",
-        "CREATE POLICY hide ON docs AS RESTRICTIVE FOR SELECT TO support_staff USING (status = 'draft');",
-        "CREATE POLICY review ON docs FOR SELECT TO reviewers USING (true);",
-    ] {
+    for policy in UNREACHED_POLICIES {
         assert_eq!(kinds(policy).model(), without, "{policy}");
     }
 }
@@ -58,25 +50,10 @@ fn a_role_no_acting_role_reaches_leaves_the_policy_out() {
 /// acting as `authenticated`, and naming every acting role binds every request.
 #[test]
 fn a_to_list_reaches_the_acting_roles_inheriting_it() {
-    for (inherited, named) in [
-        ("TO auditors", "TO authenticated"),
-        (
-            "AS RESTRICTIVE FOR SELECT TO auditors",
-            "AS RESTRICTIVE FOR SELECT TO authenticated",
-        ),
-        ("TO anon, authenticated", ""),
-    ] {
-        let spell = |to: &str| {
-            let to = if to.contains("FOR SELECT") {
-                to.to_string()
-            } else {
-                format!("FOR SELECT {to}")
-            };
-            format!("CREATE POLICY p ON docs {to} USING (status = 'published');")
-        };
+    for (inherited, named) in ROLE_LISTS {
         assert_eq!(
-            kinds(&spell(inherited)).model(),
-            kinds(&spell(named)).model(),
+            kinds(&role_policy(inherited)).model(),
+            kinds(&role_policy(named)).model(),
             "`{inherited}` against `{named}`"
         );
     }
@@ -86,17 +63,8 @@ fn a_to_list_reaches_the_acting_roles_inheriting_it() {
 /// one reaches no acting role.
 #[test]
 fn a_membership_without_inheritance_does_not_reach() {
-    let outputs = acting_as(
-        &["anon", "quiet"],
-        "CREATE ROLE quiet NOINHERIT; GRANT quiet TO authenticated; GRANT auditors TO quiet;
-         GRANT SELECT ON docs TO quiet;
-         CREATE POLICY p ON docs FOR SELECT TO auditors USING (true);",
-    );
-    let without = acting_as(
-        &["anon", "quiet"],
-        "CREATE ROLE quiet NOINHERIT; GRANT quiet TO authenticated; GRANT auditors TO quiet;
-         GRANT SELECT ON docs TO quiet;",
-    );
+    let outputs = acting_as(&["anon", "quiet"], QUIET_POLICY);
+    let without = acting_as(&["anon", "quiet"], QUIET);
     assert_eq!(outputs.model(), without.model());
 }
 
@@ -159,16 +127,7 @@ fn a_membership_reaches_the_acting_roles_reading_its_table() {
 /// acting as `anon`, and a deployment acting only as `authenticated` reads it open.
 #[test]
 fn a_membership_read_cap_binds_only_the_roles_it_names() {
-    let capped = "
-CREATE TABLE members (doc_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (doc_id, user_id));
-ALTER TABLE members ENABLE ROW LEVEL SECURITY;
-CREATE POLICY members_open ON members FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY members_cap ON members AS RESTRICTIVE FOR SELECT TO anon
-  USING (current_setting('app.read_caps', true) = 'members:read');
-GRANT SELECT ON members TO anon, authenticated;
-CREATE POLICY shared ON docs FOR SELECT
-  USING (id IN (SELECT doc_id FROM members WHERE user_id = current_setting('app.user_id', true)));
-";
+    let capped = CAPPED;
     let open = acting_as(&["authenticated"], capped);
     let unguarded = acting_as(
         &["authenticated"],
@@ -194,7 +153,7 @@ CREATE POLICY shared ON docs FOR SELECT
 /// An acting role that owns the table skips its policies unless the table forces them.
 #[test]
 fn an_owning_acting_role_skips_the_policies_only_without_force() {
-    let owned = "ALTER TABLE docs OWNER TO authenticated;";
+    let owned = OWNED;
     let exempt = kinds(owned);
     assert!(
         exempt.notes().iter().any(|note| matches!(
@@ -222,7 +181,7 @@ fn an_owning_acting_role_skips_the_policies_only_without_force() {
 /// local grant, so no relation in the model answers it.
 #[test]
 fn a_superuser_acting_role_skips_the_policies() {
-    let outputs = acting_as(&["chief"], "CREATE ROLE chief SUPERUSER;");
+    let outputs = acting_as(&["chief"], SUPERUSER);
     assert!(
         outputs.notes().iter().any(|note| matches!(
             note,
@@ -255,10 +214,7 @@ fn a_superuser_acting_role_skips_the_policies() {
 /// policy reaches the role.
 #[test]
 fn a_membership_table_its_acting_role_owns_is_read_whole() {
-    let owned = format!(
-        "{}ALTER TABLE members OWNER TO authenticated;",
-        membership("support_staff")
-    );
+    let owned = owned_membership();
     let model = acting_as(&["authenticated"], &owned).model();
     let can_select =
         relation_definition(&model, "docs", "can_select").expect("docs keeps can_select");
@@ -283,12 +239,7 @@ CREATE POLICY shared ON docs FOR SELECT
 /// grants nothing.
 #[test]
 fn an_unreadable_membership_barrier_grants_nothing() {
-    let outputs = acting_as(
-        &["authenticated"],
-        &barred_membership(
-            "CREATE POLICY members_since ON members AS RESTRICTIVE FOR SELECT USING (since > '2026-01-01 09:00');",
-        ),
-    );
+    let outputs = acting_as(&["authenticated"], &barred_membership(UNREADABLE_BARRIER));
     assert!(
         outputs.notes().iter().any(|note| matches!(
             note,
@@ -524,4 +475,139 @@ CREATE POLICY anon_barrier ON docs AS RESTRICTIVE FOR SELECT TO anon USING (stat
             assert_agrees(&case, &run);
         }
     }
+}
+
+fn translator(acting: &[&str]) -> rls2fga::translator::Translator {
+    TranslatorBuilder::new(caller_deployment_acting_as(
+        acting,
+        [scalar("app.read_caps")],
+    ))
+    .build()
+}
+
+fn kinds_schema(policies: &str) -> String {
+    format!("{KINDS}{policies}")
+}
+
+const UNREACHED_POLICIES: [&str; 3] = [
+        "CREATE POLICY staff ON docs FOR SELECT TO support_staff USING (true);",
+        "CREATE POLICY hide ON docs AS RESTRICTIVE FOR SELECT TO support_staff USING (status = 'draft');",
+        "CREATE POLICY review ON docs FOR SELECT TO reviewers USING (true);",
+];
+
+const ROLE_LISTS: [(&str, &str); 3] = [
+    ("TO auditors", "TO authenticated"),
+    (
+        "AS RESTRICTIVE FOR SELECT TO auditors",
+        "AS RESTRICTIVE FOR SELECT TO authenticated",
+    ),
+    ("TO anon, authenticated", ""),
+];
+
+fn role_policy(to: &str) -> String {
+    let to = if to.contains("FOR SELECT") {
+        to.to_string()
+    } else {
+        format!("FOR SELECT {to}")
+    };
+    format!("CREATE POLICY p ON docs {to} USING (status = 'published');")
+}
+
+const QUIET_POLICY: &str =
+    "CREATE ROLE quiet NOINHERIT; GRANT quiet TO authenticated; GRANT auditors TO quiet;
+         GRANT SELECT ON docs TO quiet;
+         CREATE POLICY p ON docs FOR SELECT TO auditors USING (true);";
+
+const QUIET: &str =
+    "CREATE ROLE quiet NOINHERIT; GRANT quiet TO authenticated; GRANT auditors TO quiet;
+         GRANT SELECT ON docs TO quiet;";
+
+const UNREADABLE_BARRIER: &str = "CREATE POLICY members_since ON members AS RESTRICTIVE FOR SELECT USING (since > '2026-01-01 09:00');";
+
+const MIXED_BARRIER: &str = "CREATE POLICY a_mine ON members AS RESTRICTIVE FOR SELECT
+  USING (user_id = current_setting('app.user_id', true));
+CREATE POLICY b_cap ON members AS RESTRICTIVE FOR SELECT
+  USING (current_setting('app.read_caps', true) = 'members:read');";
+
+const CAPPED: &str = "
+CREATE TABLE members (doc_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (doc_id, user_id));
+ALTER TABLE members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY members_open ON members FOR ALL USING (true) WITH CHECK (true);
+CREATE POLICY members_cap ON members AS RESTRICTIVE FOR SELECT TO anon
+  USING (current_setting('app.read_caps', true) = 'members:read');
+GRANT SELECT ON members TO anon, authenticated;
+CREATE POLICY shared ON docs FOR SELECT
+  USING (id IN (SELECT doc_id FROM members WHERE user_id = current_setting('app.user_id', true)));
+";
+
+const OWNED: &str = "ALTER TABLE docs OWNER TO authenticated;";
+
+const SUPERUSER: &str = "CREATE ROLE chief SUPERUSER;";
+
+fn owned_membership() -> String {
+    format!(
+        "{}ALTER TABLE members OWNER TO authenticated;",
+        membership("support_staff")
+    )
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
+    let mut cases = Vec::new();
+    let mut add = |name: &str, acting: &[&str], policies: &str| {
+        cases.push(crate::support::catalog::CatalogCase {
+            name: format!("row_security::{name}"),
+            schema: format!(
+                "{}{}",
+                crate::support::deployment::ROLES,
+                kinds_schema(policies)
+            ),
+            translator: translator(acting),
+            session_time_zone: None,
+        });
+    };
+    let both = &["anon", "authenticated"];
+    add("without_extra_policy", both, "");
+    for (index, policy) in UNREACHED_POLICIES.into_iter().enumerate() {
+        add(&format!("unreached_{index}"), both, policy);
+    }
+    for (index, (inherited, named)) in ROLE_LISTS.into_iter().enumerate() {
+        add(&format!("inherited_{index}"), both, &role_policy(inherited));
+        add(&format!("named_{index}"), both, &role_policy(named));
+    }
+    add("quiet", &["anon", "quiet"], QUIET);
+    add("quiet_policy", &["anon", "quiet"], QUIET_POLICY);
+    for role in ["auditors", "authenticated", "support_staff"] {
+        add(&format!("membership_{role}"), both, &membership(role));
+    }
+    for (name, acting) in [
+        ("authenticated", &["authenticated"][..]),
+        ("both", &both[..]),
+    ] {
+        add(&format!("capped_{name}"), acting, CAPPED);
+        add(
+            &format!("unguarded_{name}"),
+            acting,
+            &CAPPED.replace("ALTER TABLE members ENABLE ROW LEVEL SECURITY;", ""),
+        );
+    }
+    add("owned", both, OWNED);
+    add(
+        "forced",
+        both,
+        &format!("{OWNED} ALTER TABLE docs FORCE ROW LEVEL SECURITY;"),
+    );
+    add("superuser", &["chief"], SUPERUSER);
+    add("owned_membership", &["authenticated"], &owned_membership());
+    add(
+        "unreadable_barrier",
+        &["authenticated"],
+        &barred_membership(UNREADABLE_BARRIER),
+    );
+    add(
+        "mixed_barrier",
+        &["authenticated"],
+        &barred_membership(MIXED_BARRIER),
+    );
+    cases
 }

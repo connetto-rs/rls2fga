@@ -130,18 +130,7 @@ fn a_table_named_after_a_structural_relation_does_not_take_it() {
         "owner_user",
         "owner_team",
     ] {
-        let db = db_of(&format!(
-            "
-CREATE TABLE {reserved}(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE {reserved} ENABLE ROW LEVEL SECURITY;
-CREATE POLICY parent_sel ON {reserved} FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE TABLE tasks(id UUID PRIMARY KEY, parent_id UUID REFERENCES {reserved}(id));
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
-  EXISTS (SELECT 1 FROM {reserved} p
-          WHERE p.id = tasks.parent_id AND p.owner_id = current_setting('app.user_id')));
-"
-        ));
+        let db = db_of(&structural_relation_schema(reserved));
         let dsl = translator(ConfidenceLevel::A)
             .translate(&db)
             .expect("translation should plan")
@@ -171,16 +160,7 @@ fn a_column_named_after_an_action_relation_does_not_take_it() {
         "can_insert_returning",
         "can_select_for_update",
     ] {
-        let db = db_of(&format!(
-            "
-CREATE TABLE docs(id UUID PRIMARY KEY, {reserved}_id TEXT, editor_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING ({reserved}_id = current_setting('app.user_id'));
-CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (editor_id = current_setting('app.user_id'));
-CREATE POLICY docs_upd ON docs FOR UPDATE USING ({reserved}_id = current_setting('app.user_id'))
-  WITH CHECK (editor_id = current_setting('app.user_id'));
-"
-        ));
+        let db = db_of(&action_column_schema(reserved));
         let dsl = translator(ConfidenceLevel::B)
             .translate(&db)
             .expect("translation should plan")
@@ -211,15 +191,7 @@ CREATE POLICY docs_upd ON docs FOR UPDATE USING ({reserved}_id = current_setting
 /// first, so a RESTRICTIVE barrier can disappear.
 #[test]
 fn policies_compose_however_each_one_spells_the_table() {
-    let schema = |restrictive_on: &str| {
-        format!(
-            "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, reviewer_id TEXT);\n\
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-             CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));\n\
-             CREATE POLICY docs_reviewed ON {restrictive_on} AS RESTRICTIVE FOR SELECT\n\
-               USING (reviewer_id = current_setting('app.user_id'));\n"
-        )
-    };
+    let schema = composed_policy_schema;
     let read_of = |restrictive_on: &str| docs_read_definition(&schema(restrictive_on));
 
     assert_eq!(
@@ -239,15 +211,7 @@ fn policies_compose_however_each_one_spells_the_table() {
 /// unresolved drops the policy and denies what RLS grants.
 #[test]
 fn a_policy_naming_its_table_without_the_schema_still_translates() {
-    let db = db_of(
-        r"
-CREATE SCHEMA app;
-SET search_path TO app;
-CREATE TABLE app.docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-",
-    );
+    let db = db_of(SEARCH_PATH_OWNER);
     let translator = translator(ConfidenceLevel::A);
     let dsl = translator
         .translate(&db)
@@ -279,17 +243,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app
 /// `PostgreSQL` does. Guessing the other one binds the policy to the wrong rows.
 #[test]
 fn a_policy_naming_a_table_two_schemas_hold_follows_the_search_path() {
-    let db = db_of(
-        r"
-CREATE SCHEMA aaa;
-CREATE TABLE aaa.docs(id UUID PRIMARY KEY, owner_id TEXT);
-CREATE TABLE public.docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE aaa.docs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
-SET search_path TO aaa, public;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-",
-    );
+    let db = db_of(SEARCH_PATH_COLLISION);
     let model = translator(ConfidenceLevel::A)
         .translate(&db)
         .expect("translation should plan")
@@ -338,15 +292,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app
 /// policy grants.
 #[test]
 fn a_filtered_policy_named_without_its_schema_is_reported_as_filtered() {
-    let db = db_of(
-        r"
-CREATE SCHEMA app;
-SET search_path TO app;
-CREATE TABLE app.docs(id UUID PRIMARY KEY, tenant TEXT);
-ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (tenant = current_setting('app.tenant'));
-",
-    );
+    let db = db_of(FILTERED_SEARCH_PATH);
     let model = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -375,17 +321,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (tenant = current_setting('app.t
 /// otherwise rename a type whose tuples are already loaded.
 #[test]
 fn deny_only_table_does_not_take_the_name_of_a_table_with_policies() {
-    let db = db_of(
-        r"
-CREATE SCHEMA aaa;
-CREATE SCHEMA zzz;
-CREATE TABLE aaa.docs(id UUID PRIMARY KEY);
-ALTER TABLE aaa.docs ENABLE ROW LEVEL SECURITY;
-CREATE TABLE zzz.docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE zzz.docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY zzz_sel ON zzz.docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-",
-    );
+    let db = db_of(DENY_ONLY_COLLISION);
     let translator = translator(ConfidenceLevel::A);
     let dsl = translator
         .translate(&db)
@@ -414,13 +350,7 @@ CREATE POLICY zzz_sel ON zzz.docs FOR SELECT USING (owner_id = current_setting('
 /// denies.
 #[test]
 fn a_policy_naming_a_role_the_schema_cannot_settle_is_reported_refused() {
-    let db = db_of(
-        r#"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT TO "billing admin" USING (owner_id = current_setting('app.user_id'));
-"#,
-    );
+    let db = db_of(UNSETTLED_ROLE);
     let model = translator(ConfidenceLevel::A)
         .translate(&db)
         .expect("translation should plan")
@@ -448,14 +378,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT TO "billing admin" USING (owner_id = c
 /// starts admitting everyone named by the other column.
 #[test]
 fn distinct_ownership_columns_get_distinct_relations() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, editor_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY docs_upd ON docs FOR UPDATE USING (editor_id = current_setting('app.user_id'));
-",
-    );
+    let db = db_of(DISTINCT_OWNERS);
     let translator = translator(ConfidenceLevel::A);
     let dsl = translator
         .translate(&db)
@@ -507,16 +430,7 @@ CREATE POLICY docs_upd ON docs FOR UPDATE USING (editor_id = current_setting('ap
 /// a model generated by another.
 #[test]
 fn type_names_do_not_depend_on_the_confidence_threshold() {
-    let sql = r"
-CREATE SCHEMA aaa;
-CREATE SCHEMA zzz;
-CREATE TABLE aaa.docs(id UUID PRIMARY KEY, tenant TEXT);
-ALTER TABLE aaa.docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY aaa_sel ON aaa.docs FOR SELECT USING (tenant = current_setting('app.tenant'));
-CREATE TABLE zzz.docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE zzz.docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY zzz_sel ON zzz.docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
+    let sql = THRESHOLD_NAMES;
     let db = db_of(sql);
     let at_b = type_names(
         &translator(ConfidenceLevel::B)
@@ -544,7 +458,7 @@ CREATE POLICY zzz_sel ON zzz.docs FOR SELECT USING (owner_id = current_setting('
 /// unusable rather than just that relation.
 #[test]
 fn generated_names_respect_openfga_length_limits() {
-    let db = db_of(&overlength_name_schema(Some("some_long_reporting_role")));
+    let db = db_of(&declared_overlength_schema());
     let dsl = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -764,7 +678,7 @@ fn duplicate_configured_well_known_type_names_are_rejected_at_construction() {
 
 #[test]
 fn tables_cannot_take_configured_well_known_type_names() {
-    for setting in ["user", "team", "pg_role", "nobody"] {
+    for setting in RESERVED_TYPE_TABLES {
         let db = db_of(&reserved_type_collision_schema(setting));
         let error = translator(ConfidenceLevel::A)
             .translate(&db)
@@ -779,7 +693,7 @@ fn tables_cannot_take_configured_well_known_type_names() {
 
 #[test]
 fn renaming_the_well_known_type_releases_the_table_name() {
-    for setting in ["user", "team", "pg_role", "nobody"] {
+    for setting in RESERVED_TYPE_TABLES {
         let db = db_of(&reserved_type_collision_schema(setting));
         let type_name = format!("configured_{setting}");
         let outputs = translator_with_types(custom_well_known_types(setting, &type_name))
@@ -879,7 +793,7 @@ fn well_known_names_have_a_single_source_of_truth() {
 
 #[test]
 fn valid_extended_well_known_type_name_keeps_its_exact_spelling() {
-    let user = "Principal-Team/V2.member";
+    let user = EXTENDED_USER;
     let names = WellKnownTypes::new(
         user,
         TEAM_TYPE,
@@ -891,9 +805,7 @@ fn valid_extended_well_known_type_name_keeps_its_exact_spelling() {
     assert_eq!(names.user().as_str(), user);
 
     // An ownership read stays judged, so its facts name the configured user type.
-    let schema = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));";
+    let schema = EXTENDED_OWNER;
     let db = db_of(schema);
     let outputs = translator_with_types(names)
         .translate(&db)
@@ -929,22 +841,7 @@ fn collision_suffixed_table_type_cannot_alias_a_configured_principal_type() {
 
 #[test]
 fn exhausted_ownership_relation_candidates_stay_distinct_across_commands() {
-    let db = db_of(
-        r#"
-CREATE TABLE public.widgets(
-    id UUID PRIMARY KEY,
-    foo TEXT,
-    "owner_foo_iD" TEXT,
-    owner_foo_id_52ed0fe5 TEXT,
-    foo_id TEXT
-);
-ALTER TABLE widgets ENABLE ROW LEVEL SECURITY;
-CREATE POLICY sel_foo    ON widgets FOR SELECT USING (foo                    = current_setting('app.user_id'));
-CREATE POLICY sel_owner  ON widgets FOR SELECT USING ("owner_foo_iD"         = current_setting('app.user_id'));
-CREATE POLICY sel_hash   ON widgets FOR SELECT USING (owner_foo_id_52ed0fe5  = current_setting('app.user_id'));
-CREATE POLICY upd_foo_id ON widgets FOR UPDATE USING (foo_id                 = current_setting('app.user_id'));
-"#,
-    );
+    let db = db_of(EXHAUSTED_OWNER_NAMES);
 
     let translator = translator(ConfidenceLevel::A);
     let dsl = translator
@@ -1010,16 +907,7 @@ fn the_stable_suffix_has_one_public_implementation() {
 /// Sharing the type would name a row of each table as one object.
 #[test]
 fn a_reserved_table_name_collides_with_the_name_it_is_renamed_to() {
-    let db = db_of(
-        r#"
-CREATE TABLE "self"(id TEXT PRIMARY KEY, owner_id TEXT);
-CREATE TABLE t_self(id TEXT PRIMARY KEY, editor_id TEXT);
-ALTER TABLE "self" ENABLE ROW LEVEL SECURITY;
-ALTER TABLE t_self ENABLE ROW LEVEL SECURITY;
-CREATE POLICY a ON "self" FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY b ON t_self FOR SELECT USING (editor_id = current_setting('app.user_id'));
-"#,
-    );
+    let db = db_of(RESERVED_TABLE_COLLISION);
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -1047,17 +935,7 @@ CREATE POLICY b ON t_self FOR SELECT USING (editor_id = current_setting('app.use
 /// declares is a model the service refuses.
 #[test]
 fn a_reserved_parent_type_is_referenced_by_the_name_it_is_defined_under() {
-    let db = db_of(
-        r#"
-CREATE TABLE "self"(id TEXT PRIMARY KEY, owner_id TEXT);
-CREATE TABLE docs(id TEXT PRIMARY KEY, parent_id TEXT REFERENCES "self"(id));
-ALTER TABLE "self" ENABLE ROW LEVEL SECURITY;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY parent_owner ON "self" FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY inherit ON docs FOR SELECT USING (EXISTS (
-    SELECT 1 FROM "self" p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id')));
-"#,
-    );
+    let db = db_of(RESERVED_PARENT);
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -1085,4 +963,671 @@ CREATE POLICY inherit ON docs FOR SELECT USING (EXISTS (
             );
         }
     }
+}
+
+const RESERVED_TYPE_TABLES: [&str; 4] = ["user", "team", "pg_role", "nobody"];
+const EXTENDED_USER: &str = "Principal-Team/V2.member";
+
+const FILTERED_SEARCH_PATH: &str = r"
+CREATE SCHEMA app;
+SET search_path TO app;
+CREATE TABLE app.docs(id UUID PRIMARY KEY, tenant TEXT);
+ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (tenant = current_setting('app.tenant'));
+";
+
+const EXTENDED_OWNER: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));";
+
+const RESERVED_TABLE_COLLISION: &str = r#"
+CREATE TABLE "self"(id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE TABLE t_self(id TEXT PRIMARY KEY, editor_id TEXT);
+ALTER TABLE "self" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE t_self ENABLE ROW LEVEL SECURITY;
+CREATE POLICY a ON "self" FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY b ON t_self FOR SELECT USING (editor_id = current_setting('app.user_id'));
+"#;
+
+const RESERVED_PARENT: &str = r#"
+CREATE TABLE "self"(id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE TABLE docs(id TEXT PRIMARY KEY, parent_id TEXT REFERENCES "self"(id));
+ALTER TABLE "self" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY parent_owner ON "self" FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY inherit ON docs FOR SELECT USING (EXISTS (
+    SELECT 1 FROM "self" p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id')));
+"#;
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
+    let mut cases = Vec::new();
+    let mut push = |name: String, schema: String, translator| {
+        cases.push(support::catalog::CatalogCase {
+            name: format!("naming/{name}"),
+            schema: format!("{}{schema}", support::deployment::ROLES),
+            translator,
+            session_time_zone: None,
+        });
+    };
+    for (name, schema) in [
+        ("filtered-search-path", FILTERED_SEARCH_PATH),
+        ("reserved-table-collision", RESERVED_TABLE_COLLISION),
+        ("reserved-parent", RESERVED_PARENT),
+    ] {
+        push(name.into(), schema.into(), translator(ConfidenceLevel::B));
+    }
+    for setting in RESERVED_TYPE_TABLES {
+        // Unquoted `user` is a reserved `PostgreSQL` keyword.
+        if setting == "user" {
+            continue;
+        }
+        push(
+            format!("reserved-type/{setting}"),
+            reserved_type_collision_schema(setting),
+            translator(ConfidenceLevel::A),
+        );
+        push(
+            format!("renamed-type/{setting}"),
+            reserved_type_collision_schema(setting),
+            translator_with_types(custom_well_known_types(
+                setting,
+                &format!("configured_{setting}"),
+            )),
+        );
+    }
+    push(
+        "unreserved-type".into(),
+        reserved_type_collision_schema("docs"),
+        translator(ConfidenceLevel::A),
+    );
+    push(
+        "extended-user".into(),
+        EXTENDED_OWNER.into(),
+        translator_with_types(custom_well_known_types("user", EXTENDED_USER)),
+    );
+
+    push(
+        "search_path_owner".into(),
+        SEARCH_PATH_OWNER.into(),
+        translator(ConfidenceLevel::A),
+    );
+    push(
+        "search_path_collision".into(),
+        SEARCH_PATH_COLLISION.into(),
+        translator(ConfidenceLevel::A),
+    );
+    push(
+        "deny_only_collision".into(),
+        DENY_ONLY_COLLISION.into(),
+        translator(ConfidenceLevel::A),
+    );
+    push(
+        "distinct_owners".into(),
+        DISTINCT_OWNERS.into(),
+        translator(ConfidenceLevel::A),
+    );
+    push(
+        "exhausted_owner_names".into(),
+        EXHAUSTED_OWNER_NAMES.into(),
+        translator(ConfidenceLevel::A),
+    );
+    push(
+        "colliding_schemas".into(),
+        COLLIDING_SCHEMAS.into(),
+        translator(ConfidenceLevel::A),
+    );
+    push(
+        "threshold_names_0".into(),
+        THRESHOLD_NAMES.into(),
+        translator(ConfidenceLevel::B),
+    );
+    push(
+        "threshold_names_1".into(),
+        THRESHOLD_NAMES.into(),
+        translator(ConfidenceLevel::D),
+    );
+    for (index, arguments) in ["docs", "\"docs\""].into_iter().enumerate() {
+        push(
+            format!("composed_policy_schema_{index}"),
+            composed_policy_schema(arguments),
+            translator(ConfidenceLevel::A),
+        );
+    }
+    for reserved in [
+        "no_access",
+        "public_viewer",
+        "member",
+        "owner_user",
+        "owner_team",
+    ] {
+        push(
+            format!("structural_relation_schema/{reserved}"),
+            structural_relation_schema(reserved),
+            translator(ConfidenceLevel::A),
+        );
+    }
+    for reserved in [
+        "can_select",
+        "can_insert",
+        "can_update",
+        "can_delete",
+        "can_update_using",
+        "can_update_check",
+        "can_insert_returning",
+        "can_select_for_update",
+    ] {
+        push(
+            format!("action_column_schema/{reserved}"),
+            action_column_schema(reserved),
+            translator(ConfidenceLevel::B),
+        );
+    }
+    push(
+        "declared-overlength".into(),
+        declared_overlength_schema(),
+        translator(ConfidenceLevel::B),
+    );
+    let database = db_of(COLLIDING_SCHEMAS);
+    let planned = translator(ConfidenceLevel::A)
+        .translate(&database)
+        .expect("translation should plan");
+    let renamed = planned
+        .row_naming()
+        .iter()
+        .find(|entry| entry.type_name.as_str() != "docs")
+        .expect("collision names a second type")
+        .type_name
+        .as_str();
+    push(
+        "collision-suffixed-principal".into(),
+        COLLIDING_SCHEMAS.into(),
+        translator_with_types(custom_well_known_types("team", renamed)),
+    );
+    cases
+}
+
+const SEARCH_PATH_OWNER_INVALID: &str = r"
+CREATE SCHEMA app;
+SET search_path TO app;
+CREATE TABLE app.docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+";
+
+const SEARCH_PATH_OWNER: &str = r"
+CREATE SCHEMA app;
+SET search_path TO app;
+CREATE TABLE app.docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+";
+
+#[test]
+fn search_path_owner_invalid_is_rejected() {
+    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+        "{}{}",
+        support::deployment::ROLES,
+        SEARCH_PATH_OWNER_INVALID
+    ))
+    .expect_err("invalid policy must be rejected");
+    assert!(
+        matches!(
+            error,
+            rls2fga::parser::sql_parser::SchemaError::Schema(
+                sql_traits::errors::Error::UnresolvedOperator { .. }
+            )
+        ),
+        "{error:?}"
+    );
+}
+
+const SEARCH_PATH_COLLISION_INVALID: &str = r"
+CREATE SCHEMA aaa;
+CREATE TABLE aaa.docs(id UUID PRIMARY KEY, owner_id UUID);
+CREATE TABLE public.docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE aaa.docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
+SET search_path TO aaa, public;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+";
+
+const SEARCH_PATH_COLLISION: &str = r"
+CREATE SCHEMA aaa;
+CREATE TABLE aaa.docs(id UUID PRIMARY KEY, owner_id TEXT);
+CREATE TABLE public.docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE aaa.docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
+SET search_path TO aaa, public;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+";
+
+#[test]
+fn search_path_collision_invalid_is_rejected() {
+    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+        "{}{}",
+        support::deployment::ROLES,
+        SEARCH_PATH_COLLISION_INVALID
+    ))
+    .expect_err("invalid policy must be rejected");
+    assert!(
+        matches!(
+            error,
+            rls2fga::parser::sql_parser::SchemaError::Schema(
+                sql_traits::errors::Error::UnresolvedOperator { .. }
+            )
+        ),
+        "{error:?}"
+    );
+}
+
+const DENY_ONLY_COLLISION_INVALID: &str = r"
+CREATE SCHEMA aaa;
+CREATE SCHEMA zzz;
+CREATE TABLE aaa.docs(id UUID PRIMARY KEY);
+ALTER TABLE aaa.docs ENABLE ROW LEVEL SECURITY;
+CREATE TABLE zzz.docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE zzz.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY zzz_sel ON zzz.docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+";
+
+const DENY_ONLY_COLLISION: &str = r"
+CREATE SCHEMA aaa;
+CREATE SCHEMA zzz;
+CREATE TABLE aaa.docs(id UUID PRIMARY KEY);
+ALTER TABLE aaa.docs ENABLE ROW LEVEL SECURITY;
+CREATE TABLE zzz.docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE zzz.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY zzz_sel ON zzz.docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+";
+
+#[test]
+fn deny_only_collision_invalid_is_rejected() {
+    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+        "{}{}",
+        support::deployment::ROLES,
+        DENY_ONLY_COLLISION_INVALID
+    ))
+    .expect_err("invalid policy must be rejected");
+    assert!(
+        matches!(
+            error,
+            rls2fga::parser::sql_parser::SchemaError::Schema(
+                sql_traits::errors::Error::UnresolvedOperator { .. }
+            )
+        ),
+        "{error:?}"
+    );
+}
+
+const UNSETTLED_ROLE_INVALID: &str = r#"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT TO "billing admin" USING (owner_id = current_setting('app.user_id'));
+"#;
+
+const UNSETTLED_ROLE: &str = r#"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT TO "billing admin" USING (owner_id = current_setting('app.user_id'));
+"#;
+
+#[test]
+fn unsettled_role_invalid_is_rejected() {
+    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+        "{}{}",
+        support::deployment::ROLES,
+        UNSETTLED_ROLE_INVALID
+    ))
+    .expect_err("invalid policy must be rejected");
+    assert!(
+        matches!(
+            error,
+            rls2fga::parser::sql_parser::SchemaError::Schema(
+                sql_traits::errors::Error::UnresolvedOperator { .. }
+            )
+        ),
+        "{error:?}"
+    );
+}
+
+const DISTINCT_OWNERS_INVALID: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, editor_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY docs_upd ON docs FOR UPDATE USING (editor_id = current_setting('app.user_id'));
+";
+
+const DISTINCT_OWNERS: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, editor_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY docs_upd ON docs FOR UPDATE USING (editor_id = current_setting('app.user_id'));
+";
+
+#[test]
+fn distinct_owners_invalid_is_rejected() {
+    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+        "{}{}",
+        support::deployment::ROLES,
+        DISTINCT_OWNERS_INVALID
+    ))
+    .expect_err("invalid policy must be rejected");
+    assert!(
+        matches!(
+            error,
+            rls2fga::parser::sql_parser::SchemaError::Schema(
+                sql_traits::errors::Error::UnresolvedOperator { .. }
+            )
+        ),
+        "{error:?}"
+    );
+}
+
+const EXHAUSTED_OWNER_NAMES_INVALID: &str = r#"
+CREATE TABLE public.widgets(
+    id UUID PRIMARY KEY,
+    foo UUID,
+    "owner_foo_iD" UUID,
+    owner_foo_id_52ed0fe5 UUID,
+    foo_id UUID
+);
+ALTER TABLE widgets ENABLE ROW LEVEL SECURITY;
+CREATE POLICY sel_foo    ON widgets FOR SELECT USING (foo                    = current_setting('app.user_id'));
+CREATE POLICY sel_owner  ON widgets FOR SELECT USING ("owner_foo_iD"         = current_setting('app.user_id'));
+CREATE POLICY sel_hash   ON widgets FOR SELECT USING (owner_foo_id_52ed0fe5  = current_setting('app.user_id'));
+CREATE POLICY upd_foo_id ON widgets FOR UPDATE USING (foo_id                 = current_setting('app.user_id'));
+"#;
+
+const EXHAUSTED_OWNER_NAMES: &str = r#"
+CREATE TABLE public.widgets(
+    id UUID PRIMARY KEY,
+    foo TEXT,
+    "owner_foo_iD" TEXT,
+    owner_foo_id_52ed0fe5 TEXT,
+    foo_id TEXT
+);
+ALTER TABLE widgets ENABLE ROW LEVEL SECURITY;
+CREATE POLICY sel_foo    ON widgets FOR SELECT USING (foo                    = current_setting('app.user_id'));
+CREATE POLICY sel_owner  ON widgets FOR SELECT USING ("owner_foo_iD"         = current_setting('app.user_id'));
+CREATE POLICY sel_hash   ON widgets FOR SELECT USING (owner_foo_id_52ed0fe5  = current_setting('app.user_id'));
+CREATE POLICY upd_foo_id ON widgets FOR UPDATE USING (foo_id                 = current_setting('app.user_id'));
+"#;
+
+#[test]
+fn exhausted_owner_names_invalid_is_rejected() {
+    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+        "{}{}",
+        support::deployment::ROLES,
+        EXHAUSTED_OWNER_NAMES_INVALID
+    ))
+    .expect_err("invalid policy must be rejected");
+    assert!(
+        matches!(
+            error,
+            rls2fga::parser::sql_parser::SchemaError::Schema(
+                sql_traits::errors::Error::UnresolvedOperator { .. }
+            )
+        ),
+        "{error:?}"
+    );
+}
+
+const COLLIDING_SCHEMAS_INVALID: &str = r"
+CREATE SCHEMA app;
+CREATE TABLE app.docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY app_docs_sel ON app.docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE TABLE public.docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY public_docs_sel ON public.docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+";
+
+#[test]
+fn colliding_schemas_invalid_is_rejected() {
+    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+        "{}{}",
+        support::deployment::ROLES,
+        COLLIDING_SCHEMAS_INVALID
+    ))
+    .expect_err("invalid policy must be rejected");
+    assert!(
+        matches!(
+            error,
+            rls2fga::parser::sql_parser::SchemaError::Schema(
+                sql_traits::errors::Error::UnresolvedOperator { .. }
+            )
+        ),
+        "{error:?}"
+    );
+}
+
+const THRESHOLD_NAMES_INVALID: &str = r"
+CREATE SCHEMA aaa;
+CREATE SCHEMA zzz;
+CREATE TABLE aaa.docs(id UUID PRIMARY KEY, tenant TEXT);
+ALTER TABLE aaa.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY aaa_sel ON aaa.docs FOR SELECT USING (tenant = current_setting('app.tenant'));
+CREATE TABLE zzz.docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE zzz.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY zzz_sel ON zzz.docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+";
+
+const THRESHOLD_NAMES: &str = r"
+CREATE SCHEMA aaa;
+CREATE SCHEMA zzz;
+CREATE TABLE aaa.docs(id UUID PRIMARY KEY, tenant TEXT);
+ALTER TABLE aaa.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY aaa_sel ON aaa.docs FOR SELECT USING (tenant = current_setting('app.tenant'));
+CREATE TABLE zzz.docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE zzz.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY zzz_sel ON zzz.docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+";
+
+#[test]
+fn threshold_names_invalid_is_rejected() {
+    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+        "{}{}",
+        support::deployment::ROLES,
+        THRESHOLD_NAMES_INVALID
+    ))
+    .expect_err("invalid policy must be rejected");
+    assert!(
+        matches!(
+            error,
+            rls2fga::parser::sql_parser::SchemaError::Schema(
+                sql_traits::errors::Error::UnresolvedOperator { .. }
+            )
+        ),
+        "{error:?}"
+    );
+}
+
+fn composed_policy_schema_invalid(restrictive_on: &str) -> String {
+    format!(
+            "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, reviewer_id UUID);\n\
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+             CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));\n\
+             CREATE POLICY docs_reviewed ON {restrictive_on} AS RESTRICTIVE FOR SELECT\n\
+               USING (reviewer_id = current_setting('app.user_id'));\n"
+        )
+}
+
+fn composed_policy_schema(restrictive_on: &str) -> String {
+    format!(
+            "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, reviewer_id TEXT);\n\
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+             CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));\n\
+             CREATE POLICY docs_reviewed ON {restrictive_on} AS RESTRICTIVE FOR SELECT\n\
+               USING (reviewer_id = current_setting('app.user_id'));\n"
+        )
+}
+
+#[test]
+fn composed_policy_schema_rejects_invalid_policy() {
+    for arguments in ["docs", "\"docs\""] {
+        let schema = composed_policy_schema_invalid(arguments);
+        let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+            "{}{schema}",
+            support::deployment::ROLES
+        ))
+        .expect_err("invalid policy must be rejected");
+        assert!(
+            matches!(
+                error,
+                rls2fga::parser::sql_parser::SchemaError::Schema(
+                    sql_traits::errors::Error::UnresolvedOperator { .. }
+                )
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+fn structural_relation_schema_invalid(reserved: &str) -> String {
+    format!(
+        "
+CREATE TABLE {reserved}(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE {reserved} ENABLE ROW LEVEL SECURITY;
+CREATE POLICY parent_sel ON {reserved} FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE TABLE tasks(id UUID PRIMARY KEY, parent_id UUID REFERENCES {reserved}(id));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
+  EXISTS (SELECT 1 FROM {reserved} p
+          WHERE p.id = tasks.parent_id AND p.owner_id = current_setting('app.user_id')));
+"
+    )
+}
+
+fn structural_relation_schema(reserved: &str) -> String {
+    format!(
+        "
+CREATE TABLE {reserved}(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE {reserved} ENABLE ROW LEVEL SECURITY;
+CREATE POLICY parent_sel ON {reserved} FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE TABLE tasks(id UUID PRIMARY KEY, parent_id UUID REFERENCES {reserved}(id));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
+  EXISTS (SELECT 1 FROM {reserved} p
+          WHERE p.id = tasks.parent_id AND p.owner_id = current_setting('app.user_id')));
+"
+    )
+}
+
+#[test]
+fn structural_relation_schema_rejects_invalid_identity() {
+    for reserved in [
+        "no_access",
+        "public_viewer",
+        "member",
+        "owner_user",
+        "owner_team",
+    ] {
+        let schema = structural_relation_schema_invalid(reserved);
+        let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+            "{}{schema}",
+            support::deployment::ROLES
+        ))
+        .expect_err("invalid identity");
+        assert!(
+            matches!(
+                error,
+                rls2fga::parser::sql_parser::SchemaError::Schema(
+                    sql_traits::errors::Error::UnresolvedOperator { .. }
+                )
+            ),
+            "{error:?}"
+        );
+    }
+}
+fn action_column_schema_invalid(reserved: &str) -> String {
+    format!(
+        "
+CREATE TABLE docs(id UUID PRIMARY KEY, {reserved}_id UUID, editor_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING ({reserved}_id = current_setting('app.user_id'));
+CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (editor_id = current_setting('app.user_id'));
+CREATE POLICY docs_upd ON docs FOR UPDATE USING ({reserved}_id = current_setting('app.user_id'))
+  WITH CHECK (editor_id = current_setting('app.user_id'));
+"
+    )
+}
+
+fn action_column_schema(reserved: &str) -> String {
+    format!(
+        "
+CREATE TABLE docs(id UUID PRIMARY KEY, {reserved}_id TEXT, editor_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING ({reserved}_id = current_setting('app.user_id'));
+CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (editor_id = current_setting('app.user_id'));
+CREATE POLICY docs_upd ON docs FOR UPDATE USING ({reserved}_id = current_setting('app.user_id'))
+  WITH CHECK (editor_id = current_setting('app.user_id'));
+"
+    )
+}
+
+#[test]
+fn action_column_schema_rejects_invalid_identity() {
+    for reserved in [
+        "can_select",
+        "can_insert",
+        "can_update",
+        "can_delete",
+        "can_update_using",
+        "can_update_check",
+        "can_insert_returning",
+        "can_select_for_update",
+    ] {
+        let schema = action_column_schema_invalid(reserved);
+        let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+            "{}{schema}",
+            support::deployment::ROLES
+        ))
+        .expect_err("invalid identity");
+        assert!(
+            matches!(
+                error,
+                rls2fga::parser::sql_parser::SchemaError::Schema(
+                    sql_traits::errors::Error::UnresolvedOperator { .. }
+                )
+            ),
+            "{error:?}"
+        );
+    }
+}
+fn declared_overlength_schema() -> String {
+    format!(
+        "CREATE ROLE some_long_reporting_role NOLOGIN;\n{}",
+        support::footgun::valid_overlength_name_schema(Some("some_long_reporting_role"))
+    )
+}
+
+#[test]
+fn overlength_schema_rejects_invalid_identity() {
+    let schema = overlength_name_schema(Some("some_long_reporting_role"));
+    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+        "{}{schema}",
+        support::deployment::ROLES
+    ))
+    .expect_err("invalid identity");
+    assert!(
+        matches!(
+            error,
+            rls2fga::parser::sql_parser::SchemaError::Schema(
+                sql_traits::errors::Error::UnresolvedOperator { .. }
+            )
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn overlength_schema_reports_undeclared_role() {
+    let schema = support::footgun::valid_overlength_name_schema(Some("some_long_reporting_role"));
+    let database = db_of(&schema);
+    let outputs = translator(ConfidenceLevel::B)
+        .translate(&database)
+        .expect("translation should plan")
+        .outputs_accepting_gaps();
+    assert!(outputs.notes().iter().any(|note| matches!(note, rls2fga::types::TranslationNote::RowSecurityRefused { reason, .. } if reason.contains("some_long_reporting_role"))));
 }

@@ -5,11 +5,13 @@ use crate::classifier::expansion::ExpansionState;
 use crate::classifier::function_registry::DeclaredSource;
 use crate::classifier::patterns::OutsideSet;
 use crate::generator::db_lookup::{checks_every_row_setting, resolve_row_identity};
+use crate::parser::canonical::canonical_expression;
 use crate::parser::names::{lookup_table_id, resolve_table_id, table_identity};
 use crate::parser::sql_parser::DataTypeLike;
 use crate::types::{ColumnName, TableId};
 use alloc::collections::BTreeSet;
 use core::ops::ControlFlow;
+use sql_traits::prelude::{ExpressionScope, IdentifierCase, SemanticProofs};
 use sqlparser::ast::{
     Distinct, GroupByExpr, Ident, JoinOperator, LimitClause, ObjectName, Query, SetExpr,
     TableAlias, TableInheritance, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut,
@@ -498,17 +500,25 @@ fn joins_drop_no_row<DB: DatabaseLike>(
 fn inner_join_equalities(select: &Select, rule: Option<&Expr>) -> Option<Vec<JoinEquality>> {
     let mut equalities = Vec::new();
     let mut predicates = Vec::new();
-    for from in &select.from {
-        for join in &from.joins {
+    let mut inner_only = true;
+    visit_visible_join_groups(select, &mut |group| {
+        for join in &group.joins {
             if !matches!(
                 join.join_operator,
                 JoinOperator::Join(_) | JoinOperator::Inner(_)
             ) {
-                return None;
+                inner_only = false;
+                continue;
             }
-            let condition = join_on_expr(&join.join_operator)?;
-            flatten_and_predicates(condition, &mut predicates);
+            if let Some(condition) = join_on_expr(&join.join_operator) {
+                flatten_and_predicates(condition, &mut predicates);
+            } else {
+                inner_only = false;
+            }
         }
+    });
+    if !inner_only {
+        return None;
     }
     if let Some(rule) = rule {
         flatten_and_predicates(rule, &mut predicates);
@@ -1107,6 +1117,26 @@ fn membership_exists_from_in_subquery<DB: DatabaseLike>(
             }
         })
         .collect::<Option<Vec<_>>>()?;
+    let original_projection = projected_columns(query_select(query)?)?;
+    if original_projection.len() != tested.len() {
+        return None;
+    }
+    let proofs = if original_projection
+        .iter()
+        .any(|expression| matches!(unparenthesize(expression), Expr::Cast { .. }))
+    {
+        lookup_table(db, outer_table).and_then(|table| {
+            SemanticProofs::for_expression(
+                expr,
+                &ExpressionScope::Table(table),
+                db,
+                IdentifierCase::AsWritten,
+            )
+            .ok()
+        })
+    } else {
+        None
+    };
 
     let mut rewritten = query.clone();
     let SetExpr::Select(body) = rewritten.body.as_mut() else {
@@ -1119,9 +1149,34 @@ fn membership_exists_from_in_subquery<DB: DatabaseLike>(
             }
         }
     }
-    let projected = projected_columns(body)?;
-    if projected.len() != tested.len() {
-        return None;
+    let mut projected = projected_columns(body)?;
+    for (mut original, renamed) in original_projection.into_iter().zip(&mut projected) {
+        loop {
+            match (original, *renamed) {
+                (Expr::Nested(operand), Expr::Nested(renamed_operand)) => {
+                    original = operand;
+                    *renamed = renamed_operand;
+                }
+                (
+                    Expr::Cast { expr: operand, .. },
+                    Expr::Cast {
+                        expr: renamed_operand,
+                        ..
+                    },
+                ) if proofs.as_ref().is_some_and(|proofs| {
+                    proofs
+                        .identity_cast_operand(original)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                }) =>
+                {
+                    original = operand;
+                    *renamed = renamed_operand;
+                }
+                _ => break,
+            }
+        }
     }
     let projected: Vec<Expr> = match relation_sources(body).as_slice() {
         [source] => {
@@ -1214,12 +1269,28 @@ fn unshadow_scope(select: &mut Select, outer: &str) -> Option<()> {
             alias.unwrap_or_else(|| stored_relation_name(&table_name)) == outer
         })
     };
-    let relation = match select.from.as_slice() {
-        [TableWithJoins { relation, joins }] if joins.is_empty() => relation,
-        _ => return (!any_named_source(select, &hides_outer)).then_some(()),
-    };
-    if !hides_outer(relation) {
+    let mut shadows = false;
+    visit_visible_join_groups(select, &mut |group| {
+        for factor in
+            core::iter::once(&group.relation).chain(group.joins.iter().map(|join| &join.relation))
+        {
+            if !matches!(factor, TableFactor::NestedJoin { alias: None, .. }) && hides_outer(factor)
+            {
+                shadows = true;
+            }
+        }
+    });
+    if !shadows {
         return Some(());
+    }
+    if !matches!(
+        select.from.as_slice(),
+        [TableWithJoins {
+            relation: TableFactor::Table { .. },
+            joins,
+        }] if joins.is_empty()
+    ) {
+        return None;
     }
 
     let mut renamer = Renamer {
@@ -1492,7 +1563,9 @@ fn analyze_membership_select<'db, DB: DatabaseLike>(
             // keying them by the child's identifier pairs unrelated rows.
             if let [pair] = columns.pairs.as_slice() {
                 if scans_root_entity_by_its_key(db, &join_table, pair.join_column.as_str()) {
-                    return MembershipSelectAnalysis::ScansEntityByOwnKey { join_table };
+                    return MembershipSelectAnalysis::ScansEntityByOwnKey {
+                        join_table: join_table_id.to_string(),
+                    };
                 }
             }
             // A third table in the subquery carries conditions that no single
@@ -1500,11 +1573,14 @@ fn analyze_membership_select<'db, DB: DatabaseLike>(
             // would drop them.
             let foreign: Vec<String> = all_sources
                 .iter()
-                .map(|source| source.table_name.clone())
-                .filter(|name| {
+                .filter(|source| {
                     // An unprovable pair counts as foreign, which refuses rather than
                     // dropping a third table's conditions.
-                    !written_tables_are_same(db, name, &join_table).unwrap_or(false)
+                    !written_tables_are_same(db, &source.table_name, &join_table).unwrap_or(false)
+                })
+                .map(|source| {
+                    resolve_table_id(db, &source.table_name)
+                        .map_or_else(|| source.table_name.clone(), |table| table.to_string())
                 })
                 .collect();
             if !foreign.is_empty() {
@@ -1582,7 +1658,9 @@ fn analyze_uncorrelated_membership<'db, DB: DatabaseLike>(
     registry: &FunctionRegistry,
     state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<MembershipSelectAnalysis> {
-    if select.from.iter().any(|item| !item.joins.is_empty()) {
+    let mut has_joins = false;
+    visit_visible_join_groups(select, &mut |group| has_joins |= !group.joins.is_empty());
+    if has_joins {
         return None;
     }
     // Reading the guarded table itself is a self-reference, not a member source.
@@ -1904,12 +1982,16 @@ pub(crate) fn diagnose_p4_membership_ambiguity<'db, DB: DatabaseLike>(
                  from the policy's table to '{join_table}' should make the link parent \
                  inheritance"
             )),
-            MembershipSelectAnalysis::RescansGuardedTable => Some(format!(
-                "Subquery reads '{outer_table}', the table the policy guards, so PostgreSQL \
-                 raises infinite recursion on every read and no reference in it names the \
-                 guarded row, so drop the inner scan and correlate against '{outer_table}' \
-                 directly"
-            )),
+            MembershipSelectAnalysis::RescansGuardedTable => {
+                let outer_table = resolve_table_id(db, outer_table)
+                    .map_or_else(|| outer_table.to_string(), |table| table.to_string());
+                Some(format!(
+                    "Subquery reads '{outer_table}', the table the policy guards, so PostgreSQL \
+                     raises infinite recursion on every read and no reference in it names the \
+                     guarded row, so drop the inner scan and correlate against '{outer_table}' \
+                     directly"
+                ))
+            }
             MembershipSelectAnalysis::ReadsFunctionRows { function } => {
                 Some(reads_function_rows(&function))
             }
@@ -2005,6 +2087,10 @@ pub(crate) fn diagnose_p5_parent_inheritance_ambiguity<'db, DB: DatabaseLike>(
     // why. Without this the operator reads "could not infer a unique membership join"
     // for a filter whose parent was inferred perfectly well.
     analysis.candidates.into_iter().find_map(|candidate| {
+        let parent_name = || {
+            resolve_table_id(db, &candidate.parent_table)
+                .map_or_else(|| candidate.parent_table.clone(), |table| table.to_string())
+        };
         let rule = combine_predicates_with_and(candidate.inner_predicates);
         // Only where the recognizer would otherwise have accepted, so a shape refused for
         // another reason keeps its own.
@@ -2017,7 +2103,7 @@ pub(crate) fn diagnose_p5_parent_inheritance_ambiguity<'db, DB: DatabaseLike>(
         ) && !resolve_table_id(db, &candidate.parent_table)
             .is_some_and(|parent| parent_enforces_row_security(db, &parent));
         let Some(rule) = rule else {
-            return reached.then(|| nothing_to_inherit(&candidate.parent_table));
+            return reached.then(|| nothing_to_inherit(&parent_name()));
         };
         let Some(inner) = inherited_rule_on_parent(
             rule,
@@ -2029,7 +2115,7 @@ pub(crate) fn diagnose_p5_parent_inheritance_ambiguity<'db, DB: DatabaseLike>(
             return Some(format!(
                 "The rule inherited from '{}' reads another relation of the subquery, \
                  which one relation cannot carry",
-                candidate.parent_table
+                parent_name()
             ));
         };
         match crate::classifier::policy_classifier::classify_expr_in_state(
@@ -2044,10 +2130,10 @@ pub(crate) fn diagnose_p5_parent_inheritance_ambiguity<'db, DB: DatabaseLike>(
         {
             PatternClass::Unknown(UnclassifiedExpr { reason, .. }) => Some(format!(
                 "The rule inherited from '{}' is not translatable: {reason}",
-                candidate.parent_table
+                parent_name()
             )),
             PatternClass::P10ConstantBool(ConstantBool { value: true }) if reached => {
-                Some(nothing_to_inherit(&candidate.parent_table))
+                Some(nothing_to_inherit(&parent_name()))
             }
             _ => None,
         }
@@ -2248,9 +2334,31 @@ struct RelationSource {
     alias: Option<String>,
 }
 
+/// Visits join groups whose relation names remain visible in the enclosing query.
+fn visit_visible_join_groups<'a>(select: &'a Select, visitor: &mut impl FnMut(&'a TableWithJoins)) {
+    fn visit_group<'a>(group: &'a TableWithJoins, visitor: &mut impl FnMut(&'a TableWithJoins)) {
+        visitor(group);
+        for factor in
+            core::iter::once(&group.relation).chain(group.joins.iter().map(|join| &join.relation))
+        {
+            if let TableFactor::NestedJoin {
+                table_with_joins,
+                alias: None,
+            } = factor
+            {
+                visit_group(table_with_joins, visitor);
+            }
+        }
+    }
+
+    for group in &select.from {
+        visit_group(group, visitor);
+    }
+}
+
 fn relation_sources(select: &Select) -> Vec<RelationSource> {
     let mut sources = Vec::new();
-    for from in &select.from {
+    visit_visible_join_groups(select, &mut |from| {
         if let Some(source) = relation_source_from_table_factor(&from.relation) {
             sources.push(source);
         }
@@ -2259,7 +2367,7 @@ fn relation_sources(select: &Select) -> Vec<RelationSource> {
                 sources.push(source);
             }
         }
-    }
+    });
 
     sources
 }
@@ -2296,28 +2404,34 @@ fn membership_sources_include_ambiguous_unresolvable_shape<DB: DatabaseLike>(
     let mut has_non_plain_source = false;
     let mut has_unresolvable_source = false;
 
-    for from in &select.from {
-        relation_factor_count += 1;
+    visit_visible_join_groups(select, &mut |from| {
+        if !matches!(from.relation, TableFactor::NestedJoin { alias: None, .. }) {
+            relation_factor_count += 1;
+        }
         match &from.relation {
             TableFactor::Table { name, .. } => {
                 if lookup_table(db, &name.to_string()).is_none() {
                     has_unresolvable_source = true;
                 }
             }
+            TableFactor::NestedJoin { alias: None, .. } => {}
             _ => has_non_plain_source = true,
         }
         for join in &from.joins {
-            relation_factor_count += 1;
+            if !matches!(join.relation, TableFactor::NestedJoin { alias: None, .. }) {
+                relation_factor_count += 1;
+            }
             match &join.relation {
                 TableFactor::Table { name, .. } => {
                     if lookup_table(db, &name.to_string()).is_none() {
                         has_unresolvable_source = true;
                     }
                 }
+                TableFactor::NestedJoin { alias: None, .. } => {}
                 _ => has_non_plain_source = true,
             }
         }
-    }
+    });
 
     relation_factor_count > 1 && (has_non_plain_source || has_unresolvable_source)
 }
@@ -2480,13 +2594,13 @@ fn analyze_membership_predicates<'a>(
         .collect();
 
     let mut joins = Vec::new();
-    for from_item in &select.from {
-        for join in &from_item.joins {
+    visit_visible_join_groups(select, &mut |group| {
+        for join in &group.joins {
             if let Some(predicate) = join_on_expr(&join.join_operator) {
                 flatten_and_predicates(predicate, &mut joins);
             }
         }
-    }
+    });
     let joins = joins
         .into_iter()
         .map(|predicate| AnalyzedMembershipPredicate {
@@ -2885,7 +2999,14 @@ fn residual_admitted<'db, DB: DatabaseLike>(
 ) -> Option<ResidualPredicate> {
     // The loader answers once, as itself, so what the row cannot decide must read alike for everybody.
     let relations = residual_relations(expr, db, registry, scope, state)?;
-    let residual = residual_predicate_reading(expr, zoned, relations);
+    let sql = match db {
+        Some(database) => {
+            let table = lookup_table(database, scope.table)?;
+            canonical_expression(expr, table, database).ok()?
+        }
+        None => expr.to_string(),
+    };
+    let residual = residual_predicate_reading(expr, zoned, relations, sql);
     let admit = !residual.relations.is_empty()
         || residual.request.is_some()
         || conjunct_reads_only_the_row(expr, scope.columns, zoned);
@@ -3350,6 +3471,29 @@ mod tests {
                  WHERE users.id = 'a' AND public.users.id = 'a'"
             )
         );
+    }
+
+    #[test]
+    fn unaliased_join_groups_leave_unshadowed_references_alone() {
+        for sql in [
+            "SELECT teams.id FROM (teams JOIN users ON teams.id = users.id)",
+            "SELECT teams.id FROM ((teams JOIN users ON teams.id = users.id))",
+            "SELECT teams.id FROM teams JOIN (users JOIN roles ON users.id = roles.id) ON teams.id = users.id",
+        ] {
+            assert_eq!(unshadowed(sql).as_deref(), Some(sql));
+        }
+    }
+
+    #[test]
+    fn grouped_shadowing_and_hidden_sources_are_refused() {
+        for sql in [
+            "SELECT teams.id FROM (teams JOIN team_members ON teams.id = team_members.team_id)",
+            "SELECT teams.id FROM teams JOIN (users JOIN team_members ON users.id = team_members.member_id) ON teams.id = users.id",
+            "SELECT hidden.id FROM (teams JOIN users ON teams.id = users.id) AS hidden",
+            "SELECT teams.id FROM teams JOIN (users JOIN roles ON users.id = roles.id) AS team_members ON teams.id = team_members.id",
+        ] {
+            assert_eq!(unshadowed(sql), None, "{sql}");
+        }
     }
 
     /// Each spelling holds a reference the rename would point somewhere else, or a source

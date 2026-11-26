@@ -24,7 +24,7 @@ use crate::parser::function_analyzer::{
 };
 use crate::parser::names::{
     lookup_table, stored_ident_name, stored_identifier, stored_relation_name, table_has_column,
-    unquote_identifier,
+    table_identity, unquote_identifier,
 };
 use crate::parser::sql_parser::{DatabaseLike, FunctionLike, RoleLike, TableLike};
 use crate::types::{ColumnName, TableId};
@@ -221,7 +221,7 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
         .filter(|declared| call_matches_declared(&func.name, *declared, db))
         .collect();
     let first_named = named.first()?;
-    let function_name = first_named.name().to_string();
+    let function_name = registry.resolved_target_name(&first_named.target_name());
     let candidates: Vec<&DB::Function> = named
         .iter()
         .copied()
@@ -336,6 +336,9 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
             .iter()
             .find(|table| table_has_column(db, table, stored_arg))
         {
+            let table = lookup_table(db, table)
+                .map(table_identity)
+                .map_or_else(|| table.clone(), |table| table.to_string());
             return Some(refused(format!(
                 "The body of '{function_name}' reads '{stored_arg}', which is both its \
                  argument and a column of '{table}', so PostgreSQL reads the column and \
@@ -365,23 +368,29 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
             }
             let Ok(table_owner) = table.owner(db) else {
                 return Some(refused(format!(
-                    "The owner of '{spelling}' cannot be read, so whether \
-                     '{function_name}' reads it unfiltered cannot be known"
+                    "The owner of '{}' cannot be read, so whether \
+                     '{function_name}' reads it unfiltered cannot be known",
+                    table_identity(table)
                 )));
             };
             if !owners_share_identity(db, function_owner, table_owner) {
-                let owner = function_owner.unwrap_or("the schema principal");
+                let owner = function_owner.map_or_else(
+                    || "the schema principal".to_string(),
+                    |owner| owner_identity(db, owner),
+                );
                 return Some(refused(format!(
                     "Function '{function_name}' runs as {owner}, which does not provably \
-                     read '{spelling}' unfiltered, so the rows its body counts cannot be \
-                     known from the schema"
+                     read '{}' unfiltered, so the rows its body counts cannot be \
+                     known from the schema",
+                    table_identity(table)
                 )));
             }
             if table.has_forced_row_level_security(db) != Ok(false) {
                 return Some(refused(format!(
-                    "'{spelling}' has FORCE ROW LEVEL SECURITY and '{function_name}' runs \
+                    "'{}' has FORCE ROW LEVEL SECURITY and '{function_name}' runs \
                      as its owner, which does not bypass row security, so the definer's own \
-                     read of it is filtered and the self-referential shape recurses at runtime"
+                     read of it is filtered and the self-referential shape recurses at runtime",
+                    table_identity(table)
                 )));
             }
         }

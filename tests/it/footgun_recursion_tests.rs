@@ -14,15 +14,8 @@ use crate::support::footgun::{db_of, relation_definition, relation_denies, trans
 #[test]
 fn a_select_policy_reading_its_own_table_denies_the_table() {
     // The plain policy alone would grant every row to its owner.
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES docs(id), owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_tree ON docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM docs p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(SELF_READ_INVALID);
+    let db = db_of(self_read_schema());
     let model = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -49,16 +42,8 @@ CREATE POLICY docs_tree ON docs FOR SELECT USING (
     );
 
     // The same shape through a join recurses identically.
-    let joined = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-CREATE TABLE doc_members(id UUID PRIMARY KEY, doc_id UUID REFERENCES docs(id), user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM docs d2 JOIN doc_members dm ON dm.doc_id = d2.id
-          WHERE d2.id = docs.id AND dm.user_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(JOINED_SELF_READ_INVALID);
+    let joined = db_of(joined_self_read_schema());
     let dsl = translator(ConfidenceLevel::A)
         .translate(&joined)
         .expect("translation should plan")
@@ -75,15 +60,8 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (
 /// table's `SELECT` policies rather than itself.
 #[test]
 fn a_non_select_policy_may_read_its_own_table() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES docs(id), owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_del ON docs FOR DELETE USING (
-  EXISTS (SELECT 1 FROM docs p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(NON_SELECT_SELF_READ_INVALID);
+    let db = db_of(non_select_self_read_schema());
     let dsl = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -105,15 +83,7 @@ CREATE POLICY docs_del ON docs FOR DELETE USING (
 /// recognized.
 #[test]
 fn a_recursive_select_policy_denies_reads_even_when_unrecognized() {
-    let db = db_of(
-        r"
-CREATE TABLE t1(id INTEGER PRIMARY KEY, parent_id INTEGER, owner TEXT);
-ALTER TABLE t1 ENABLE ROW LEVEL SECURITY;
-CREATE POLICY t1_own ON t1 FOR SELECT USING (owner = current_setting('app.user_id', true));
-CREATE POLICY t1_tree ON t1 FOR SELECT USING (
-  EXISTS (SELECT 1 FROM t1 p WHERE p.id = t1.parent_id AND p.owner = current_setting('app.user_id', true)));
-",
-    );
+    let db = db_of(A_RECURSIVE_SELECT_POLICY_DENIES_READS_EVEN_WHEN_UNRECOGNIZED_SCHEMA);
     let model = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -137,11 +107,11 @@ CREATE POLICY t1_tree ON t1 FOR SELECT USING (
 /// Reading a table expands its `SELECT` policies, and any table those read expands its
 /// own, so a loop anywhere in that closure makes `PostgreSQL` raise rather than filter.
 /// Verified on `postgres:18`: every read of either table raises, owned rows included.
-fn cycle_pair_schema(command: &str) -> ParserDB {
-    db_of(&format!(
+fn cycle_pair_schema(command: &str, identity_type: &str) -> String {
+    format!(
         r"
-CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, b_id INTEGER);
-CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, a_id INTEGER REFERENCES a(id));
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id {identity_type}, b_id INTEGER);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id {identity_type}, a_id INTEGER REFERENCES a(id));
 ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (b_id) REFERENCES b(id);
 ALTER TABLE a ENABLE ROW LEVEL SECURITY;
 ALTER TABLE b ENABLE ROW LEVEL SECURITY;
@@ -150,7 +120,7 @@ CREATE POLICY pa ON a FOR {command} USING (owner_id = current_setting('app.user_
 CREATE POLICY pb ON b FOR {command} USING (owner_id = current_setting('app.user_id', true)
   OR EXISTS (SELECT 1 FROM a WHERE a.id = b.a_id AND a.owner_id = current_setting('app.user_id', true)));
 "
-    ))
+    )
 }
 
 /// A cycle spanning two tables denies reads of both, and the owner arm does not save
@@ -158,7 +128,8 @@ CREATE POLICY pb ON b FOR {command} USING (owner_id = current_setting('app.user_
 /// evaluated.
 #[test]
 fn a_read_cycle_across_two_tables_denies_both() {
-    let db = cycle_pair_schema("SELECT");
+    assert_invalid_identity_schema(&cycle_pair_schema("SELECT", "UUID"));
+    let db = db_of(&cycle_pair_schema("SELECT", "TEXT"));
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -223,7 +194,8 @@ fn a_read_cycle_across_two_tables_denies_both() {
 /// `USING` is what feeds them.
 #[test]
 fn a_read_cycle_reaches_the_commands_that_read_no_row() {
-    let db = cycle_pair_schema("ALL");
+    assert_invalid_identity_schema(&cycle_pair_schema("ALL", "UUID"));
+    let db = db_of(&cycle_pair_schema("ALL", "TEXT"));
     let dsl = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -253,24 +225,8 @@ fn a_read_cycle_reaches_the_commands_that_read_no_row() {
 /// case would leave it open.
 #[test]
 fn a_read_cycle_across_three_tables_denies_all_three() {
-    let db = db_of(
-        r"
-CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
-CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
-CREATE TABLE c(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
-ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
-ALTER TABLE b ADD CONSTRAINT b_c FOREIGN KEY (nx) REFERENCES c(id);
-ALTER TABLE a ENABLE ROW LEVEL SECURITY;
-ALTER TABLE b ENABLE ROW LEVEL SECURITY;
-ALTER TABLE c ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pa ON a FOR SELECT USING (owner_id = current_setting('app.user_id', true)
-  OR EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
-CREATE POLICY pb ON b FOR SELECT USING (owner_id = current_setting('app.user_id', true)
-  OR EXISTS (SELECT 1 FROM c WHERE c.id = b.nx AND c.owner_id = current_setting('app.user_id', true)));
-CREATE POLICY pc ON c FOR SELECT USING (owner_id = current_setting('app.user_id', true)
-  OR EXISTS (SELECT 1 FROM a WHERE a.id = c.nx AND a.owner_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(THREE_TABLE_CYCLE_INVALID);
+    let db = db_of(three_table_cycle_schema());
     let dsl = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -289,23 +245,8 @@ CREATE POLICY pc ON c FOR SELECT USING (owner_id = current_setting('app.user_id'
 /// loop, and the parent gate does not save it, since its owner arm grants on its own.
 #[test]
 fn a_table_that_only_reaches_a_read_cycle_is_denied_too() {
-    let db = db_of(
-        r"
-CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
-CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
-CREATE TABLE x(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
-ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
-ALTER TABLE a ENABLE ROW LEVEL SECURITY;
-ALTER TABLE b ENABLE ROW LEVEL SECURITY;
-ALTER TABLE x ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pa ON a FOR SELECT USING (
-  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
-CREATE POLICY pb ON b FOR SELECT USING (
-  EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
-CREATE POLICY px ON x FOR SELECT USING (owner_id = current_setting('app.user_id', true)
-  OR EXISTS (SELECT 1 FROM a WHERE a.id = x.nx AND a.owner_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(REACHES_CYCLE_INVALID);
+    let db = db_of(reaches_cycle_schema());
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -330,20 +271,8 @@ CREATE POLICY px ON x FOR SELECT USING (owner_id = current_setting('app.user_id'
 /// it carries a loop the same way. Probed: both tables raise.
 #[test]
 fn a_read_cycle_through_a_restrictive_policy_denies_both() {
-    let db = db_of(
-        r"
-CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
-CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
-ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
-ALTER TABLE a ENABLE ROW LEVEL SECURITY;
-ALTER TABLE b ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pa ON a FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY par ON a AS RESTRICTIVE FOR SELECT USING (
-  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
-CREATE POLICY pb ON b FOR SELECT USING (
-  EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(RESTRICTIVE_CYCLE_INVALID);
+    let db = db_of(restrictive_cycle_schema());
     let dsl = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -362,6 +291,7 @@ CREATE POLICY pb ON b FOR SELECT USING (
 /// so a clause whose literal's stored value is unknown here still carries one.
 #[test]
 fn a_read_cycle_through_a_clause_whose_literal_cannot_be_read_denies_both() {
+    // Live catalog creation rejects this input because `PostgreSQL` has no `uuid = name` operator for `current_user`.
     let db = db_of(
         r"
 CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER, expires TIMESTAMPTZ);
@@ -402,19 +332,8 @@ CREATE POLICY pb ON b FOR SELECT USING (owner_id = current_user
 /// not save it, so the command denies rather than the clause dropping.
 #[test]
 fn a_write_clause_reading_a_recursive_table_denies_that_command() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id INTEGER PRIMARY KEY, owner_id TEXT);
-CREATE TABLE m(id INTEGER PRIMARY KEY, doc_id INTEGER REFERENCES docs(id), user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE m ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pm ON m FOR SELECT USING (EXISTS (SELECT 1 FROM m m2 WHERE m2.user_id = current_setting('app.user_id', true)));
-CREATE POLICY pds ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY pdi_plain ON docs FOR INSERT WITH CHECK (owner_id = current_setting('app.user_id', true));
-CREATE POLICY pdi_loop ON docs FOR INSERT WITH CHECK (
-  EXISTS (SELECT 1 FROM m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(WRITE_READS_CYCLE_INVALID);
+    let db = db_of(write_reads_cycle_schema());
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -472,18 +391,8 @@ CREATE POLICY pdi_loop ON docs FOR INSERT WITH CHECK (
 /// both the blanket and the row-scoped update raise.
 #[test]
 fn an_update_check_reading_a_recursive_table_denies_every_update() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id INTEGER PRIMARY KEY, owner_id TEXT);
-CREATE TABLE m(id INTEGER PRIMARY KEY, doc_id INTEGER REFERENCES docs(id), user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE m ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pm ON m FOR SELECT USING (EXISTS (SELECT 1 FROM m m2 WHERE m2.user_id = current_setting('app.user_id', true)));
-CREATE POLICY pds ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY pdu ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id', true)) WITH CHECK (
-  EXISTS (SELECT 1 FROM m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(UPDATE_CHECK_READS_CYCLE_INVALID);
+    let db = db_of(update_check_reads_cycle_schema());
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -555,15 +464,8 @@ CREATE POLICY pdu ON docs FOR UPDATE USING (owner_id = current_setting('app.user
 /// error names.
 #[test]
 fn a_read_recursion_note_names_tables_as_the_schema_spells_them() {
-    let db = db_of(
-        r"
-CREATE SCHEMA app;
-CREATE TABLE app.docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES app.docs(id), owner_id TEXT);
-ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_tree ON app.docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM app.docs p WHERE p.id = app.docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(QUALIFIED_CYCLE_INVALID);
+    let db = db_of(qualified_cycle_schema());
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -586,14 +488,8 @@ CREATE POLICY docs_tree ON app.docs FOR SELECT USING (
 /// every request, and the policy contributes nothing the operator has to load.
 #[test]
 fn a_policy_no_acting_role_reaches_denies_and_contributes_nothing() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES docs(id), owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_tree ON docs FOR SELECT TO auditor USING (
-  EXISTS (SELECT 1 FROM docs p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(UNREACHABLE_ROLE_CYCLE_INVALID);
+    let db = db_of(UNRESOLVED_ROLE_CYCLE_SCHEMA);
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -625,29 +521,31 @@ CREATE POLICY docs_tree ON docs FOR SELECT TO auditor USING (
     );
 }
 
+#[test]
+fn an_unreachable_declared_role_does_not_contribute_a_recursive_policy() {
+    let database = db_of(unreachable_role_cycle_schema());
+    let outputs = translator(ConfidenceLevel::B)
+        .translate(&database)
+        .expect("translation should plan")
+        .outputs_accepting_gaps();
+    let model = outputs.model();
+    for relation in ["can_select", "can_insert", "can_update", "can_delete"] {
+        assert!(relation_denies(&model, "docs", relation));
+    }
+    assert!(outputs.tuple_queries().is_empty());
+    assert!(outputs.notes().iter().any(|note| matches!(
+        note,
+        TranslationNote::NoPermissivePolicy { table, commands }
+            if table.name() == "docs" && commands.contains(&"SELECT".to_string())
+    )));
+}
+
 /// The guard must not over-fire. A diamond sharing a table carries no loop, and probed
 /// against `postgres:18` every read of it succeeds.
 #[test]
 fn a_diamond_sharing_a_table_without_a_cycle_still_translates() {
-    let db = db_of(
-        r"
-CREATE TABLE g(id INTEGER PRIMARY KEY, owner_id TEXT);
-CREATE TABLE e(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES g(id));
-CREATE TABLE f(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES g(id));
-CREATE TABLE d(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES e(id));
-ALTER TABLE g ENABLE ROW LEVEL SECURITY;
-ALTER TABLE e ENABLE ROW LEVEL SECURITY;
-ALTER TABLE f ENABLE ROW LEVEL SECURITY;
-ALTER TABLE d ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pg ON g FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY pe ON e FOR SELECT USING (
-  EXISTS (SELECT 1 FROM g WHERE g.id = e.nx AND g.owner_id = current_setting('app.user_id', true)));
-CREATE POLICY pf ON f FOR SELECT USING (
-  EXISTS (SELECT 1 FROM g WHERE g.id = f.nx AND g.owner_id = current_setting('app.user_id', true)));
-CREATE POLICY pd ON d FOR SELECT USING (
-  EXISTS (SELECT 1 FROM e WHERE e.id = d.nx AND e.owner_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(DIAMOND_INVALID);
+    let db = db_of(diamond_schema());
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -675,21 +573,8 @@ CREATE POLICY pd ON d FOR SELECT USING (
 /// no statement raises.
 #[test]
 fn an_update_clause_pointing_back_is_not_a_read_cycle() {
-    let db = db_of(
-        r"
-CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
-CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
-ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
-ALTER TABLE a ENABLE ROW LEVEL SECURITY;
-ALTER TABLE b ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pas ON a FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY pau ON a FOR UPDATE USING (
-  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)))
-  WITH CHECK (id IS NOT NULL);
-CREATE POLICY pb ON b FOR SELECT USING (
-  EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(UPDATE_BACK_REFERENCE_INVALID);
+    let db = db_of(update_back_reference_schema());
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -720,18 +605,8 @@ CREATE POLICY pb ON b FOR SELECT USING (
 /// it is not a loop. Probed: both reads succeed.
 #[test]
 fn a_cycle_through_a_table_without_row_level_security_is_not_a_cycle() {
-    let db = db_of(
-        r"
-CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
-CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
-ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
-ALTER TABLE a ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pa ON a FOR SELECT USING (
-  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
-CREATE POLICY pb ON b FOR SELECT USING (
-  EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(DISABLED_ROW_SECURITY_CYCLE_INVALID);
+    let db = db_of(disabled_row_security_cycle_schema());
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -757,20 +632,8 @@ CREATE POLICY pb ON b FOR SELECT USING (
 /// ownership policy that grants on its own, so nothing gates the grant closed by accident.
 #[test]
 fn a_read_cycle_survives_a_leg_dropped_by_confidence_filtering() {
-    let db = db_of(
-        r"
-CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
-CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
-ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
-ALTER TABLE a ENABLE ROW LEVEL SECURITY;
-ALTER TABLE b ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pa ON a FOR SELECT USING (
-  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
-CREATE POLICY pb_loop ON b FOR SELECT USING (
-  NOT EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
-CREATE POLICY pb_own ON b FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-",
-    );
+    assert_invalid_identity_schema(FILTERED_CYCLE_INVALID);
+    let db = db_of(filtered_cycle_schema());
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -889,17 +752,8 @@ CREATE POLICY docs_read ON docs FOR SELECT USING (viewer ~ 'x');
 /// relation "m"`.
 #[test]
 fn a_looping_membership_table_asks_for_no_tuples() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT);
-CREATE TABLE m(id INTEGER PRIMARY KEY, doc_id INTEGER REFERENCES docs(id), user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE m ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pm ON m FOR SELECT USING (EXISTS (SELECT 1 FROM m m2 WHERE m2.user_id = current_setting('app.user_id', true)));
-CREATE POLICY pd ON docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(LOOPING_MEMBERSHIP_INVALID);
+    let db = db_of(looping_membership_schema());
     assert_looping_membership_is_silent(&db, "the correlated membership spelling");
 }
 
@@ -908,16 +762,8 @@ CREATE POLICY pd ON docs FOR SELECT USING (
 /// does not exist.
 #[test]
 fn a_looping_uncorrelated_membership_table_asks_for_no_tuples() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT);
-CREATE TABLE m(id INTEGER PRIMARY KEY, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE m ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pm ON m FOR SELECT USING (EXISTS (SELECT 1 FROM m m2 WHERE m2.user_id = current_setting('app.user_id', true)));
-CREATE POLICY pd ON docs FOR SELECT USING (EXISTS (SELECT 1 FROM m WHERE m.user_id = current_setting('app.user_id', true)));
-",
-    );
+    assert_invalid_identity_schema(LOOPING_HOLDER_INVALID);
+    let db = db_of(looping_holder_schema());
     assert_looping_membership_is_silent(&db, "the uncorrelated membership spelling");
 }
 
@@ -981,4 +827,587 @@ fn assert_looping_membership_is_silent(db: &ParserDB, spelling: &str) {
         asking.is_empty(),
         "{spelling}: no relation reads 'm', so no query may load it: {asking:?}"
     );
+}
+
+const A_RECURSIVE_SELECT_POLICY_DENIES_READS_EVEN_WHEN_UNRECOGNIZED_SCHEMA: &str = r"
+CREATE TABLE t1(id INTEGER PRIMARY KEY, parent_id INTEGER, owner TEXT);
+ALTER TABLE t1 ENABLE ROW LEVEL SECURITY;
+CREATE POLICY t1_own ON t1 FOR SELECT USING (owner = current_setting('app.user_id', true));
+CREATE POLICY t1_tree ON t1 FOR SELECT USING (
+  EXISTS (SELECT 1 FROM t1 p WHERE p.id = t1.parent_id AND p.owner = current_setting('app.user_id', true)));
+";
+
+fn assert_invalid_identity_schema(schema: &str) {
+    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+        "{}{schema}",
+        crate::support::deployment::ROLES
+    ))
+    .expect_err("UUID identities cannot compare to text settings");
+    assert!(
+        matches!(
+            error,
+            rls2fga::parser::sql_parser::SchemaError::Schema(
+                sql_traits::errors::Error::UnresolvedOperator { .. }
+            )
+        ),
+        "{error:?}"
+    );
+}
+
+const SELF_READ_INVALID: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES docs(id), owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_tree ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM docs p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
+";
+
+fn self_read_schema() -> &'static str {
+    r"
+CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES docs(id), owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_tree ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM docs p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
+"
+}
+
+const JOINED_SELF_READ_INVALID: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
+CREATE TABLE doc_members(id UUID PRIMARY KEY, doc_id UUID REFERENCES docs(id), user_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM docs d2 JOIN doc_members dm ON dm.doc_id = d2.id
+          WHERE d2.id = docs.id AND dm.user_id = current_setting('app.user_id', true)));
+";
+
+fn joined_self_read_schema() -> &'static str {
+    r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+CREATE TABLE doc_members(id UUID PRIMARY KEY, doc_id UUID REFERENCES docs(id), user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM docs d2 JOIN doc_members dm ON dm.doc_id = d2.id
+          WHERE d2.id = docs.id AND dm.user_id = current_setting('app.user_id', true)));
+"
+}
+
+const NON_SELECT_SELF_READ_INVALID: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES docs(id), owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_del ON docs FOR DELETE USING (
+  EXISTS (SELECT 1 FROM docs p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
+";
+
+fn non_select_self_read_schema() -> &'static str {
+    r"
+CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES docs(id), owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_del ON docs FOR DELETE USING (
+  EXISTS (SELECT 1 FROM docs p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
+"
+}
+
+const THREE_TABLE_CYCLE_INVALID: &str = r"
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER);
+CREATE TABLE c(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
+ALTER TABLE b ADD CONSTRAINT b_c FOREIGN KEY (nx) REFERENCES c(id);
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+ALTER TABLE c ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pa ON a FOR SELECT USING (owner_id = current_setting('app.user_id', true)
+  OR EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pb ON b FOR SELECT USING (owner_id = current_setting('app.user_id', true)
+  OR EXISTS (SELECT 1 FROM c WHERE c.id = b.nx AND c.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pc ON c FOR SELECT USING (owner_id = current_setting('app.user_id', true)
+  OR EXISTS (SELECT 1 FROM a WHERE a.id = c.nx AND a.owner_id = current_setting('app.user_id', true)));
+";
+
+fn three_table_cycle_schema() -> &'static str {
+    r"
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
+CREATE TABLE c(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
+ALTER TABLE b ADD CONSTRAINT b_c FOREIGN KEY (nx) REFERENCES c(id);
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+ALTER TABLE c ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pa ON a FOR SELECT USING (owner_id = current_setting('app.user_id', true)
+  OR EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pb ON b FOR SELECT USING (owner_id = current_setting('app.user_id', true)
+  OR EXISTS (SELECT 1 FROM c WHERE c.id = b.nx AND c.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pc ON c FOR SELECT USING (owner_id = current_setting('app.user_id', true)
+  OR EXISTS (SELECT 1 FROM a WHERE a.id = c.nx AND a.owner_id = current_setting('app.user_id', true)));
+"
+}
+
+const REACHES_CYCLE_INVALID: &str = r"
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER REFERENCES a(id));
+CREATE TABLE x(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+ALTER TABLE x ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pa ON a FOR SELECT USING (
+  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pb ON b FOR SELECT USING (
+  EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY px ON x FOR SELECT USING (owner_id = current_setting('app.user_id', true)
+  OR EXISTS (SELECT 1 FROM a WHERE a.id = x.nx AND a.owner_id = current_setting('app.user_id', true)));
+";
+
+fn reaches_cycle_schema() -> &'static str {
+    r"
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
+CREATE TABLE x(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+ALTER TABLE x ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pa ON a FOR SELECT USING (
+  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pb ON b FOR SELECT USING (
+  EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY px ON x FOR SELECT USING (owner_id = current_setting('app.user_id', true)
+  OR EXISTS (SELECT 1 FROM a WHERE a.id = x.nx AND a.owner_id = current_setting('app.user_id', true)));
+"
+}
+
+const RESTRICTIVE_CYCLE_INVALID: &str = r"
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pa ON a FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY par ON a AS RESTRICTIVE FOR SELECT USING (
+  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pb ON b FOR SELECT USING (
+  EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
+";
+
+fn restrictive_cycle_schema() -> &'static str {
+    r"
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pa ON a FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY par ON a AS RESTRICTIVE FOR SELECT USING (
+  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pb ON b FOR SELECT USING (
+  EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
+"
+}
+
+const WRITE_READS_CYCLE_INVALID: &str = r"
+CREATE TABLE docs(id INTEGER PRIMARY KEY, owner_id UUID);
+CREATE TABLE m(id INTEGER PRIMARY KEY, doc_id INTEGER REFERENCES docs(id), user_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE m ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pm ON m FOR SELECT USING (EXISTS (SELECT 1 FROM m m2 WHERE m2.user_id = current_setting('app.user_id', true)));
+CREATE POLICY pds ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY pdi_plain ON docs FOR INSERT WITH CHECK (owner_id = current_setting('app.user_id', true));
+CREATE POLICY pdi_loop ON docs FOR INSERT WITH CHECK (
+  EXISTS (SELECT 1 FROM m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
+";
+
+fn write_reads_cycle_schema() -> &'static str {
+    r"
+CREATE TABLE docs(id INTEGER PRIMARY KEY, owner_id TEXT);
+CREATE TABLE m(id INTEGER PRIMARY KEY, doc_id INTEGER REFERENCES docs(id), user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE m ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pm ON m FOR SELECT USING (EXISTS (SELECT 1 FROM m m2 WHERE m2.user_id = current_setting('app.user_id', true)));
+CREATE POLICY pds ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY pdi_plain ON docs FOR INSERT WITH CHECK (owner_id = current_setting('app.user_id', true));
+CREATE POLICY pdi_loop ON docs FOR INSERT WITH CHECK (
+  EXISTS (SELECT 1 FROM m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
+"
+}
+
+const UPDATE_CHECK_READS_CYCLE_INVALID: &str = r"
+CREATE TABLE docs(id INTEGER PRIMARY KEY, owner_id UUID);
+CREATE TABLE m(id INTEGER PRIMARY KEY, doc_id INTEGER REFERENCES docs(id), user_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE m ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pm ON m FOR SELECT USING (EXISTS (SELECT 1 FROM m m2 WHERE m2.user_id = current_setting('app.user_id', true)));
+CREATE POLICY pds ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY pdu ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id', true)) WITH CHECK (
+  EXISTS (SELECT 1 FROM m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
+";
+
+fn update_check_reads_cycle_schema() -> &'static str {
+    r"
+CREATE TABLE docs(id INTEGER PRIMARY KEY, owner_id TEXT);
+CREATE TABLE m(id INTEGER PRIMARY KEY, doc_id INTEGER REFERENCES docs(id), user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE m ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pm ON m FOR SELECT USING (EXISTS (SELECT 1 FROM m m2 WHERE m2.user_id = current_setting('app.user_id', true)));
+CREATE POLICY pds ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY pdu ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id', true)) WITH CHECK (
+  EXISTS (SELECT 1 FROM m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
+"
+}
+
+const QUALIFIED_CYCLE_INVALID: &str = r"
+CREATE SCHEMA app;
+CREATE TABLE app.docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES app.docs(id), owner_id UUID);
+ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_tree ON app.docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM app.docs p WHERE p.id = app.docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
+";
+
+fn qualified_cycle_schema() -> &'static str {
+    r"
+CREATE SCHEMA app;
+CREATE TABLE app.docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES app.docs(id), owner_id TEXT);
+ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_tree ON app.docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM app.docs p WHERE p.id = app.docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
+"
+}
+
+const UNREACHABLE_ROLE_CYCLE_INVALID: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES docs(id), owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_tree ON docs FOR SELECT TO auditor USING (
+  EXISTS (SELECT 1 FROM docs p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
+";
+
+const UNRESOLVED_ROLE_CYCLE_SCHEMA: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES docs(id), owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_tree ON docs FOR SELECT TO auditor USING (
+  EXISTS (SELECT 1 FROM docs p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
+";
+
+fn unreachable_role_cycle_schema() -> &'static str {
+    r"
+CREATE ROLE auditor;
+CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES docs(id), owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_tree ON docs FOR SELECT TO auditor USING (
+  EXISTS (SELECT 1 FROM docs p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
+"
+}
+
+const DIAMOND_INVALID: &str = r"
+CREATE TABLE g(id INTEGER PRIMARY KEY, owner_id UUID);
+CREATE TABLE e(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER REFERENCES g(id));
+CREATE TABLE f(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER REFERENCES g(id));
+CREATE TABLE d(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER REFERENCES e(id));
+ALTER TABLE g ENABLE ROW LEVEL SECURITY;
+ALTER TABLE e ENABLE ROW LEVEL SECURITY;
+ALTER TABLE f ENABLE ROW LEVEL SECURITY;
+ALTER TABLE d ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pg ON g FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY pe ON e FOR SELECT USING (
+  EXISTS (SELECT 1 FROM g WHERE g.id = e.nx AND g.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pf ON f FOR SELECT USING (
+  EXISTS (SELECT 1 FROM g WHERE g.id = f.nx AND g.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pd ON d FOR SELECT USING (
+  EXISTS (SELECT 1 FROM e WHERE e.id = d.nx AND e.owner_id = current_setting('app.user_id', true)));
+";
+
+fn diamond_schema() -> &'static str {
+    r"
+CREATE TABLE g(id INTEGER PRIMARY KEY, owner_id TEXT);
+CREATE TABLE e(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES g(id));
+CREATE TABLE f(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES g(id));
+CREATE TABLE d(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES e(id));
+ALTER TABLE g ENABLE ROW LEVEL SECURITY;
+ALTER TABLE e ENABLE ROW LEVEL SECURITY;
+ALTER TABLE f ENABLE ROW LEVEL SECURITY;
+ALTER TABLE d ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pg ON g FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY pe ON e FOR SELECT USING (
+  EXISTS (SELECT 1 FROM g WHERE g.id = e.nx AND g.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pf ON f FOR SELECT USING (
+  EXISTS (SELECT 1 FROM g WHERE g.id = f.nx AND g.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pd ON d FOR SELECT USING (
+  EXISTS (SELECT 1 FROM e WHERE e.id = d.nx AND e.owner_id = current_setting('app.user_id', true)));
+"
+}
+
+const UPDATE_BACK_REFERENCE_INVALID: &str = r"
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pas ON a FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY pau ON a FOR UPDATE USING (
+  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)))
+  WITH CHECK (id IS NOT NULL);
+CREATE POLICY pb ON b FOR SELECT USING (
+  EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
+";
+
+fn update_back_reference_schema() -> &'static str {
+    r"
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pas ON a FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY pau ON a FOR UPDATE USING (
+  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)))
+  WITH CHECK (id IS NOT NULL);
+CREATE POLICY pb ON b FOR SELECT USING (
+  EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
+"
+}
+
+const DISABLED_ROW_SECURITY_CYCLE_INVALID: &str = r"
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pa ON a FOR SELECT USING (
+  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pb ON b FOR SELECT USING (
+  EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
+";
+
+fn disabled_row_security_cycle_schema() -> &'static str {
+    r"
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pa ON a FOR SELECT USING (
+  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pb ON b FOR SELECT USING (
+  EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
+"
+}
+
+const FILTERED_CYCLE_INVALID: &str = r"
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id UUID, nx INTEGER REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pa ON a FOR SELECT USING (
+  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pb_loop ON b FOR SELECT USING (
+  NOT EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pb_own ON b FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+";
+
+fn filtered_cycle_schema() -> &'static str {
+    r"
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pa ON a FOR SELECT USING (
+  EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pb_loop ON b FOR SELECT USING (
+  NOT EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY pb_own ON b FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+"
+}
+
+const LOOPING_MEMBERSHIP_INVALID: &str = r"
+CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT);
+CREATE TABLE m(id INTEGER PRIMARY KEY, doc_id INTEGER REFERENCES docs(id), user_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE m ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pm ON m FOR SELECT USING (EXISTS (SELECT 1 FROM m m2 WHERE m2.user_id = current_setting('app.user_id', true)));
+CREATE POLICY pd ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
+";
+
+fn looping_membership_schema() -> &'static str {
+    r"
+CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT);
+CREATE TABLE m(id INTEGER PRIMARY KEY, doc_id INTEGER REFERENCES docs(id), user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE m ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pm ON m FOR SELECT USING (EXISTS (SELECT 1 FROM m m2 WHERE m2.user_id = current_setting('app.user_id', true)));
+CREATE POLICY pd ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
+"
+}
+
+const LOOPING_HOLDER_INVALID: &str = r"
+CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT);
+CREATE TABLE m(id INTEGER PRIMARY KEY, user_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE m ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pm ON m FOR SELECT USING (EXISTS (SELECT 1 FROM m m2 WHERE m2.user_id = current_setting('app.user_id', true)));
+CREATE POLICY pd ON docs FOR SELECT USING (EXISTS (SELECT 1 FROM m WHERE m.user_id = current_setting('app.user_id', true)));
+";
+
+fn looping_holder_schema() -> &'static str {
+    r"
+CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT);
+CREATE TABLE m(id INTEGER PRIMARY KEY, user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE m ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pm ON m FOR SELECT USING (EXISTS (SELECT 1 FROM m m2 WHERE m2.user_id = current_setting('app.user_id', true)));
+CREATE POLICY pd ON docs FOR SELECT USING (EXISTS (SELECT 1 FROM m WHERE m.user_id = current_setting('app.user_id', true)));
+"
+}
+
+#[test]
+fn a_read_cycle_through_an_unknown_timestamp_with_text_owners_denies_both() {
+    let db = db_of(unknown_timestamp_cycle_schema());
+    let outputs = translator(ConfidenceLevel::B)
+        .translate(&db)
+        .expect("translation should plan")
+        .outputs_accepting_gaps();
+    let dsl = outputs.model();
+    for table in ["a", "b"] {
+        assert_eq!(
+            relation_definition(&dsl, table, "can_select").as_deref(),
+            Some("no_access"),
+            "every read of '{table}' raises infinite recursion:\n{dsl}"
+        );
+        assert!(
+            outputs.notes().iter().any(|note| {
+                note.subject() == format!("public.{table}")
+                    && note.message().contains("infinite recursion")
+            }),
+            "no note walks the loop for '{table}', got {:#?}",
+            outputs.notes()
+        );
+    }
+}
+
+fn unknown_timestamp_cycle_schema() -> &'static str {
+    r"
+CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER, expires TIMESTAMPTZ);
+CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
+ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pa ON a FOR SELECT USING (expires > '2026-01-01 09:00'
+  AND EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_user));
+CREATE POLICY pb ON b FOR SELECT USING (owner_id = current_user
+  OR EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_user));
+"
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
+    let mut cases = Vec::new();
+    let mut add = |name: String, schema: String, translator| {
+        cases.push(crate::support::catalog::CatalogCase {
+            name: format!("footgun_recursion::{name}"),
+            schema: format!("{}{}", crate::support::deployment::ROLES, schema),
+            translator,
+            session_time_zone: None,
+        });
+    };
+    add(
+        "unknown_timestamp_cycle".to_owned(),
+        unknown_timestamp_cycle_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "self_read".to_owned(),
+        self_read_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "joined_self_read".to_owned(),
+        joined_self_read_schema().to_owned(),
+        translator(ConfidenceLevel::A),
+    );
+    add(
+        "non_select_self_read".to_owned(),
+        non_select_self_read_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "three_table_cycle".to_owned(),
+        three_table_cycle_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "reaches_cycle".to_owned(),
+        reaches_cycle_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "restrictive_cycle".to_owned(),
+        restrictive_cycle_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "write_reads_cycle".to_owned(),
+        write_reads_cycle_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "update_check_reads_cycle".to_owned(),
+        update_check_reads_cycle_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "qualified_cycle".to_owned(),
+        qualified_cycle_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "unreachable_role_cycle".to_owned(),
+        unreachable_role_cycle_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "diamond".to_owned(),
+        diamond_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "update_back_reference".to_owned(),
+        update_back_reference_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "disabled_row_security_cycle".to_owned(),
+        disabled_row_security_cycle_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "filtered_cycle".to_owned(),
+        filtered_cycle_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "looping_membership".to_owned(),
+        looping_membership_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "looping_holder".to_owned(),
+        looping_holder_schema().to_owned(),
+        translator(ConfidenceLevel::B),
+    );
+    for command in ["SELECT", "ALL"] {
+        add(
+            format!("cycle_pair/{command}"),
+            cycle_pair_schema(command, "TEXT"),
+            translator(ConfidenceLevel::B),
+        );
+    }
+    add(
+        "a_recursive_select_policy_denies_reads_even_when_unrecognized".to_string(),
+        A_RECURSIVE_SELECT_POLICY_DENIES_READS_EVEN_WHEN_UNRECOGNIZED_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    cases
 }

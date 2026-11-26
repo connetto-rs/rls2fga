@@ -346,6 +346,15 @@ where
     lookup_table(db, name).map(table_identity)
 }
 
+/// The table a statement wrote as `name`, named in a message by its resolved identity so
+/// every catalog spelling of it reads the same, and as written where it does not resolve.
+pub(crate) fn displayed_table<DB>(db: &DB, name: &str) -> String
+where
+    DB: sql_traits::prelude::DatabaseLike,
+{
+    resolve_table_id(db, name).map_or_else(|| name.to_string(), |table| table.to_string())
+}
+
 /// Resolve an identity in its own schema, independently of the session search path.
 pub(crate) fn lookup_table_id<'db, DB>(
     db: &'db DB,

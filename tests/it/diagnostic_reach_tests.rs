@@ -15,6 +15,7 @@
 //! which is how this one came to look unreached.
 
 use rls2fga::generator::tuple_generator::SkippedTuples;
+use rls2fga::parser::sql_parser::{parse_schema, SchemaError};
 use rls2fga::translator::Outputs;
 use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::TranslationNote;
@@ -30,8 +31,12 @@ fn reported(
     registry: Option<&str>,
     level: ConfidenceLevel,
 ) -> (Vec<String>, Vec<String>) {
-    let (classified, db, reg) = support::classify_sql(sql, registry);
-    let planned = support::plan_at(classified, &db, &reg, level);
+    let planned = translate(
+        sql,
+        registry,
+        level,
+        support::deployment::caller_deployment(),
+    );
     let notes = planned
         .notes()
         .iter()
@@ -99,12 +104,12 @@ fn reported_acting_as(
     acting: &[&str],
     level: ConfidenceLevel,
 ) -> (Vec<String>, Outputs) {
-    let (classified, db, reg) = support::classify_with(
+    let planned = translate(
         sql,
         None,
-        &caller_deployment_acting_as(acting, [caller("app.user_id")]),
+        level,
+        caller_deployment_acting_as(acting, [caller("app.user_id")]),
     );
-    let planned = support::plan_at(classified, &db, &reg, level);
     let notes = planned
         .notes()
         .iter()
@@ -118,15 +123,7 @@ fn reported_acting_as(
 /// relation in the model has to answer.
 #[test]
 fn a_bypassing_acting_role_is_reported() {
-    let (notes, planned) = reported_acting_as(
-        "CREATE ROLE auditor NOLOGIN BYPASSRLS;
-CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-GRANT SELECT ON docs TO auditor;",
-        &["auditor"],
-        ConfidenceLevel::B,
-    );
+    let (notes, planned) = reported_acting_as(BYPASS_ROLE, &["auditor"], ConfidenceLevel::B);
     assert_reports("bypassing role", &notes, "'auditor'");
     assert_reports("bypassing role", &notes, "BYPASSRLS");
     let select = planned
@@ -154,43 +151,64 @@ GRANT SELECT ON docs TO auditor;",
 /// children's rows and the operator has to know which tables those are.
 #[test]
 fn an_inheritance_parent_reading_its_own_rows_is_reported() {
-    let (notes, _) = reported(
-        "CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
-CREATE TABLE archived_docs() INHERITS (docs);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));",
-        None,
-        ConfidenceLevel::B,
-    );
+    let (notes, _) = reported(INHERITANCE_PARENT, None, ConfidenceLevel::B);
     assert_reports("inheritance parent", &notes, "archived_docs");
 }
 
-/// A membership correlated against an absent column makes the schema invalid.
-#[test]
-fn a_bridge_on_an_absent_column_is_refused() {
-    let sql = "CREATE TABLE users(id TEXT PRIMARY KEY);
+fn bridge_schema(declare_column: bool) -> String {
+    let declaration = if declare_column {
+        ", missing_col TEXT"
+    } else {
+        ""
+    };
+    format!(
+        "CREATE TABLE users(id TEXT PRIMARY KEY);
 CREATE TABLE projects(id TEXT PRIMARY KEY, owner_id TEXT);
 CREATE TABLE members(project_id TEXT REFERENCES projects(id), user_id TEXT);
-CREATE TABLE docs(id TEXT PRIMARY KEY, body TEXT);
+CREATE TABLE docs(id TEXT PRIMARY KEY, body TEXT{declaration});
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY dp ON docs FOR SELECT
     USING (EXISTS (SELECT 1 FROM members WHERE members.project_id = docs.missing_col
-        AND members.user_id = current_setting('app.user_id')));";
-    assert_eq!(support::deployment::unknown_column(sql), "docs.missing_col");
+        AND members.user_id = current_setting('app.user_id')));"
+    )
+}
+
+#[test]
+fn a_bridge_on_an_absent_column_is_refused() {
+    let error = parse_schema(&bridge_schema(false)).expect_err("missing_col is absent");
+    assert!(matches!(
+        error,
+        SchemaError::Schema(sql_traits::errors::Error::UnknownColumn { .. })
+    ));
+    assert_eq!(
+        support::deployment::unknown_column(&bridge_schema(false)),
+        "docs.missing_col"
+    );
+}
+
+#[test]
+fn a_bridge_on_a_declared_column_is_translated() {
+    let outputs = translate(
+        &bridge_schema(true),
+        None,
+        ConfidenceLevel::B,
+        support::deployment::caller_deployment(),
+    );
+    assert!(outputs
+        .tuple_queries()
+        .iter()
+        .any(|query| query.sql.contains("\"missing_col\"")));
+    assert!(outputs
+        .tuple_queries()
+        .iter()
+        .all(|query| query.skipped.is_none()));
 }
 
 /// Ownership on a table nothing can name a row of emits no tuple, and says which column
 /// it looked for.
 #[test]
 fn ownership_without_a_row_identity_is_skipped() {
-    let (_, skips) = reported(
-        "CREATE TABLE users(id TEXT PRIMARY KEY);
-CREATE TABLE docs(owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));",
-        None,
-        ConfidenceLevel::B,
-    );
+    let (_, skips) = reported(NO_IDENTITY, None, ConfidenceLevel::B);
     assert_reports(
         "no row identity",
         &skips,
@@ -203,16 +221,12 @@ CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_i
 /// to notice that the text opens with a comment.
 #[test]
 fn a_gap_carries_its_reason_and_a_statement_carries_none() {
-    let (classified, db, registry) = support::classify_sql(
-        "CREATE TABLE docs(owner_id TEXT);
-CREATE TABLE memos(id TEXT PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY memos_owner ON memos FOR SELECT USING (owner_id = current_setting('app.user_id'));",
+    let planned = translate(
+        GAP_AND_STATEMENT,
         None,
+        ConfidenceLevel::B,
+        support::deployment::caller_deployment(),
     );
-    let planned = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
     let queries = planned.tuple_queries();
 
     assert!(
@@ -243,12 +257,7 @@ CREATE POLICY memos_owner ON memos FOR SELECT USING (owner_id = current_setting(
 #[test]
 fn an_owner_pointer_without_a_row_identity_is_skipped() {
     let (_, skips) = reported(
-        &format!(
-            "CREATE TABLE users(id TEXT PRIMARY KEY);{GRANT_TABLE}
-CREATE TABLE docs(owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (get_owner_role(current_setting('app.user_id'), owner_id) >= 2);"
-        ),
+        &owner_without_identity_schema(),
         Some(GRANTS),
         ConfidenceLevel::B,
     );
@@ -264,12 +273,7 @@ CREATE POLICY p ON docs FOR SELECT USING (get_owner_role(current_setting('app.us
 #[test]
 fn an_owner_pointer_without_a_column_is_skipped() {
     let (_, skips) = reported(
-        &format!(
-            "CREATE TABLE users(id TEXT PRIMARY KEY);{GRANT_TABLE}
-CREATE TABLE docs(id TEXT PRIMARY KEY, title TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (get_owner_role(current_setting('app.user_id'), lower(title)) >= 2);"
-        ),
+        &owner_without_column_schema(),
         Some(GRANTS),
         ConfidenceLevel::B,
     );
@@ -284,12 +288,7 @@ CREATE POLICY p ON docs FOR SELECT USING (get_owner_role(current_setting('app.us
 /// expansion cannot name a subject type either.
 #[test]
 fn a_grant_without_a_principal_table_is_skipped_twice() {
-    let sql = format!(
-        "{GRANT_TABLE}
-CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (get_owner_role(current_setting('app.user_id'), owner_id) >= 2);"
-    );
+    let sql = grant_without_principal_schema();
     let (_, skips) = reported(&sql, Some(GRANTS), ConfidenceLevel::B);
     assert_reports(
         "no user principal",
@@ -307,13 +306,7 @@ CREATE POLICY p ON docs FOR SELECT USING (get_owner_role(current_setting('app.us
 #[test]
 fn a_team_arm_without_a_team_table_is_skipped() {
     let (_, skips) = reported(
-        &format!(
-            "CREATE TABLE users(id TEXT PRIMARY KEY);
-CREATE TABLE team_members(user_id TEXT, team_id TEXT);{GRANT_TABLE}
-CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (get_owner_role(current_setting('app.user_id'), owner_id) >= 2);"
-        ),
+        &team_without_table_schema(),
         Some(GRANTS_WITH_TEAMS),
         ConfidenceLevel::B,
     );
@@ -329,17 +322,12 @@ CREATE POLICY p ON docs FOR SELECT USING (get_owner_role(current_setting('app.us
 /// guard beside the threshold is a shape the translator leaves to the application.
 #[test]
 fn an_attribute_left_to_the_application_is_reported_and_skipped() {
-    let (classified, db, registry) = support::classify_sql(
-        &format!(
-            "{GRANT_TABLE}
-CREATE TABLE ownables(id TEXT PRIMARY KEY, owner_id TEXT, status TEXT);
-ALTER TABLE ownables ENABLE ROW LEVEL SECURITY;
-CREATE POLICY ownables_update ON ownables FOR UPDATE
-    USING (get_owner_role(current_setting('app.user_id'), owner_id) >= 3 AND status LIKE 'live%');"
-        ),
+    let planned = translate(
+        &runtime_attribute_schema(),
         Some(GRANTS),
+        ConfidenceLevel::C,
+        support::deployment::caller_deployment(),
     );
-    let planned = support::plan_at(classified, &db, &registry, ConfidenceLevel::C);
     let notes: Vec<String> = planned
         .notes()
         .iter()
@@ -363,13 +351,7 @@ CREATE POLICY ownables_update ON ownables FOR UPDATE
 /// An expression nobody classified, retained because the threshold was lowered to keep it.
 #[test]
 fn an_unclassified_expression_is_skipped() {
-    let (_, skips) = reported(
-        "CREATE TABLE docs(id TEXT PRIMARY KEY, data JSONB);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (data ->> 'kind' = 'public');",
-        None,
-        ConfidenceLevel::D,
-    );
+    let (_, skips) = reported(UNCLASSIFIED, None, ConfidenceLevel::D);
     assert_reports("unclassified", &skips, "unsupported pattern Unknown");
 }
 
@@ -383,13 +365,7 @@ CREATE POLICY p ON docs FOR SELECT USING (data ->> 'kind' = 'public');",
 /// both classify as unrecognized instead, which is what made it look unreachable.
 #[test]
 fn an_attribute_the_row_does_not_decide_is_reported_and_skipped() {
-    let (notes, skips) = reported(
-        "CREATE TABLE docs(id TEXT PRIMARY KEY, status TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (status LIKE 'draft%');",
-        None,
-        ConfidenceLevel::C,
-    );
+    let (notes, skips) = reported(ATTRIBUTE, None, ConfidenceLevel::C);
     assert_reports(
         "standalone attribute",
         &notes,
@@ -411,21 +387,225 @@ CREATE POLICY p ON docs FOR SELECT USING (status LIKE 'draft%');",
 /// Fires at the default threshold, so an operator meets it without lowering anything.
 #[test]
 fn a_parent_rule_that_cannot_be_translated_is_reported() {
-    let (notes, _) = reported(
-        "CREATE TABLE members(project_id TEXT, user_id TEXT);
+    let (notes, _) = reported(PARENT_RULE, None, ConfidenceLevel::B);
+    assert_reports(
+        "parent rule untranslated",
+        &notes,
+        "Parent inheritance from 'public.projects' could not translate the parent-side rule",
+    );
+}
+
+const BYPASS_ROLE: &str = "CREATE ROLE auditor NOLOGIN BYPASSRLS;
+CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+GRANT SELECT ON docs TO auditor;";
+
+const INHERITANCE_PARENT: &str = "CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE TABLE archived_docs() INHERITS (docs);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));";
+
+const NO_IDENTITY: &str = "CREATE TABLE users(id TEXT PRIMARY KEY);
+CREATE TABLE docs(owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));";
+
+const GAP_AND_STATEMENT: &str = "CREATE TABLE docs(owner_id TEXT);
+CREATE TABLE memos(id TEXT PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY memos_owner ON memos FOR SELECT USING (owner_id = current_setting('app.user_id'));";
+
+const UNCLASSIFIED: &str = "CREATE TABLE docs(id TEXT PRIMARY KEY, data JSONB);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (data ->> 'kind' = 'public');";
+
+const ATTRIBUTE: &str = "CREATE TABLE docs(id TEXT PRIMARY KEY, status TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (status LIKE 'draft%');";
+
+const PARENT_RULE: &str = "CREATE TABLE members(project_id TEXT, user_id TEXT);
 ALTER TABLE members ENABLE ROW LEVEL SECURITY;
 CREATE TABLE projects(id TEXT PRIMARY KEY);
 CREATE TABLE docs(id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id));
 ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY pp ON projects FOR SELECT USING (true);
-CREATE POLICY dp ON docs FOR SELECT USING (project_id IN (SELECT id FROM projects WHERE id IN (SELECT project_id FROM members WHERE user_id = current_setting('app.user_id'))));",
+CREATE POLICY dp ON docs FOR SELECT USING (project_id IN (SELECT id FROM projects WHERE id IN (SELECT project_id FROM members WHERE user_id = current_setting('app.user_id'))));";
+
+fn owner_without_identity_schema() -> String {
+    format!(
+            "CREATE TABLE users(id TEXT PRIMARY KEY);{GRANT_TABLE}
+CREATE TABLE docs(owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (get_owner_role(current_setting('app.user_id'), owner_id) >= 2);"
+        )
+}
+
+fn owner_without_column_schema() -> String {
+    format!(
+            "CREATE TABLE users(id TEXT PRIMARY KEY);{GRANT_TABLE}
+CREATE TABLE docs(id TEXT PRIMARY KEY, title TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (get_owner_role(current_setting('app.user_id'), lower(title)) >= 2);"
+        )
+}
+
+fn team_without_table_schema() -> String {
+    format!(
+            "CREATE TABLE users(id TEXT PRIMARY KEY);
+CREATE TABLE team_members(user_id TEXT, team_id TEXT);{GRANT_TABLE}
+CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (get_owner_role(current_setting('app.user_id'), owner_id) >= 2);"
+        )
+}
+
+fn runtime_attribute_schema() -> String {
+    format!(
+        "{GRANT_TABLE}
+CREATE TABLE ownables(id TEXT PRIMARY KEY, owner_id TEXT, status TEXT);
+ALTER TABLE ownables ENABLE ROW LEVEL SECURITY;
+CREATE POLICY ownables_update ON ownables FOR UPDATE
+    USING (get_owner_role(current_setting('app.user_id'), owner_id) >= 3 AND status LIKE 'live%');"
+    )
+}
+
+fn grant_without_principal_schema() -> String {
+    let sql = format!(
+        "{GRANT_TABLE}
+CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (get_owner_role(current_setting('app.user_id'), owner_id) >= 2);"
+    );
+    sql
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
+    let mut cases = Vec::new();
+    let mut add = |name: &str, sql: &str, registry, level, deployment| {
+        cases.push(support::catalog::CatalogCase {
+            name: format!("diagnostic_reach::{name}"),
+            schema: format!("{}{sql}", support::deployment::ROLES),
+            translator: translator(registry, level, deployment),
+            session_time_zone: None,
+        });
+    };
+    add(
+        "bypass",
+        BYPASS_ROLE,
         None,
         ConfidenceLevel::B,
+        caller_deployment_acting_as(&["auditor"], [caller("app.user_id")]),
     );
-    assert_reports(
-        "parent rule untranslated",
-        &notes,
-        "Parent inheritance from 'public.projects' could not translate the parent-side rule",
-    );
+    for (name, sql, registry, level) in [
+        (
+            "inheritance_parent",
+            INHERITANCE_PARENT.to_string(),
+            None,
+            ConfidenceLevel::B,
+        ),
+        (
+            "no_identity",
+            NO_IDENTITY.to_string(),
+            None,
+            ConfidenceLevel::B,
+        ),
+        (
+            "gap_and_statement",
+            GAP_AND_STATEMENT.to_string(),
+            None,
+            ConfidenceLevel::B,
+        ),
+        (
+            "owner_without_identity",
+            owner_without_identity_schema(),
+            Some(GRANTS),
+            ConfidenceLevel::B,
+        ),
+        (
+            "owner_without_column",
+            owner_without_column_schema(),
+            Some(GRANTS),
+            ConfidenceLevel::B,
+        ),
+        (
+            "grant_without_principal",
+            grant_without_principal_schema(),
+            Some(GRANTS),
+            ConfidenceLevel::B,
+        ),
+        (
+            "team_without_table",
+            team_without_table_schema(),
+            Some(GRANTS_WITH_TEAMS),
+            ConfidenceLevel::B,
+        ),
+        (
+            "runtime_attribute",
+            runtime_attribute_schema(),
+            Some(GRANTS),
+            ConfidenceLevel::C,
+        ),
+        (
+            "unclassified",
+            UNCLASSIFIED.to_string(),
+            None,
+            ConfidenceLevel::D,
+        ),
+        ("attribute", ATTRIBUTE.to_string(), None, ConfidenceLevel::C),
+        (
+            "parent_rule",
+            PARENT_RULE.to_string(),
+            None,
+            ConfidenceLevel::B,
+        ),
+        (
+            "declared_bridge",
+            bridge_schema(true),
+            None,
+            ConfidenceLevel::B,
+        ),
+    ] {
+        add(
+            name,
+            &sql,
+            registry,
+            level,
+            support::deployment::caller_deployment(),
+        );
+    }
+    cases
+}
+
+fn translator(
+    registry_json: Option<&str>,
+    level: ConfidenceLevel,
+    deployment: rls2fga::parser::sql_parser::Deployment,
+) -> rls2fga::translator::Translator {
+    let mut registry = rls2fga::classifier::function_registry::FunctionRegistry::new();
+    if let Some(json) = registry_json {
+        registry
+            .load_from_json(json)
+            .expect("registry should parse");
+    }
+    rls2fga::translator::TranslatorBuilder::new(deployment)
+        .with_registry(registry)
+        .with_min_confidence(level)
+        .build()
+}
+
+fn translate(
+    sql: &str,
+    registry: Option<&str>,
+    level: ConfidenceLevel,
+    deployment: rls2fga::parser::sql_parser::Deployment,
+) -> Outputs {
+    translator(registry, level, deployment)
+        .translate(&support::deployment::db(sql))
+        .expect("translation should plan")
+        .outputs_accepting_gaps()
 }

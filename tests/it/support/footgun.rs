@@ -80,16 +80,24 @@ CREATE POLICY tiers_cap ON tiers AS RESTRICTIVE FOR SELECT USING (
 /// A `parent` and its `child` with 60-character names that over-run `OpenFGA`'s limits,
 /// the update policy addressed to `role` when given.
 pub(crate) fn overlength_name_schema(role: Option<&str>) -> String {
+    overlength_name_schema_with_owner_type(role, "UUID")
+}
+
+pub(crate) fn valid_overlength_name_schema(role: Option<&str>) -> String {
+    overlength_name_schema_with_owner_type(role, "TEXT")
+}
+
+fn overlength_name_schema_with_owner_type(role: Option<&str>, owner_type: &str) -> String {
     let long_column = "c".repeat(60);
     let long_table = "t".repeat(60);
     let long_parent = "p".repeat(60);
     format!(
-        "CREATE TABLE {long_parent}(id UUID PRIMARY KEY, owner_id TEXT);\n\
+        "CREATE TABLE {long_parent}(id UUID PRIMARY KEY, owner_id {owner_type});\n\
          ALTER TABLE {long_parent} ENABLE ROW LEVEL SECURITY;\n\
          CREATE POLICY parent_sel ON {long_parent} FOR SELECT USING (owner_id = current_setting('app.user_id', true));\n\
          CREATE TABLE {long_table}(\n\
            id UUID PRIMARY KEY,\n\
-           {long_column}_id TEXT,\n\
+           {long_column}_id {owner_type},\n\
            parent_ref UUID REFERENCES {long_parent}(id)\n\
          );\n\
          ALTER TABLE {long_table} ENABLE ROW LEVEL SECURITY;\n\
@@ -501,12 +509,13 @@ CREATE POLICY projects_select ON projects FOR SELECT USING (
         AND m.user_id = ANY(string_to_array(current_setting('app.subjects', true), ','))));
 ";
 
+pub(crate) fn membership_schema(clause: &str) -> String {
+    format!("{MEMBERSHIP_SCHEMA}CREATE POLICY docs_members ON docs FOR SELECT USING ({clause});")
+}
+
 /// Model and tuples for a single `SELECT` policy over `MEMBERSHIP_SCHEMA`.
 pub(crate) fn membership_translation(clause: &str) -> (String, String) {
-    let sql = format!(
-        "{MEMBERSHIP_SCHEMA}CREATE POLICY docs_members ON docs FOR SELECT USING ({clause});"
-    );
-    translation(&sql)
+    translation(&membership_schema(clause))
 }
 
 /// Whatever is wrong with the refusal of `clause`, across the classification, the model,
@@ -516,9 +525,7 @@ pub(crate) fn membership_translation(clause: &str) -> (String, String) {
 /// of stopping at the first, which is how a guard wired into one extractor and not the
 /// other stays hidden.
 pub(crate) fn shaped_membership_subquery_complaints(clause: &str, shaping: &str) -> Vec<String> {
-    let db = db_of(&format!(
-        "{MEMBERSHIP_SCHEMA}CREATE POLICY docs_members ON docs FOR SELECT USING ({clause});"
-    ));
+    let db = db_of(&membership_schema(clause));
     let translator = translator(ConfidenceLevel::B);
     let mut complaints = Vec::new();
 

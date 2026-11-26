@@ -5,29 +5,110 @@
 //! These tests are what keeps the grammar honest before any container starts.
 
 use crate::support;
+use crate::support::catalog::CatalogCase;
 
 use crate::support::exact_support::{
     declared_key, every_case, Accessor, KeyLength, KeyType, Shape, CALLERS, PRECONDITIONS,
 };
 
-use rls2fga::generator::model_generator::GeneratorSettings;
 use rls2fga::translator::Translation;
 use rls2fga::types::identity::MAX_OBJECT_NAME_CHARS;
 use rls2fga::types::{
     ActionAnswer, ActionStatement, ConfidenceLevel, NoteSeverity, TranslationNote,
 };
 
+const RESERVED_NAMES: [&str; 2] = ["user", "pg_role"];
+
+fn grammar_case(name: &str, schema: &str) -> CatalogCase {
+    CatalogCase {
+        name: format!("exact_support/{name}"),
+        schema: format!("{}{schema}", support::deployment::ROLES),
+        translator: rls2fga::translator::TranslatorBuilder::new(
+            support::deployment::caller_deployment_with([declared_key()]),
+        )
+        .with_min_confidence(ConfidenceLevel::B)
+        .build(),
+        session_time_zone: None,
+    }
+}
+
+fn undeclared_case() -> CatalogCase {
+    let case = every_case()
+        .into_iter()
+        .next()
+        .expect("the grammar has cases");
+    CatalogCase {
+        name: "exact_support/undeclared".into(),
+        schema: format!("{}{}", support::deployment::ROLES, case.schema),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn reserved_case(name: &str) -> CatalogCase {
+    grammar_case(
+        &format!("reserved/{name}"),
+        &format!(
+            "CREATE TABLE \"{name}\" (id TEXT PRIMARY KEY, who TEXT NOT NULL);
+ALTER TABLE \"{name}\" ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON \"{name}\" FOR SELECT USING (who = current_setting('app.who', true));
+"
+        ),
+    )
+}
+
+fn acting_owner_schema(schema: &str, forced: bool) -> String {
+    let mut schema = schema.replace(
+        "ALTER TABLE \"guarded\" OWNER TO alice;",
+        "ALTER TABLE \"guarded\" OWNER TO app_user;",
+    );
+    if !forced {
+        schema = schema.replace("ALTER TABLE \"guarded\" FORCE ROW LEVEL SECURITY;\n", "");
+    }
+    schema
+}
+
+fn unbarred_schema(schema: &str) -> String {
+    schema
+        .split_inclusive(";\n")
+        .filter(|statement| !statement.contains("AS RESTRICTIVE"))
+        .collect()
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
+    let mut cases = vec![undeclared_case()];
+    cases.extend(RESERVED_NAMES.into_iter().map(reserved_case));
+    for case in every_case() {
+        if case.name.contains("forced-owner") {
+            for forced in [false, true] {
+                cases.push(grammar_case(
+                    &format!("{}/acting_owner/{forced}", case.name),
+                    &acting_owner_schema(&case.schema, forced),
+                ));
+            }
+        } else {
+            cases.push(grammar_case(&case.name, &case.schema));
+        }
+        if case.name.contains("barrier-on") {
+            cases.push(grammar_case(
+                &format!("{}/without_barrier", case.name),
+                &unbarred_schema(&case.schema),
+            ));
+        }
+    }
+    cases
+}
+
 /// Plan one generated schema at the threshold the parity runner uses.
 fn plan(schema: &str) -> Translation {
-    let (classified, db, registry) = support::classify_sql_with_settings(schema, [declared_key()]);
-    Translation::plan(
-        classified,
-        &db,
-        &registry,
-        ConfidenceLevel::B,
-        &GeneratorSettings::default(),
-    )
-    .expect("a case the grammar admits has to plan")
+    let case = grammar_case("schema", schema);
+    let database = case.source().expect("schema parses");
+    case.translator
+        .translate(&database)
+        .expect("a case the grammar admits has to plan")
 }
 
 #[test]
@@ -180,19 +261,12 @@ fn an_undeclared_request_key_falls_outside_the_class() {
     // Precondition 6 is a real boundary, not paperwork: without the declaration the same
     // schema refuses, and refusing is right, since nothing says which key carries the
     // caller. A grammar that admitted it would be measuring the refusal path.
-    let case = every_case()
-        .into_iter()
-        .next()
-        .expect("the grammar admits at least one case");
-    let (classified, db, registry) = support::classify_sql(&case.schema, None);
-    let planned = Translation::plan(
-        classified,
-        &db,
-        &registry,
-        ConfidenceLevel::B,
-        &GeneratorSettings::default(),
-    )
-    .expect("it still plans");
+    let case = undeclared_case();
+    let database = case.source().expect("schema parses");
+    let planned = case
+        .translator
+        .translate(&database)
+        .expect("it still plans");
     let answer = planned
         .action_relations()
         .iter()
@@ -220,23 +294,13 @@ fn an_undeclared_request_key_falls_outside_the_class() {
 /// disambiguated without deciding which of the two the operator meant.
 #[test]
 fn a_table_named_as_a_reserved_type_is_refused() {
-    for name in ["user", "pg_role"] {
-        let schema = format!(
-            "CREATE TABLE \"{name}\" (id TEXT PRIMARY KEY, who TEXT NOT NULL);
-ALTER TABLE \"{name}\" ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON \"{name}\" FOR SELECT USING (who = current_setting('app.who', true));
-"
-        );
-        let (classified, db, registry) =
-            support::classify_sql_with_settings(&schema, [declared_key()]);
-        let refusal = Translation::plan(
-            classified,
-            &db,
-            &registry,
-            ConfidenceLevel::B,
-            &GeneratorSettings::default(),
-        )
-        .expect_err("a table named as a well-known type has to be refused");
+    for name in RESERVED_NAMES {
+        let case = reserved_case(name);
+        let database = case.source().expect("schema parses");
+        let refusal = case
+            .translator
+            .translate(&database)
+            .expect_err("a table named as a well-known type has to be refused");
         assert!(
             format!("{refusal:?}").contains("ReservedTypeName"),
             "the refusal has to name the collision, got {refusal:?}"
@@ -488,23 +552,13 @@ fn a_forced_case_hands_its_owner_no_bypass() {
         .collect();
     assert!(!owned.is_empty(), "no owned case to check");
     for case in owned {
-        let as_acting_owner = |forced: bool| {
-            let mut schema = case.schema.replace(
-                "ALTER TABLE \"guarded\" OWNER TO alice;",
-                "ALTER TABLE \"guarded\" OWNER TO app_user;",
-            );
-            if !forced {
-                schema = schema.replace("ALTER TABLE \"guarded\" FORCE ROW LEVEL SECURITY;\n", "");
-            }
-            schema
-        };
-        let forced = owner_exemptions(&as_acting_owner(true));
+        let forced = owner_exemptions(&acting_owner_schema(&case.schema, true));
         assert!(
             forced.is_empty(),
             "{}: FORCE leaves no owner exempt, got {forced:?}",
             case.name
         );
-        let unforced = owner_exemptions(&as_acting_owner(false));
+        let unforced = owner_exemptions(&acting_owner_schema(&case.schema, false));
         assert!(
             unforced.iter().any(|note| note.contains("app_user")),
             "{}: unforced, the exempt owner is the role the case acts as, got {unforced:?}",
@@ -618,11 +672,7 @@ fn a_barrier_reaches_the_model() {
         .collect();
     assert!(!barred.is_empty(), "no barrier case to check");
     for case in barred {
-        let without: String = case
-            .schema
-            .split_inclusive(";\n")
-            .filter(|statement| !statement.contains("AS RESTRICTIVE"))
-            .collect();
+        let without = unbarred_schema(&case.schema);
         assert_ne!(
             without, case.schema,
             "{}: no restrictive policy to remove",

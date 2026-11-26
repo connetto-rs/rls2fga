@@ -9,8 +9,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use core::cmp::Ordering;
 use core::ops::ControlFlow;
 use sqlparser::ast::{
-    BinaryOperator, Expr, Ident, InTarget, ObjectName, ObjectNamePart, Query, SelectItem, SetExpr,
-    TableAlias, TableFactor, Value, Visit, VisitMut, Visitor, VisitorMut,
+    BinaryOperator, DataType, Expr, Ident, InTarget, ObjectName, ObjectNamePart, Query, SelectItem,
+    SetExpr, TableAlias, TableFactor, Value, Visit, VisitMut, Visitor, VisitorMut,
 };
 
 use super::attribute::{attribute_operator, ROW_PURE_FUNCTIONS};
@@ -805,7 +805,8 @@ fn never_true(expr: &Expr) -> bool {
 /// The constant `expr` names, or [`Abs::Unknown`] where it is a column or a value the
 /// evaluation cannot place.
 ///
-/// A cast keeps only a `NULL`, since casting a number can round it (`0.5::int` is `1`).
+/// A cast keeps a `NULL`, and keeps an integer only where every cast names an integer type,
+/// since casting a number elsewhere can round it (`0.5::int` is `1`).
 fn abstract_value(expr: &Expr) -> Abs {
     let Expr::Value(spanned) = unwrap_cast_or_nested(expr) else {
         return Abs::Unknown;
@@ -814,8 +815,32 @@ fn abstract_value(expr: &Expr) -> Abs {
     match &spanned.value {
         Value::Null => Abs::Null,
         Value::Boolean(value) if uncast => Abs::Bool(*value),
-        Value::Number(number, _) if uncast => number.parse().map_or(Abs::Unknown, Abs::Int),
+        Value::Number(number, _) if uncast || only_integer_casts(expr) => {
+            number.parse().map_or(Abs::Unknown, Abs::Int)
+        }
         _ => Abs::Unknown,
+    }
+}
+
+/// Whether every cast around the value `expr` wraps names an integer type.
+fn only_integer_casts(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner)
+        | Expr::Cast {
+            expr: inner,
+            data_type:
+                DataType::SmallInt(None)
+                | DataType::Int(None)
+                | DataType::Integer(None)
+                | DataType::BigInt(None)
+                | DataType::Int2(None)
+                | DataType::Int4(None)
+                | DataType::Int8(None),
+            format: None,
+            ..
+        } => only_integer_casts(inner),
+        Expr::Value(_) => true,
+        _ => false,
     }
 }
 

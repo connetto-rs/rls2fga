@@ -107,11 +107,7 @@ fn error_text(answer: &Answer) -> &str {
 #[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
 async fn probes_outside_the_case() {
     let cluster = cluster().await;
-    let mut case = case_named("grant_without_update");
-    case.schema = case
-        .schema
-        .replace("GRANT SELECT, INSERT", "GRANT SELECT (id), INSERT");
-    case.config.tables[0].columns.push("body".into());
+    let mut case = column_grant_case();
     let id = r#"SELECT "id" FROM "docs""#;
     let id_and_body = r#"SELECT "id", "body" FROM "docs""#;
     let projecting_body = replayed(
@@ -184,12 +180,7 @@ async fn probes_outside_the_case() {
         assert_eq!(answer.answer, Answer::Refused(reason.clone()));
     }
 
-    let mut admin_only = case.clone();
-    admin_only
-        .config
-        .callers
-        .retain(|caller| caller.name == "alice");
-    admin_only.config.callers[0].role = "app_admin".into();
+    let admin_only = admin_case(&case);
     let admin = admin_only
         .config
         .deployment()
@@ -208,7 +199,7 @@ async fn probes_outside_the_case() {
     database.cleanup().expect("the case's database drops");
     assert!(error_text(&unlisted.answers[0].answer).contains("acting role app_reader"));
 
-    case.schema = case.schema.replace("PRIMARY KEY", "");
+    let case = without_primary_key(case);
     let keyless = replayed(&cluster, &case, vec![probe("alice", "docs:1", id)]).await;
     assert!(error_text(&keyless.answers[0].answer).contains("row naming"));
 }
@@ -320,13 +311,7 @@ set = { parent_id = 0 }
 #[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
 async fn a_statement_through_an_owner_rights_view_is_answered_by_its_table() {
     let cluster = cluster().await;
-    let case = Case::parse(
-        "view_moves",
-        VIEW_MOVES_SCHEMA,
-        "INSERT INTO resources (id, parent_id) VALUES (1, 1), (2, 2);",
-        VIEW_MOVES_CALLERS,
-    )
-    .expect("the case parses");
+    let case = view_moves_case();
     let table = &case.config.tables[0];
     let read = table.statement(Shape::Select);
     let mut probes = Vec::new();
@@ -358,4 +343,65 @@ async fn a_statement_through_an_owner_rights_view_is_answered_by_its_table() {
         .map(|answer| answer.answer)
         .collect();
     assert_eq!(answers, expected);
+}
+
+fn column_grant_case() -> Case {
+    let mut case = case_named("grant_without_update");
+    case.schema = case
+        .schema
+        .replace("GRANT SELECT, INSERT", "GRANT SELECT (id), INSERT");
+    case.config.tables[0].columns.push("body".into());
+    case
+}
+
+fn admin_case(case: &Case) -> Case {
+    let mut case = case.clone();
+    case.config.callers.retain(|caller| caller.name == "alice");
+    case.config.callers[0].role = "app_admin".into();
+    case
+}
+
+fn without_primary_key(mut case: Case) -> Case {
+    case.schema = case.schema.replace("PRIMARY KEY", "");
+    case
+}
+
+fn view_moves_case() -> Case {
+    Case::parse(
+        "view_moves",
+        VIEW_MOVES_SCHEMA,
+        "INSERT INTO resources (id, parent_id) VALUES (1, 1), (2, 2);",
+        VIEW_MOVES_CALLERS,
+    )
+    .expect("the case parses")
+}
+
+pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
+    let cases = fixtures()
+        .map(|fixture| fixture.expect("an embedded fixture reads").case)
+        .map(|case| (format!("recorded/{}", case.name), case))
+        .chain([
+            ("recorded/column_grant".into(), column_grant_case()),
+            (
+                "recorded/keyless_column_grant".into(),
+                without_primary_key(column_grant_case()),
+            ),
+            (
+                "recorded/admin_column_grant".into(),
+                admin_case(&column_grant_case()),
+            ),
+            ("recorded/view_moves".into(), view_moves_case()),
+        ]);
+    cases
+        .map(|(name, case)| crate::support::catalog::CatalogCase {
+            name,
+            translator: rls2fga::translator::TranslatorBuilder::new(
+                case.config.deployment().expect("the deployment is valid"),
+            )
+            .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
+            .build(),
+            schema: case.schema,
+            session_time_zone: None,
+        })
+        .collect()
 }

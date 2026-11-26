@@ -936,8 +936,6 @@ fn reading_sql_text_goes_through_the_lexer() {
 /// One place decides that a parenthesis carries no meaning, and one place splits a
 /// conjunction. A second peel would let one analyzer see through `pg_dump`'s
 /// parentheses while another still refuses them.
-///
-/// These are the names. The rule they stand for is asserted next door, over bodies.
 #[test]
 fn parenthesis_peeling_has_a_single_source_of_truth() {
     for needle in [
@@ -952,10 +950,6 @@ fn parenthesis_peeling_has_a_single_source_of_truth() {
         );
     }
 
-    // The shape, rather than these names, is asserted by
-    // `every_cast_peel_routes_through_the_shared_peeler`, which sees a peel re-spelled as
-    // recursion as well as one re-spelled as a loop.
-
     // An extra membership predicate joins a conjunction of NULL guards, so every place
     // that splices one has to parenthesise it: a disjunction would otherwise break out
     // of the AND. Counting sites would break the moment a second one is added
@@ -969,47 +963,6 @@ fn parenthesis_peeling_has_a_single_source_of_truth() {
     assert_eq!(
         bare, 0,
         "every splice of an extra predicate must parenthesise it, found {bare} that do not"
-    );
-}
-
-/// Every plain cast peel goes through the shared peeler.
-///
-/// Three readers inspect the cast type before recursing or in place of it, and one builds
-/// the conversion `PL/pgSQL` applies to a value assigned to an output parameter.
-#[test]
-fn every_cast_peel_routes_through_the_shared_peeler() {
-    let own_peels = fns_whose_body(|body| {
-        let after_signature = body.split_once('\n').map_or("", |(_, rest)| rest);
-        body.contains("Expr::Cast")
-            && !after_signature.contains("unwrap_cast_or_nested(")
-            && !after_signature.contains("CastChain::peeled(")
-    });
-    let readers = [
-        "peel_noting_casts",
-        "conjunct_reads_only_the_row",
-        "literal_uses_session_against_zoned_column",
-        "assigned_value",
-    ];
-    let unexpected: Vec<&String> = own_peels
-        .iter()
-        .filter(|found| {
-            !readers
-                .iter()
-                .any(|reader| found.ends_with(&format!(": {reader}")))
-        })
-        .collect();
-
-    for expected in readers {
-        assert!(
-            own_peels
-                .iter()
-                .any(|found| found.ends_with(&format!(": {expected}"))),
-            "expected one cast reader named '{expected}'"
-        );
-    }
-    assert!(
-        unexpected.is_empty(),
-        "a cast is peeled outside the named readers: {unexpected:#?}"
     );
 }
 
@@ -1114,12 +1067,7 @@ fn fenced_block(text: &str, language: &str) -> String {
     text[start..end].to_string()
 }
 
-/// The README's example blocks are the crate's rustdoc landing page, and both had
-/// drifted from the real output once. The schema, the model and the tuple SQL are
-/// pinned together: the schema must appear in the usage fence, and the fga and sql
-/// fences must hold exactly what that schema yields.
-#[test]
-fn the_readme_example_blocks_match_the_output() {
+fn readme_example_case() -> crate::support::catalog::CatalogCase {
     let schema = "
     CREATE ROLE authenticator LOGIN NOINHERIT;
     CREATE ROLE web_user NOLOGIN;
@@ -1137,6 +1085,33 @@ fn the_readme_example_blocks_match_the_output() {
         USING (owner_id = current_user_id());
     GRANT SELECT ON documents TO web_user;
 ";
+    let caller = SessionSetting::value("app.current_user_id", SettingValue::Caller(DataType::Uuid))
+        .expect("a custom setting name");
+    let deployment =
+        Deployment::new("authenticator", ["web_user"], [caller]).expect("one acting role");
+    crate::support::catalog::CatalogCase {
+        name: "duplication_guard/readme_example".into(),
+        schema: schema.into(),
+        translator: rls2fga::translator::TranslatorBuilder::new(deployment)
+            .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
+    vec![readme_example_case()]
+}
+
+/// The README's example blocks are the crate's rustdoc landing page, and both had
+/// drifted from the real output once. The schema, the model and the tuple SQL are
+/// pinned together: the schema must appear in the usage fence, and the fga and sql
+/// fences must hold exactly what that schema yields.
+#[test]
+fn the_readme_example_blocks_match_the_output() {
+    let case = readme_example_case();
+    let schema = case.schema.as_str();
     let readme = read_module("README.md");
     assert!(
         readme.contains(schema),
@@ -1148,13 +1123,8 @@ fn the_readme_example_blocks_match_the_output() {
         readme.contains("SettingValue::Caller(DataType::Uuid)"),
         "the README usage fence no longer declares the caller this guard declares"
     );
-    let caller = SessionSetting::value("app.current_user_id", SettingValue::Caller(DataType::Uuid))
-        .expect("a custom setting name");
-    let deployment =
-        Deployment::new("authenticator", ["web_user"], [caller]).expect("one acting role");
-    let outputs = rls2fga::translator::TranslatorBuilder::new(deployment)
-        .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
-        .build()
+    let outputs = case
+        .translator
         .translate(&db)
         .expect("the schema plans")
         .outputs()

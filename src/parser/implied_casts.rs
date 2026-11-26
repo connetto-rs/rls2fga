@@ -8,22 +8,30 @@
 
 #[cfg(not(feature = "std"))]
 use crate::no_std_prelude::*;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use core::ops::ControlFlow;
 
 use sql_traits::errors::LookupError;
+use sql_traits::prelude::{ExpressionScope, SemanticProofs};
 use sql_traits::utils::scalar_family::ScalarFamily;
 use sqlparser::ast::{
-    helpers::attached_token::AttachedToken, ArgMode, BinaryOperator, DataType, Expr, Function,
-    FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, ObjectName,
-    Query, Select, SelectFlavor, SetExpr, TableFactor, TableWithJoins, TimezoneInfo, TypedString,
-    Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
+    helpers::attached_token::AttachedToken, ArgMode, BinaryOperator, CastKind, DataType, Expr,
+    Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget,
+    ObjectName, Query, Select, SelectFlavor, SelectItem, SetExpr, TableFactor, TableWithJoins,
+    TimezoneInfo, TypedString, Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
+};
+use sqlparser_canonicalize::{
+    Conversion, MembershipCoercions, MembershipElement, OperatorCoercions, PatternCoercions,
+    QuantifiedCoercions, QuantifiedElements, RangeCoercions, SemanticContext,
 };
 
+use crate::classifier::recognizers::unparenthesize;
+use crate::parser::deparsed::{deparsed_spellings, expanded_row_comparisons, listed_memberships};
 use crate::parser::expr::peel_noting_casts;
 use crate::parser::sql_parser::{
     CallApplication, CallResolution, ColumnDefinition, ColumnLike, DataTypeLike, DatabaseLike,
-    EnumerationKind, ExpressionContext, FunctionLike, IdentifierCase, OperandType, TableLike,
+    EnumerationKind, ExpressionContext, FunctionLike, IdentifierCase, OperandType, QueryOutput,
+    TableLike,
 };
 
 /// The most fractional digits of a second `PostgreSQL` keeps.
@@ -71,16 +79,30 @@ impl Temporal {
 /// `PostgreSQL` reads it passed to that function.
 ///
 /// A cast to another type or zone is kept, since `PostgreSQL` converts across those when
-/// the query runs, and so is one whose precision rounds the literal.
+/// the query runs, and so is one whose precision rounds the literal. The clause is spelled
+/// as [`deparsed_spellings`] spells it.
 pub(crate) fn without_implied_casts<DB: DatabaseLike>(
     clause: &Expr,
     table: &DB::Table,
     db: &DB,
 ) -> Expr {
-    if !holds_typed_literal(clause) {
-        return clause.clone();
+    let mut clause = clause.clone();
+    expanded_row_comparisons(&mut clause);
+    let mut clause = with_typed_operands(clause, table, db);
+    listed_memberships(&mut clause);
+    if holds_typed_literal(&clause) {
+        clause = without_typed_literals(clause, table, db);
     }
-    let mut query = wrapping_query::<DB>(clause.clone(), table);
+    if names_columns_as_deparsed(&clause) {
+        clause = deparsed_column_references(clause, table, db);
+    }
+    deparsed_spellings(&mut clause);
+    clause
+}
+
+/// `clause` with every literal [`Finder`] marks read uncast.
+fn without_typed_literals<DB: DatabaseLike>(clause: Expr, table: &DB::Table, db: &DB) -> Expr {
+    let mut query = wrapping_query::<DB>(clause, table);
     // A scope the catalog cannot build proves no column's type, so every cast stays.
     let marked = ExpressionContext::new(&query, db, IdentifierCase::AsWritten).map_or_else(
         |_| BTreeMap::new(),
@@ -95,11 +117,15 @@ pub(crate) fn without_implied_casts<DB: DatabaseLike>(
             finder.marked
         },
     );
-    if marked.is_empty() {
-        return clause.clone();
+    if !marked.is_empty() {
+        let walk = VisitMut::visit(&mut query, &mut Uncast { marked: &marked });
+        debug_assert!(walk.is_continue(), "the rewrite never breaks");
     }
-    let walk = VisitMut::visit(&mut query, &mut Uncast { marked: &marked });
-    debug_assert!(walk.is_continue(), "the rewrite never breaks");
+    wrapped_clause(query)
+}
+
+/// The clause [`wrapping_query`] wrapped `query` around.
+fn wrapped_clause(mut query: Query) -> Expr {
     let mut rewritten = Expr::Value(Value::Null.with_empty_span());
     let walk = VisitMut::visit(
         &mut query,
@@ -112,6 +138,845 @@ pub(crate) fn without_implied_casts<DB: DatabaseLike>(
         "the clause is the wrapper query's first expression"
     );
     rewritten
+}
+
+/// `clause` on `table` with its column references spelled as `PostgreSQL` deparses them,
+/// bare outside its subqueries, where the table is the one relation, and qualified by the
+/// name of the relation each reaches inside them, a `*` there listing those references.
+fn deparsed_column_references<DB: DatabaseLike>(clause: Expr, table: &DB::Table, db: &DB) -> Expr {
+    let mut query = wrapping_query::<DB>(clause, table);
+    let respelled = ExpressionContext::new(&query, db, IdentifierCase::AsWritten).map_or_else(
+        |_| Respelled::default(),
+        |context| {
+            let mut references = References {
+                context: &context,
+                db,
+                table: crate::parser::names::table_identity(table),
+                depth: 0,
+                respelled: Respelled::default(),
+            };
+            let walk = Visit::visit(&query, &mut references);
+            debug_assert!(walk.is_continue(), "the search never breaks");
+            references.respelled
+        },
+    );
+    if !respelled.references.is_empty() || !respelled.projections.is_empty() {
+        let mut respelled = respelled;
+        let walk = VisitMut::visit(&mut query, &mut respelled);
+        debug_assert!(walk.is_continue(), "the rewrite never breaks");
+    }
+    wrapped_clause(query)
+}
+
+/// Whether `clause` holds a qualified name or a subquery.
+fn names_columns_as_deparsed(clause: &Expr) -> bool {
+    struct Names;
+    impl Visitor for Names {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<Self::Break> {
+            ControlFlow::Break(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            if matches!(expr, Expr::CompoundIdentifier(_)) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+    clause.visit(&mut Names).is_break()
+}
+
+/// The spellings [`References`] found, each column reference under its address and each
+/// select list holding a `*` under the address of its `SELECT`.
+#[derive(Default)]
+struct Respelled {
+    references: BTreeMap<*const Expr, Expr>,
+    projections: BTreeMap<*const Select, Vec<SelectItem>>,
+}
+
+impl VisitorMut for Respelled {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        let mut pending = vec![query.body.as_mut()];
+        while let Some(set) = pending.pop() {
+            match set {
+                SetExpr::Select(select) => {
+                    if let Some(projection) = self
+                        .projections
+                        .remove(&core::ptr::from_ref(select.as_ref()))
+                    {
+                        select.projection = projection;
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    pending.push(left.as_mut());
+                    pending.push(right.as_mut());
+                }
+                _ => {}
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Some(replacement) = self.references.remove(&core::ptr::from_ref(&*expression)) {
+            *expression = replacement;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Finds the column references of the wrapper query's clause and the `*` of its
+/// subqueries, and records each as `PostgreSQL` deparses it.
+struct References<'c, 'q, 'db, DB: DatabaseLike> {
+    context: &'c ExpressionContext<'q, 'db, DB>,
+    db: &'db DB,
+    table: crate::types::TableId,
+    depth: usize,
+    respelled: Respelled,
+}
+
+impl<DB: DatabaseLike> References<'_, '_, '_, DB> {
+    /// `reference` bare, where it names a column of the wrapper query's table through the
+    /// table outside the subqueries.
+    fn bare(&self, reference: &Expr) -> Option<Expr> {
+        let Expr::CompoundIdentifier(parts) = reference else {
+            return None;
+        };
+        let (column, relation) = parts.split_last()?;
+        let names_the_table = !relation.is_empty()
+            && crate::parser::names::resolve_table_id(
+                self.db,
+                &ObjectName::from(relation.to_vec()).to_string(),
+            )
+            .is_some_and(|named| named == self.table)
+            && matches!(
+                self.context.reference(reference),
+                Ok(Some((ColumnDefinition::Base { .. }, _)))
+            );
+        names_the_table.then(|| Expr::Identifier(column.clone()))
+    }
+
+    /// `reference` qualified by the name of the relation it reaches, inside a subquery.
+    fn qualified(&self, reference: &Expr) -> Option<Expr> {
+        if !matches!(reference, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            return None;
+        }
+        let (_, binding) = self.context.reference(reference).ok()??;
+        let spelled = qualified_reference(binding.relation(), binding.exposed()?);
+        (spelled != *reference).then_some(spelled)
+    }
+
+    /// The select list of `select` with each `*` listing the references it expands to, or
+    /// `None` where it holds none or one expands to columns the catalog cannot list.
+    fn expanded_projection(&self, select: &Select) -> Option<Vec<SelectItem>> {
+        if !select.projection.iter().any(is_wildcard) {
+            return None;
+        }
+        let outputs = self.context.select_output_types(select).ok()??;
+        let mut projection = Vec::with_capacity(outputs.len());
+        for (index, item) in select.projection.iter().enumerate() {
+            if !is_wildcard(item) {
+                projection.push(item.clone());
+                continue;
+            }
+            for (output, _) in &outputs {
+                match output {
+                    QueryOutput::Column {
+                        item: listed,
+                        wildcard,
+                        ..
+                    } if *listed == index => {
+                        let binding = (*wildcard)?;
+                        projection.push(SelectItem::UnnamedExpr(qualified_reference(
+                            binding.relation(),
+                            binding.exposed()?,
+                        )));
+                    }
+                    QueryOutput::Column { .. } => {}
+                    QueryOutput::Unexpanded { .. } => return None,
+                }
+            }
+        }
+        Some(projection)
+    }
+}
+
+fn is_wildcard(item: &SelectItem) -> bool {
+    matches!(
+        item,
+        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+    )
+}
+
+/// The reference to the column `exposed` through `relation`, bare where no relation names
+/// it.
+fn qualified_reference(relation: Option<(&str, bool)>, (column, quoted): (&str, bool)) -> Expr {
+    let ident = |name: &str, quoted: bool| {
+        if quoted {
+            Ident::with_quote('"', name)
+        } else {
+            Ident::new(name)
+        }
+    };
+    match relation {
+        Some((relation, relation_quoted)) => Expr::CompoundIdentifier(vec![
+            ident(relation, relation_quoted),
+            ident(column, quoted),
+        ]),
+        None => Expr::Identifier(ident(column, quoted)),
+    }
+}
+
+impl<DB: DatabaseLike> Visitor for References<'_, '_, '_, DB> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        self.depth += 1;
+        if self.depth > 1 {
+            let mut pending = vec![query.body.as_ref()];
+            while let Some(set) = pending.pop() {
+                match set {
+                    SetExpr::Select(select) => {
+                        if let Some(projection) = self.expanded_projection(select) {
+                            self.respelled
+                                .projections
+                                .insert(core::ptr::from_ref(select.as_ref()), projection);
+                        }
+                    }
+                    SetExpr::SetOperation { left, right, .. } => {
+                        pending.push(left);
+                        pending.push(right);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<Self::Break> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        let spelled = match self.depth {
+            1 => self.bare(expr),
+            _ => self.qualified(expr),
+        };
+        if let Some(spelled) = spelled {
+            self.respelled
+                .references
+                .insert(core::ptr::from_ref(expr), spelled);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn converted_operand(operand: &Expr, conversion: Option<Conversion<'_>>) -> Expr {
+    match conversion {
+        None => operand.clone(),
+        Some(Conversion::Constant(constant)) => constant.clone(),
+        Some(Conversion::Cast(target)) => {
+            if let Expr::Collate { expr, collation } = operand {
+                return Expr::Collate {
+                    expr: Box::new(converted_operand(expr, conversion)),
+                    collation: collation.clone(),
+                };
+            }
+            Expr::Cast {
+                kind: CastKind::DoubleColon,
+                expr: Box::new(operand.clone()),
+                data_type: target.clone(),
+                format: None,
+            }
+        }
+    }
+}
+
+fn converted_array(operand: &Expr, coercions: QuantifiedCoercions<'_>) -> Option<Expr> {
+    let operand = unparenthesize(operand);
+    let (constructor, conversions) = match coercions.elements {
+        QuantifiedElements::Whole => return Some(converted_operand(operand, coercions.array)),
+        QuantifiedElements::Constructor(conversions) => (operand, conversions),
+        QuantifiedElements::PushedCast(conversions) => {
+            let Expr::Cast { expr, .. } = operand else {
+                return None;
+            };
+            (unparenthesize(expr), conversions)
+        }
+    };
+    let target = match coercions.array {
+        Some(Conversion::Constant(constant)) => return Some(constant.clone()),
+        Some(Conversion::Cast(target)) => Some(target),
+        None => None,
+    };
+    let Expr::Array(constructor) = constructor else {
+        return None;
+    };
+    if conversions.len() != constructor.elem.len() {
+        return None;
+    }
+    let array = Expr::Array(sqlparser::ast::Array {
+        elem: constructor
+            .elem
+            .iter()
+            .zip(conversions)
+            .map(|(element, conversion)| converted_operand(element, *conversion))
+            .collect(),
+        named: constructor.named,
+    });
+    Some(match target {
+        None => array,
+        Some(target) => Expr::Cast {
+            kind: CastKind::DoubleColon,
+            expr: Box::new(array),
+            data_type: target.clone(),
+            format: None,
+        },
+    })
+}
+
+/// `subject IN (list)` as `PostgreSQL` stores it under `coercions`: `= ANY` over the array
+/// of the elements it collects, then one `=` per element it compares on its own, joined by
+/// `OR`, and `NOT IN` as `<> ALL` and `<>` joined by `AND`.
+///
+/// `None` when the proof does not resolve every element, or resolves the list as written.
+fn resolved_membership(
+    subject: &Expr,
+    list: &[Expr],
+    negated: bool,
+    coercions: MembershipCoercions<'_>,
+) -> Option<Expr> {
+    if coercions.elements.len() != list.len() {
+        return None;
+    }
+    let (comparison, joiner) = if negated {
+        (BinaryOperator::NotEq, BinaryOperator::And)
+    } else {
+        (BinaryOperator::Eq, BinaryOperator::Or)
+    };
+    let mut array = Vec::new();
+    let mut compared = Vec::new();
+    let mut converts = false;
+    for (element, resolution) in list.iter().zip(coercions.elements) {
+        match resolution {
+            MembershipElement::Array(conversion) => {
+                converts |= conversion.is_some();
+                array.push(converted_operand(element, *conversion));
+            }
+            MembershipElement::Comparison(operands) => {
+                converts = true;
+                compared.push(Expr::Nested(Box::new(Expr::BinaryOp {
+                    left: Box::new(converted_operand(subject, operands.left)),
+                    op: comparison.clone(),
+                    right: Box::new(converted_operand(element, operands.right)),
+                })));
+            }
+        }
+    }
+    let quantified = match (coercions.array, array.is_empty()) {
+        (Some(resolution), false) => {
+            converts |= resolution.left.is_some() || resolution.array.is_some();
+            let left = Box::new(converted_operand(subject, resolution.left));
+            let mut right = Expr::Array(sqlparser::ast::Array {
+                elem: array,
+                named: true,
+            });
+            if let Some(target) = resolution.array {
+                right = Expr::Cast {
+                    kind: CastKind::DoubleColon,
+                    expr: Box::new(right),
+                    data_type: target.clone(),
+                    format: None,
+                };
+            }
+            let right = Box::new(right);
+            Some(if negated {
+                Expr::AllOp {
+                    left,
+                    compare_op: comparison.clone(),
+                    right,
+                }
+            } else {
+                Expr::AnyOp {
+                    left,
+                    compare_op: comparison.clone(),
+                    right,
+                    is_some: false,
+                }
+            })
+        }
+        (None, true) => None,
+        _ => return None,
+    };
+    if !converts {
+        return None;
+    }
+    let parts = usize::from(quantified.is_some()) + compared.len();
+    let resolved = quantified
+        .into_iter()
+        .chain(compared)
+        .reduce(|joined, next| Expr::BinaryOp {
+            left: Box::new(joined),
+            op: joiner.clone(),
+            right: Box::new(next),
+        })?;
+    Some(match resolved {
+        Expr::Nested(single) if parts == 1 => *single,
+        single if parts == 1 => single,
+        combined => Expr::Nested(Box::new(combined)),
+    })
+}
+
+/// Replaces each expression with the one recorded under its address.
+struct Replace(BTreeMap<*const Expr, Expr>);
+
+impl VisitorMut for Replace {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Some(replacement) = self.0.remove(&core::ptr::from_ref(&*expression)) {
+            *expression = replacement;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// `expression` with every written cast of a literal replaced by the constant the catalog
+/// proves `PostgreSQL` stores for it, so `'A0EE...'::uuid` reads as its lower-case output
+/// and `INTERVAL '90 minutes'` as `'01:30:00'::interval`.
+fn folded_literal_casts<DB: DatabaseLike>(
+    mut expression: Expr,
+    table: &DB::Table,
+    database: &DB,
+) -> Expr {
+    let mut replacements = BTreeMap::new();
+    if let Ok(proofs) = SemanticProofs::for_expression(
+        &expression,
+        &ExpressionScope::Table(table),
+        database,
+        IdentifierCase::AsWritten,
+    ) {
+        let view = proofs.view();
+        let _ = sqlparser::ast::visit_expressions(&expression, |occurrence| {
+            if matches!(
+                occurrence,
+                Expr::Cast { .. } | Expr::TypedString(_) | Expr::Interval(_)
+            ) {
+                if let Ok(Some(constant)) = view.literal_cast(occurrence) {
+                    replacements.insert(core::ptr::from_ref(occurrence), constant.clone());
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    if !replacements.is_empty() {
+        let _ = VisitMut::visit(&mut expression, &mut Replace(replacements));
+    }
+    expression
+}
+
+/// `expression` with every cast over an `ARRAY[...]` constructor the catalog proves
+/// `PostgreSQL` pushes into the elements spelled as the constructor of converted elements,
+/// so `ARRAY[x]::uuid[]` reads as `ARRAY[x::uuid]`.
+fn pushed_constructor_casts<DB: DatabaseLike>(
+    mut expression: Expr,
+    table: &DB::Table,
+    database: &DB,
+) -> Expr {
+    let mut elements = BTreeMap::new();
+    let mut casts = BTreeSet::new();
+    if let Ok(proofs) = SemanticProofs::for_expression(
+        &expression,
+        &ExpressionScope::Table(table),
+        database,
+        IdentifierCase::AsWritten,
+    ) {
+        let view = proofs.view();
+        let _ = sqlparser::ast::visit_expressions(&expression, |occurrence| {
+            if let Expr::Cast { expr, .. } = occurrence {
+                if let (Expr::Array(constructor), Ok(Some(conversions))) =
+                    (unparenthesize(expr), view.constructor_cast(occurrence))
+                {
+                    if conversions.len() == constructor.elem.len() {
+                        for (element, conversion) in constructor.elem.iter().zip(conversions) {
+                            if conversion.is_some() {
+                                elements.insert(
+                                    core::ptr::from_ref(element),
+                                    converted_operand(element, *conversion),
+                                );
+                            }
+                        }
+                        casts.insert(core::ptr::from_ref(occurrence));
+                    }
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    if !casts.is_empty() {
+        let _ = VisitMut::visit(&mut expression, &mut Replace(elements));
+        let _ = VisitMut::visit(&mut expression, &mut Uncasted(casts));
+    }
+    expression
+}
+
+/// Replaces each cast recorded under its address with the constructor it wraps.
+struct Uncasted(BTreeSet<*const Expr>);
+
+impl VisitorMut for Uncasted {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if self.0.remove(&core::ptr::from_ref(&*expression)) {
+            if let Expr::Cast { expr, .. } = expression {
+                let constructor = unparenthesize(expr).clone();
+                *expression = constructor;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Materializes catalog-proved operands whose literal spelling affects output identity.
+fn with_typed_operands<DB: DatabaseLike>(
+    expression: Expr,
+    table: &DB::Table,
+    database: &DB,
+) -> Expr {
+    let expression = folded_literal_casts(expression, table, database);
+    let mut expression = pushed_constructor_casts(expression, table, database);
+    let mut replacements = BTreeMap::new();
+    if let Ok(proofs) = SemanticProofs::for_expression(
+        &expression,
+        &ExpressionScope::Table(table),
+        database,
+        IdentifierCase::AsWritten,
+    ) {
+        let view = proofs.view();
+        let relevant = |coercions: OperatorCoercions<'_>| {
+            coercions.left.is_some() || coercions.right.is_some()
+        };
+        // Inner expressions come first, so an enclosing rewrite is built over theirs.
+        let _ = expression.visit(&mut PostOrder(|occurrence: &Expr| {
+            let proved = match occurrence {
+                Expr::Like { any: false, .. } | Expr::ILike { any: false, .. } => view
+                    .pattern_coercions(occurrence)
+                    .ok()
+                    .flatten()
+                    .filter(|coercions| {
+                        coercions.subject.is_some()
+                            || coercions.pattern.is_some()
+                            || coercions.escape.is_some()
+                    })
+                    .map(Proved::Pattern),
+                Expr::BinaryOp { .. } => view
+                    .operator_coercions(occurrence)
+                    .ok()
+                    .flatten()
+                    .filter(|coercions| relevant(*coercions))
+                    .map(Proved::Operator),
+                Expr::Between { .. } => view
+                    .range_coercions(occurrence)
+                    .ok()
+                    .flatten()
+                    .map(Proved::Range),
+                Expr::In {
+                    target: InTarget::List(_),
+                    global: false,
+                    ..
+                } => view
+                    .membership_coercions(occurrence)
+                    .ok()
+                    .flatten()
+                    .map(Proved::Membership),
+                Expr::AnyOp { .. } | Expr::AllOp { .. } => view
+                    .quantified_coercions(occurrence)
+                    .ok()
+                    .flatten()
+                    .filter(|coercions| {
+                        coercions.left.is_some()
+                            || coercions.array.is_some()
+                            || match coercions.elements {
+                                QuantifiedElements::Whole => false,
+                                QuantifiedElements::Constructor(conversions) => {
+                                    conversions.iter().any(Option::is_some)
+                                }
+                                QuantifiedElements::PushedCast(_) => true,
+                            }
+                    })
+                    .map(Proved::Quantified),
+                Expr::Function(Function {
+                    args: FunctionArguments::List(list),
+                    ..
+                }) => {
+                    if let Ok(Some(coercions)) = view.call_coercions(occurrence) {
+                        let passed: Vec<&Expr> = passed_expressions(&list.args).collect();
+                        if passed.len() == list.args.len()
+                            && passed.len() == coercions.arguments.len()
+                        {
+                            for (argument, conversion) in
+                                passed.into_iter().zip(coercions.arguments)
+                            {
+                                record_conversion(&mut replacements, argument, *conversion);
+                            }
+                        }
+                    }
+                    None
+                }
+                // Only the tested value is converted, so rewrites inside the subquery stand.
+                Expr::In {
+                    expr,
+                    target: InTarget::Subquery(_),
+                    ..
+                } => {
+                    if let Some(coercions) = view
+                        .quantified_coercions(occurrence)
+                        .ok()
+                        .flatten()
+                        .filter(|coercions| {
+                            coercions.left.is_some()
+                                && coercions.array.is_none()
+                                && matches!(coercions.elements, QuantifiedElements::Whole)
+                        })
+                    {
+                        record_conversion(&mut replacements, expr, coercions.left);
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(replacement) =
+                proved.and_then(|proved| rebuilt(&materialized(occurrence, &replacements), proved))
+            {
+                replacements.insert(core::ptr::from_ref(occurrence), replacement);
+            }
+        }));
+    }
+    let _ = VisitMut::visit(&mut expression, &mut Replace(replacements));
+    expression
+}
+
+/// The coercions proved for one expression, rebuilt over its rewritten operands.
+#[derive(Clone, Copy)]
+enum Proved<'a> {
+    Pattern(PatternCoercions<'a>),
+    Operator(OperatorCoercions<'a>),
+    Range(RangeCoercions<'a>),
+    Membership(MembershipCoercions<'a>),
+    Quantified(QuantifiedCoercions<'a>),
+}
+
+/// `current` as `PostgreSQL` stores it under `proved`, `None` when its shape takes nothing
+/// from the proof.
+fn rebuilt(current: &Expr, proved: Proved<'_>) -> Option<Expr> {
+    match (current, proved) {
+        (
+            Expr::Like {
+                negated,
+                any: false,
+                expr,
+                pattern,
+                escape_char,
+            }
+            | Expr::ILike {
+                negated,
+                any: false,
+                expr,
+                pattern,
+                escape_char,
+            },
+            Proved::Pattern(coercions),
+        ) => {
+            let expr = Box::new(converted_operand(expr, coercions.subject));
+            let pattern = Box::new(converted_operand(pattern, coercions.pattern));
+            let escape_char = escape_char
+                .as_deref()
+                .map(|escape| Box::new(converted_operand(escape, coercions.escape)));
+            Some(if matches!(current, Expr::Like { .. }) {
+                Expr::Like {
+                    negated: *negated,
+                    any: false,
+                    expr,
+                    pattern,
+                    escape_char,
+                }
+            } else {
+                Expr::ILike {
+                    negated: *negated,
+                    any: false,
+                    expr,
+                    pattern,
+                    escape_char,
+                }
+            })
+        }
+        (Expr::BinaryOp { left, op, right }, Proved::Operator(coercions)) => Some(Expr::BinaryOp {
+            left: Box::new(converted_operand(left, coercions.left)),
+            op: op.clone(),
+            right: Box::new(converted_operand(right, coercions.right)),
+        }),
+        (
+            Expr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            },
+            Proved::Range(coercions),
+        ) => {
+            let comparison =
+                |bound: &Expr, coercions: OperatorCoercions<'_>, operator| Expr::BinaryOp {
+                    left: Box::new(converted_operand(expr, coercions.left)),
+                    op: operator,
+                    right: Box::new(converted_operand(bound, coercions.right)),
+                };
+            Some(Expr::BinaryOp {
+                left: Box::new(comparison(
+                    low,
+                    coercions.low,
+                    if *negated {
+                        BinaryOperator::Lt
+                    } else {
+                        BinaryOperator::GtEq
+                    },
+                )),
+                op: if *negated {
+                    BinaryOperator::Or
+                } else {
+                    BinaryOperator::And
+                },
+                right: Box::new(comparison(
+                    high,
+                    coercions.high,
+                    if *negated {
+                        BinaryOperator::Gt
+                    } else {
+                        BinaryOperator::LtEq
+                    },
+                )),
+            })
+        }
+        (
+            Expr::In {
+                expr,
+                target: InTarget::List(list),
+                negated,
+                global: false,
+            },
+            Proved::Membership(coercions),
+        ) => resolved_membership(expr, list, *negated, coercions),
+        (
+            Expr::AnyOp {
+                left,
+                compare_op,
+                right,
+                ..
+            }
+            | Expr::AllOp {
+                left,
+                compare_op,
+                right,
+            },
+            Proved::Quantified(coercions),
+        ) => {
+            let right = Box::new(converted_array(right, coercions)?);
+            let left = Box::new(converted_operand(left, coercions.left));
+            let compare_op = compare_op.clone();
+            Some(match current {
+                Expr::AnyOp { is_some, .. } => Expr::AnyOp {
+                    left,
+                    compare_op,
+                    right,
+                    is_some: *is_some,
+                },
+                _ => Expr::AllOp {
+                    left,
+                    compare_op,
+                    right,
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Records `operand` converted by `conversion`, over what is already rewritten inside it.
+fn record_conversion(
+    replacements: &mut BTreeMap<*const Expr, Expr>,
+    operand: &Expr,
+    conversion: Option<Conversion<'_>>,
+) {
+    if conversion.is_some() {
+        let current = materialized(operand, replacements);
+        replacements.insert(
+            core::ptr::from_ref(operand),
+            converted_operand(&current, conversion),
+        );
+    }
+}
+
+/// A copy of `original` with the replacement recorded for each expression inside it.
+///
+/// Both walks meet the expressions in the same order, so each expression of the copy is
+/// matched with the original address its replacement is recorded under.
+fn materialized(original: &Expr, replacements: &BTreeMap<*const Expr, Expr>) -> Expr {
+    let mut copy = original.clone();
+    if replacements.is_empty() {
+        return copy;
+    }
+    let mut order = Vec::new();
+    let _ = original.visit(&mut PostOrder(|expression: &Expr| {
+        order.push(core::ptr::from_ref(expression));
+    }));
+    let _ = VisitMut::visit(
+        &mut copy,
+        &mut Copied {
+            order: order.iter(),
+            replacements,
+        },
+    );
+    copy
+}
+
+/// Calls its function on each expression after the expressions inside it.
+struct PostOrder<F>(F);
+
+impl<F: FnMut(&Expr)> Visitor for PostOrder<F> {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
+        (self.0)(expression);
+        ControlFlow::Continue(())
+    }
+}
+
+/// Replaces each expression of a copy with the replacement of the original expression met
+/// at the same step.
+struct Copied<'a> {
+    order: core::slice::Iter<'a, *const Expr>,
+    replacements: &'a BTreeMap<*const Expr, Expr>,
+}
+
+impl VisitorMut for Copied<'_> {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Some(replacement) = self
+            .order
+            .next()
+            .and_then(|original| self.replacements.get(original))
+        {
+            *expression = replacement.clone();
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// The type a literal is written as, under one cast or as `type 'text'`, and the literal.
@@ -146,6 +1011,16 @@ fn typed_argument(argument: &Expr) -> Option<&ValueWithSpan> {
     typed_literal(argument)
         .map(|(_, value)| value)
         .filter(|value| matches!(value.value, Value::SingleQuotedString(_) | Value::Null))
+}
+
+/// `value` spelled as `PostgreSQL` prints the `timestamptz` it reads, when it reads as one.
+fn normalized_instant(value: &ValueWithSpan) -> Option<ValueWithSpan> {
+    let Value::SingleQuotedString(text) = &value.value else {
+        return None;
+    };
+    sql_values::postgres::PgTimestampTz::parse(text, sql_values::postgres::InputContext::new())
+        .ok()
+        .map(|instant| Value::SingleQuotedString(instant.to_string()).with_empty_span())
 }
 
 /// The expressions a call passes, by position or by name.
@@ -319,8 +1194,13 @@ impl<'db, DB: DatabaseLike> Finder<'_, '_, 'db, DB> {
                 None => enumerated && self.same_type(reference, literal),
             };
             if column_typed {
+                let literal_value = if temporal == Some(Temporal::Timestamp { zone: true }) {
+                    normalized_instant(value).unwrap_or_else(|| value.clone())
+                } else {
+                    value.clone()
+                };
                 self.marked
-                    .insert(core::ptr::from_ref(literal), value.clone());
+                    .insert(core::ptr::from_ref(literal), literal_value);
             }
         }
     }
@@ -335,10 +1215,16 @@ impl<'db, DB: DatabaseLike> Finder<'_, '_, 'db, DB> {
     /// Marks each literal `call` passes cast to the very type its parameter declares, which
     /// `PostgreSQL` reads alike uncast.
     ///
-    /// Only a call of the one function of its name proves it, since an uncast literal may
-    /// select another of that name. A cast to a domain, one carrying a modifier, and one
-    /// passed to a polymorphic or `VARIADIC` parameter stay.
-    fn mark_arguments(&mut self, call: Result<Option<CallApplication<'_, 'db, DB>>, LookupError>) {
+    /// Only a call no other function of its name can take proves it, since an uncast literal
+    /// may select another of that name. A call passing `positional` arguments by position
+    /// reaches only the functions of its name accepting that many, and one naming an argument
+    /// may reach any of them. A cast to a domain, one carrying a modifier, and one passed to a
+    /// polymorphic or `VARIADIC` parameter stay.
+    fn mark_arguments(
+        &mut self,
+        call: Result<Option<CallApplication<'_, 'db, DB>>, LookupError>,
+        positional: Option<usize>,
+    ) {
         let Ok(Some(call)) = call else {
             return;
         };
@@ -346,7 +1232,7 @@ impl<'db, DB: DatabaseLike> Finder<'_, '_, 'db, DB> {
             return;
         };
         let function = selected.function();
-        if selected.variadic().is_some() || !self.only_of_its_name(function) {
+        if selected.variadic().is_some() || !self.only_reached(function, positional) {
             return;
         }
         let parameters: Vec<_> = function
@@ -373,17 +1259,19 @@ impl<'db, DB: DatabaseLike> Finder<'_, '_, 'db, DB> {
         }
     }
 
-    /// Whether `function` is the only function the database declares under its name, in
-    /// any schema and of any arity.
-    fn only_of_its_name(&self, function: &DB::Function) -> bool {
+    /// Whether `function` is the only function the database declares under its name, in any
+    /// schema, that a call passing `positional` arguments by position can reach, or of any
+    /// arity when the call names an argument.
+    fn only_reached(&self, function: &DB::Function, positional: Option<usize>) -> bool {
         let name = function.target_name();
-        let mut named = self.db.functions().filter(|declared| {
+        let mut reached = self.db.functions().filter(|declared| {
             declared
                 .target_name()
                 .name()
                 .eq_ignore_ascii_case(name.name())
+                && positional.is_none_or(|count| declared.accepts_argument_count(count))
         });
-        matches!((named.next(), named.next()), (Some(only), None) if core::ptr::eq(only, function))
+        matches!((reached.next(), reached.next()), (Some(only), None) if core::ptr::eq(only, function))
     }
 }
 
@@ -419,9 +1307,13 @@ impl<DB: DatabaseLike> Visitor for Finder<'_, '_, '_, DB> {
                 target: InTarget::List(list),
                 ..
             } => self.mark_against(subject, list),
-            Expr::Function(_) => {
+            Expr::Function(function) => {
+                let positional = match &function.args {
+                    FunctionArguments::List(list) => positional_count(&list.args),
+                    _ => None,
+                };
                 let call = self.context.call(expr);
-                self.mark_arguments(call);
+                self.mark_arguments(call, positional);
             }
             _ => {}
         }
@@ -429,10 +1321,26 @@ impl<DB: DatabaseLike> Visitor for Finder<'_, '_, '_, DB> {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+        let positional = match factor {
+            TableFactor::Table {
+                args: Some(arguments),
+                ..
+            } => positional_count(&arguments.args),
+            TableFactor::Function { args, .. } => positional_count(args),
+            _ => None,
+        };
         let call = self.context.relation_call(factor);
-        self.mark_arguments(call);
+        self.mark_arguments(call, positional);
         ControlFlow::Continue(())
     }
+}
+
+/// How many arguments a call passes, when it passes every one by position.
+fn positional_count(arguments: &[FunctionArg]) -> Option<usize> {
+    arguments
+        .iter()
+        .all(|argument| matches!(argument, FunctionArg::Unnamed(_)))
+        .then_some(arguments.len())
 }
 
 /// Replaces each marked typed literal with the literal it types.
@@ -471,6 +1379,54 @@ mod tests {
     use super::*;
     use crate::parser::sql_parser::{parse_schema, PolicyLike, TargetName};
 
+    #[test]
+    fn proved_text_operands_preserve_trailing_blanks() {
+        for (column_type, clause, expected) in [
+            ("TEXT", "code = 'ab '", "code = 'ab '::TEXT"),
+            ("VARCHAR(4)", "code = 'ab '", "code::TEXT = 'ab '::TEXT"),
+            (
+                "NATIONAL CHARACTER VARYING(4)",
+                "code = 'ab '",
+                "code::TEXT = 'ab '::TEXT",
+            ),
+            (
+                "NATIONAL CHAR VARYING(4)",
+                "code = 'ab '",
+                "code::TEXT = 'ab '::TEXT",
+            ),
+            (
+                "NCHAR VARYING(4)",
+                "code = 'ab '",
+                "code::TEXT = 'ab '::TEXT",
+            ),
+            ("CHAR(4)", "code = 'ab '", "code = 'ab '::bpchar"),
+            ("CHAR(4)", "code = 'ab '::text", "code::TEXT = 'ab '::TEXT"),
+            ("CHAR(4)", "code::text = 'ab '", "code::TEXT = 'ab '::TEXT"),
+        ] {
+            for written in [clause, expected] {
+                let database = parse_schema(&format!(
+                    "CREATE TABLE docs (id INT PRIMARY KEY, code {column_type});
+                     CREATE POLICY p ON docs USING ({written});"
+                ))
+                .expect("the schema parses");
+                let policy = database.policies().next().expect("the schema declares p");
+                let expression = policy
+                    .using_expression(&database)
+                    .expect("the literals read")
+                    .expect("p stores a USING clause");
+                let table = database
+                    .resolve_target_table(TargetName::new("docs", false), IdentifierCase::AsWritten)
+                    .expect("docs resolves")
+                    .expect("docs exists");
+                assert_eq!(
+                    without_implied_casts(expression, table, &database).to_string(),
+                    expected,
+                    "{column_type}, {written}"
+                );
+            }
+        }
+    }
+
     /// Only a stored column proves a cast, so one compared with a derived table's computed
     /// output stays while the one beside it, compared with a stored column, goes.
     #[test]
@@ -495,9 +1451,9 @@ mod tests {
             .expect("docs exists");
         let rewritten = without_implied_casts(clause, table, &db).to_string();
         assert!(
-            rewritten.contains("m.joined_on > '2026-01-01'::DATE")
+            rewritten.contains("m.joined_on > DATE '2026-01-01'")
                 && rewritten.contains("docs.day_on > '2026-01-01'")
-                && !rewritten.contains("docs.day_on > '2026-01-01'::DATE"),
+                && !rewritten.contains("docs.day_on > DATE '2026-01-01'"),
             "{rewritten}"
         );
     }
@@ -524,7 +1480,7 @@ mod tests {
             .expect("docs exists");
         let rewritten = without_implied_casts(clause, table, &db).to_string();
         assert!(
-            rewritten.contains("day_on > '2026-01-01'::DATE"),
+            rewritten.contains("day_on > DATE '2026-01-01'"),
             "{rewritten}"
         );
     }
@@ -569,5 +1525,101 @@ mod tests {
              CREATE POLICY p ON docs USING (id = auth.label_of('write'::text));",
         );
         assert!(rewritten.contains("'write'::TEXT"), "{rewritten}");
+    }
+
+    /// `PostgreSQL` stores `= ANY` over a subquery as `IN`, so both spellings read alike.
+    #[test]
+    fn an_equality_any_over_a_subquery_reads_as_in() {
+        let schema = |clause: &str| {
+            format!(
+                "CREATE TABLE docs (id TEXT PRIMARY KEY);
+                 CREATE TABLE members (doc_id TEXT);
+                 CREATE POLICY p ON docs USING ({clause});"
+            )
+        };
+        let membership = rewritten_using(&schema("id IN (SELECT doc_id FROM members)"));
+        assert_eq!(
+            rewritten_using(&schema("id = ANY (SELECT doc_id FROM members)")),
+            membership
+        );
+        assert_ne!(
+            rewritten_using(&schema("id <> ANY (SELECT doc_id FROM members)")),
+            membership
+        );
+    }
+
+    /// `PostgreSQL` pushes a cast over an `ARRAY[...]` constructor into its elements, so the
+    /// written clause and the one the catalog stores read alike.
+    #[test]
+    fn a_cast_over_a_constructor_reads_as_its_converted_elements() {
+        let schema = |clause: &str| {
+            format!(
+                "CREATE TABLE docs (id UUID PRIMARY KEY, owners UUID[]);
+                 CREATE POLICY p ON docs USING ({clause});"
+            )
+        };
+        for (written, stored) in [
+            (
+                "owners @> ARRAY[current_setting('app.user_id', true)]::uuid[]",
+                "owners @> ARRAY[(current_setting('app.user_id'::text, true))::uuid]",
+            ),
+            (
+                "owners @> ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', id::text]::uuid[]",
+                "owners @> ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, ((id)::text)::uuid]",
+            ),
+        ] {
+            let rewritten = rewritten_using(&schema(written));
+            assert_eq!(rewritten, rewritten_using(&schema(stored)), "{written}");
+            assert!(!rewritten.contains("[]"), "{rewritten}");
+        }
+    }
+
+    /// A literal compared with a subquery's output is converted into the constant
+    /// `PostgreSQL` stores, whichever of `IN` and `= ANY` the clause spells.
+    #[test]
+    fn a_literal_tested_against_a_subquery_reads_as_its_stored_constant() {
+        let schema = |clause: &str| {
+            format!(
+                "CREATE TABLE docs (id UUID PRIMARY KEY);
+                 CREATE FUNCTION subjects() RETURNS SETOF uuid LANGUAGE sql STABLE
+                 AS $$ SELECT NULL::uuid $$;
+                 CREATE POLICY p ON docs USING ({clause});"
+            )
+        };
+        let membership = rewritten_using(&schema(
+            "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' IN (SELECT subjects())",
+        ));
+        assert!(
+            membership.contains("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'"),
+            "{membership}"
+        );
+        assert_eq!(
+            rewritten_using(&schema(
+                "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' = ANY (SELECT subjects())"
+            )),
+            membership
+        );
+    }
+
+    /// A conversion inside an operand an enclosing comparison converts too stands, as the
+    /// `''` that `NULLIF` compares with a setting read inside `COALESCE`.
+    #[test]
+    fn a_conversion_inside_a_converted_operand_stands() {
+        let schema = |clause: &str| {
+            format!(
+                "CREATE TABLE docs (id TEXT PRIMARY KEY);
+                 CREATE POLICY p ON docs USING ({clause});"
+            )
+        };
+        assert_eq!(
+            rewritten_using(&schema(
+                "COALESCE(NULLIF(current_setting('app.first', true), ''), \
+                 current_setting('app.second', true)) <> 'x'"
+            )),
+            rewritten_using(&schema(
+                "COALESCE(NULLIF(current_setting('app.first', true), ''::text), \
+                 current_setting('app.second', true)) <> 'x'::text"
+            ))
+        );
     }
 }

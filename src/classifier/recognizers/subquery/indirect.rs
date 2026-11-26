@@ -352,13 +352,22 @@ pub(super) fn plain_relation_sources(
     select: &Select,
 ) -> Option<Vec<(&TableFactor, RelationSource)>> {
     let mut sources = Vec::new();
-    for from in &select.from {
-        sources.push((&from.relation, plain_relation_factor(&from.relation)?));
-        for join in &from.joins {
-            sources.push((&join.relation, plain_relation_factor(&join.relation)?));
+    let mut plain = true;
+    visit_visible_join_groups(select, &mut |group| {
+        for factor in
+            core::iter::once(&group.relation).chain(group.joins.iter().map(|join| &join.relation))
+        {
+            if matches!(factor, TableFactor::NestedJoin { alias: None, .. }) {
+                continue;
+            }
+            if let Some(source) = plain_relation_factor(factor) {
+                sources.push((factor, source));
+            } else {
+                plain = false;
+            }
         }
-    }
-    Some(sources)
+    });
+    plain.then_some(sources)
 }
 
 fn plain_relation_factor(factor: &TableFactor) -> Option<RelationSource> {
@@ -572,7 +581,19 @@ fn p19_far_exists<'a, DB: DatabaseLike>(
 }
 
 fn p19_join_on(select: &Select) -> Option<&Expr> {
-    let join = select.from.iter().flat_map(|from| &from.joins).next()?;
+    let mut found = None;
+    let mut unique = true;
+    visit_visible_join_groups(select, &mut |group| {
+        for join in &group.joins {
+            if found.replace(join).is_some() {
+                unique = false;
+            }
+        }
+    });
+    if !unique {
+        return None;
+    }
+    let join = found?;
     if matches!(
         join.join_operator,
         JoinOperator::Inner(_) | JoinOperator::Join(_)
@@ -798,4 +819,65 @@ fn far_variant_extras<'db, DB: DatabaseLike>(
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+
+    fn select(source: &str) -> Select {
+        Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(&format!("SELECT 1 FROM {source}"))
+            .unwrap()
+            .parse_select()
+            .unwrap()
+    }
+
+    #[test]
+    fn grouped_sources_preserve_every_leaf_and_their_join() {
+        for source in [
+            "links JOIN members ON links.owner = members.owner",
+            "(links JOIN members ON links.owner = members.owner)",
+            "((links JOIN members ON links.owner = members.owner))",
+        ] {
+            let select = select(source);
+            let sources = plain_relation_sources(&select).unwrap();
+            assert_eq!(sources.len(), 2);
+            assert_eq!(sources[0].1.table_name, "links");
+            assert_eq!(sources[1].1.table_name, "members");
+            assert_eq!(
+                p19_join_on(&select).unwrap().to_string(),
+                "links.owner = members.owner"
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_sources_preserve_plain_source_restrictions() {
+        for source in [
+            "(links JOIN members ON links.owner = members.owner) AS hidden",
+            "(links JOIN members AS renamed(owner) ON links.owner = renamed.owner)",
+            "(links JOIN generate_series(1, 2) AS members ON links.owner = members)",
+        ] {
+            assert!(
+                plain_relation_sources(&select(source)).is_none(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_sources_preserve_join_restrictions() {
+        for source in [
+            "(links LEFT JOIN members ON links.owner = members.owner)",
+            "(links RIGHT JOIN members ON links.owner = members.owner)",
+            "(links FULL JOIN members ON links.owner = members.owner)",
+            "(links CROSS JOIN members)",
+            "(links JOIN members USING (owner))",
+            "(links JOIN members ON links.owner = members.owner) JOIN others ON links.owner = others.owner",
+        ] {
+            assert!(p19_join_on(&select(source)).is_none(), "{source}");
+        }
+    }
 }

@@ -865,9 +865,9 @@ CREATE POLICY p ON docs FOR SELECT USING ({using});
     #[test]
     fn a_composite_row_names_the_parts_that_set_its_grade() {
         const INFINITE: &str =
-            "Unknown: INTERVAL 'infinity' has no finite length, so it has no CEL duration";
-        const OPAQUE: &str = "Unknown: Function 'my_mystery' is LANGUAGE plpgsql, and only a \
-                              single-expression LANGUAGE sql body expands";
+            "Unknown: 'infinity'::INTERVAL has no finite length, so it has no CEL duration";
+        const OPAQUE: &str = "Unknown: Function 'public.my_mystery' is LANGUAGE plpgsql, and only \
+                              a single-expression LANGUAGE sql body expands";
         for (using, rendered) in [
             (
                 "owner_id = current_user AND expires_at > now() - interval 'infinity'",

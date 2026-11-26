@@ -5,6 +5,7 @@ use rls2fga::classifier::patterns::ClassifiedExpr;
 use rls2fga::types::ConfidenceLevel;
 
 use crate::row_cap_tests::installation_translator;
+use crate::support::catalog::CatalogCase;
 use crate::support::footgun::{db_of, relation_definition};
 
 pub(crate) const CAPPED_WALKS: &str = "
@@ -267,7 +268,21 @@ fn a_walk_step_capped_by_an_undeclared_helper_is_refused() {
 /// A capped step needs a key naming one row of its edge table to hold each edge.
 #[test]
 fn a_capped_walk_over_edges_no_key_names_is_refused() {
-    let schema = CAPPED_WALKS
+    let schema = unkeyed_walk();
+    let using = using_of(&schema, "resources_select");
+    assert_eq!(using.confidence, ConfidenceLevel::D, "{:?}", using.pattern);
+    let refusal = format!("{:?}", using.pattern);
+    assert!(
+        refusal.contains(
+            "declared helper 'authz.reached_resources' holds each row of \
+             'public.resource_links' as its own object, which no key names one row of"
+        ),
+        "{refusal}"
+    );
+}
+
+fn unkeyed_walk() -> String {
+    CAPPED_WALKS
         .replace(
             "CREATE TABLE resource_grants (",
             "CREATE TABLE resource_links (
@@ -283,15 +298,30 @@ CREATE TABLE resource_grants (",
             "SELECT child.id FROM reached JOIN public.resources child ON child.parent_id = reached.id",
             "SELECT child.child_id FROM reached JOIN public.resource_links child \
              ON child.parent_id = reached.id",
-        );
-    let using = using_of(&schema, "resources_select");
-    assert_eq!(using.confidence, ConfidenceLevel::D, "{:?}", using.pattern);
-    let refusal = format!("{:?}", using.pattern);
-    assert!(
-        refusal.contains(
-            "declared helper 'authz.reached_resources' holds each row of \
-             'public.resource_links' as its own object, which no key names one row of"
+        )
+}
+
+pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
+    let undeclared: Vec<&str> = CAPPED_WALK_HELPERS
+        .iter()
+        .copied()
+        .filter(|helper| *helper != "authz.capped_kinds")
+        .collect();
+    [
+        ("capped", CAPPED_WALKS.to_string(), CAPPED_WALK_HELPERS),
+        (
+            "undeclared_cap",
+            CAPPED_WALKS.to_string(),
+            undeclared.as_slice(),
         ),
-        "{refusal}"
-    );
+        ("unkeyed_edges", unkeyed_walk(), CAPPED_WALK_HELPERS),
+    ]
+    .into_iter()
+    .map(|(name, schema, helpers)| CatalogCase {
+        name: format!("capped_walk::{name}"),
+        schema: format!("{}{schema}", crate::support::deployment::ROLES),
+        translator: installation_translator(helpers),
+        session_time_zone: None,
+    })
+    .collect()
 }

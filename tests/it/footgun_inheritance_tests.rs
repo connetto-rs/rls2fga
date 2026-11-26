@@ -18,25 +18,7 @@ use crate::support::footgun::{
 /// the table that kept the canonical name.
 #[test]
 fn parent_inheritance_resolves_the_disambiguated_parent_type() {
-    let db = db_of(
-        r"
-CREATE SCHEMA aaa;
-CREATE SCHEMA zzz;
-CREATE TABLE aaa.projects(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE aaa.projects ENABLE ROW LEVEL SECURITY;
-CREATE POLICY aaa_sel ON aaa.projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE TABLE zzz.projects(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE zzz.projects ENABLE ROW LEVEL SECURITY;
-CREATE POLICY zzz_sel ON zzz.projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES zzz.projects(id));
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
-  EXISTS (SELECT 1 FROM zzz.projects p
-          WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
-GRANT SELECT ON zzz.projects TO app_user;
-GRANT SELECT ON tasks TO app_user;
-",
-    );
+    let db = db_of(PARENT_INHERITANCE_RESOLVES_THE_DISAMBIGUATED_PARENT_TYPE_VALID_SCHEMA);
     let translator = translator(ConfidenceLevel::A);
     let dsl = translator
         .translate(&db)
@@ -77,21 +59,7 @@ GRANT SELECT ON tasks TO app_user;
 /// which the derivation must still keep apart from a name another table already owns.
 #[test]
 fn untyped_parent_does_not_borrow_another_tables_type() {
-    let db = db_of(
-        r"
-CREATE SCHEMA aaa;
-CREATE SCHEMA zzz;
-CREATE TABLE aaa.projects(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE aaa.projects ENABLE ROW LEVEL SECURITY;
-CREATE POLICY aaa_sel ON aaa.projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE TABLE zzz.projects(id UUID PRIMARY KEY, owner_id TEXT);
-CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES zzz.projects(id));
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
-  EXISTS (SELECT 1 FROM zzz.projects p
-          WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
-",
-    );
+    let db = db_of(UNTYPED_PARENT_DOES_NOT_BORROW_ANOTHER_TABLES_TYPE_VALID_SCHEMA);
     let translator = translator(ConfidenceLevel::A);
 
     for query in translator
@@ -112,20 +80,7 @@ CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
 /// rather than the parent relation of the same name.
 #[test]
 fn inherited_commands_consult_the_parents_select_policy() {
-    let db = db_of(
-        r"
-CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
-CREATE POLICY projects_sel ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tasks_all ON tasks FOR ALL USING (
-  EXISTS (SELECT 1 FROM projects p
-          WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
-GRANT SELECT ON projects TO app_user;
-GRANT ALL PRIVILEGES ON tasks TO app_user;
-",
-    );
+    let db = db_of(INHERITED_COMMANDS_CONSULT_THE_PARENTS_SELECT_POLICY_VALID_SCHEMA);
     let dsl = translator(ConfidenceLevel::A)
         .translate(&db)
         .expect("translation should plan")
@@ -187,17 +142,7 @@ fn top_level_operators(body: &str) -> std::collections::BTreeSet<&'static str> {
 /// parentheses, so one operator never sits beside a different one.
 #[test]
 fn no_definition_mixes_operators_without_parentheses() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, tenant_id TEXT, reviewer_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT TO auditor USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_tenant ON docs FOR SELECT USING (tenant_id = current_setting('app.user_id', true));
-CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR SELECT TO contractor
-  USING (reviewer_id = current_setting('app.user_id', true));
-GRANT SELECT ON docs TO app_user;
-",
-    );
+    let db = db_of(NO_DEFINITION_MIXES_OPERATORS_WITHOUT_PARENTHESES_VALID_SCHEMA);
     let dsl = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -231,21 +176,7 @@ GRANT SELECT ON docs TO app_user;
 /// `can_select` imports its other permissive policies.
 #[test]
 fn inheritance_requires_only_the_rule_the_policy_names() {
-    let db = db_of(
-        r"
-CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);
-ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
-CREATE POLICY projects_own ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY projects_public ON projects FOR SELECT USING (is_public = TRUE);
-CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
-  EXISTS (SELECT 1 FROM projects p
-          WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
-GRANT SELECT ON projects TO app_user;
-GRANT SELECT ON tasks TO app_user;
-",
-    );
+    let db = db_of(INHERITANCE_REQUIRES_ONLY_THE_RULE_THE_POLICY_NAMES_VALID_SCHEMA);
     // Level B keeps the parent's public-flag policy, which is the whole point.
     let dsl = translator(ConfidenceLevel::B)
         .translate(&db)
@@ -285,22 +216,7 @@ GRANT SELECT ON tasks TO app_user;
 /// rule has to land on it.
 #[test]
 fn self_referential_inheritance_keeps_the_rule_it_reads() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(
-  id UUID PRIMARY KEY,
-  parent_id UUID REFERENCES docs(id),
-  owner_id TEXT,
-  is_public BOOLEAN
-);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_del ON docs FOR DELETE USING (
-  EXISTS (SELECT 1 FROM docs parent WHERE parent.id = docs.parent_id
-          AND (parent.owner_id = current_setting('app.user_id', true) OR parent.is_public = TRUE)));
-GRANT SELECT, DELETE ON docs TO app_user;
-",
-    );
+    let db = db_of(SELF_REFERENTIAL_INHERITANCE_KEEPS_THE_RULE_IT_READS_VALID_SCHEMA);
     let dsl = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -322,23 +238,7 @@ GRANT SELECT, DELETE ON docs TO app_user;
 /// name a parent pointer needs.
 #[test]
 fn an_ownership_column_cannot_take_over_a_parent_pointer() {
-    let db = db_of(
-        r"
-CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
-CREATE POLICY projects_sel ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE TABLE tasks(
-  id UUID PRIMARY KEY,
-  projects_id TEXT,
-  project_id UUID REFERENCES projects(id)
-);
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tasks_own_column ON tasks FOR SELECT USING (projects_id = current_setting('app.user_id', true));
-CREATE POLICY tasks_parent_link ON tasks FOR DELETE USING (
-  EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
-GRANT SELECT, DELETE ON tasks TO app_user;
-",
-    );
+    let db = db_of(AN_OWNERSHIP_COLUMN_CANNOT_TAKE_OVER_A_PARENT_POINTER_VALID_SCHEMA);
     let translator = translator(ConfidenceLevel::A);
     let dsl = translator
         .translate(&db)
@@ -387,24 +287,7 @@ GRANT SELECT, DELETE ON tasks TO app_user;
 /// it, or the parent grows a clone per child.
 #[test]
 fn an_inherited_parent_rule_is_named_after_the_rule_itself() {
-    let schema = |tasks_policy: &str| {
-        format!(
-            "CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);\n\
-             ALTER TABLE projects ENABLE ROW LEVEL SECURITY;\n\
-             CREATE POLICY proj_sel ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));\n\
-             CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));\n\
-             ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;\n\
-             CREATE POLICY {tasks_policy} ON tasks FOR SELECT USING (\n\
-               EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id\n\
-                       AND (p.owner_id = current_setting('app.user_id', true) OR p.is_public = TRUE)));\n\
-             CREATE TABLE notes(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));\n\
-             ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n\
-             CREATE POLICY notes_sel ON notes FOR SELECT USING (\n\
-               EXISTS (SELECT 1 FROM projects p WHERE p.id = notes.project_id\n\
-                       AND (p.owner_id = current_setting('app.user_id', true) OR p.is_public = TRUE)));\n\
-             GRANT SELECT ON projects, tasks, notes TO app_user;\n"
-        )
-    };
+    let schema = inherited_parent_rule_schema;
     let inherited_relations = |dsl: &str| {
         let mut found: Vec<(String, String)> = Vec::new();
         let mut current = String::new();
@@ -465,20 +348,7 @@ fn an_inherited_parent_rule_is_named_after_the_rule_itself() {
 /// the parent's `can_select`.
 #[test]
 fn inheritance_is_gated_by_the_parent_own_select_rule() {
-    let db = db_of(
-        r"
-CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);
-ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
-CREATE POLICY proj_own ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
-  EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id
-          AND (p.owner_id = current_setting('app.user_id', true) OR p.is_public = TRUE)));
-GRANT SELECT ON projects TO app_user;
-GRANT SELECT ON tasks TO app_user;
-",
-    );
+    let db = db_of(INHERITANCE_IS_GATED_BY_THE_PARENT_OWN_SELECT_RULE_VALID_SCHEMA);
     let dsl = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -517,18 +387,7 @@ GRANT SELECT ON tasks TO app_user;
 /// returns.
 #[test]
 fn inheritance_from_an_unprotected_parent_is_not_gated() {
-    let db = db_of(
-        r"
-CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);
-CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
-  EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id
-          AND (p.owner_id = current_setting('app.user_id', true) OR p.is_public = TRUE)));
-GRANT SELECT ON projects TO app_user;
-GRANT SELECT ON tasks TO app_user;
-",
-    );
+    let db = db_of(INHERITANCE_FROM_AN_UNPROTECTED_PARENT_IS_NOT_GATED_VALID_SCHEMA);
     let dsl = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -551,22 +410,7 @@ GRANT SELECT ON tasks TO app_user;
 /// A self reference reads a different row, so it is gated like any other parent.
 #[test]
 fn a_self_referential_rule_is_gated_like_any_other_parent() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(
-  id UUID PRIMARY KEY,
-  parent_id UUID REFERENCES docs(id),
-  owner_id TEXT,
-  is_public BOOLEAN
-);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_del ON docs FOR DELETE USING (
-  EXISTS (SELECT 1 FROM docs parent WHERE parent.id = docs.parent_id
-          AND (parent.owner_id = current_setting('app.user_id', true) OR parent.is_public = TRUE)));
-GRANT SELECT, DELETE ON docs TO app_user;
-",
-    );
+    let db = db_of(A_SELF_REFERENTIAL_RULE_IS_GATED_LIKE_ANY_OTHER_PARENT_VALID_SCHEMA);
     let dsl = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -585,17 +429,7 @@ GRANT SELECT, DELETE ON docs TO app_user;
 /// subquery.
 #[test]
 fn inheriting_from_a_parent_with_no_policies_grants_nothing() {
-    let db = db_of(
-        r"
-CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
-CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
-  EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
-GRANT SELECT ON tasks TO app_user;
-",
-    );
+    let db = db_of(INHERITING_FROM_A_PARENT_WITH_NO_POLICIES_GRANTS_NOTHING_VALID_SCHEMA);
     let dsl = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -630,19 +464,7 @@ GRANT SELECT ON tasks TO app_user;
 /// the parent policy's `EXISTS` finds nothing and the grant is empty.
 #[test]
 fn membership_read_policy_with_no_using_clause_denies_the_parent_grant() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE doc_members(doc_id UUID REFERENCES docs(id), user_id TEXT);
-ALTER TABLE doc_members ENABLE ROW LEVEL SECURITY;
-CREATE POLICY members_sel ON doc_members FOR SELECT;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_member ON docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true))
-);
-GRANT SELECT ON doc_members, docs TO app_user;
-",
-    );
+    let db = db_of(MEMBERSHIP_READ_POLICY_WITH_NO_USING_CLAUSE_DENIES_THE_PARENT_GRANT_SCHEMA);
     let model = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -662,19 +484,9 @@ GRANT SELECT ON doc_members, docs TO app_user;
 /// fixed precedence, so those parentheses cannot change what the policy means.
 #[test]
 fn a_membership_policy_translates_the_same_however_it_is_parenthesised() {
-    let (expected_dsl, expected_tuples) = membership_translation(
-        "EXISTS (SELECT 1 FROM doc_members \
-         WHERE doc_members.doc_id = docs.id AND doc_members.user_id = current_setting('app.user_id', true))",
-    );
+    let (expected_dsl, expected_tuples) = membership_translation(MEMBERSHIP_PARENTHESES[0]);
 
-    for clause in [
-        "(EXISTS ( SELECT 1 FROM doc_members \
-          WHERE ((doc_members.doc_id = docs.id) AND (doc_members.user_id = current_setting('app.user_id', true)))))",
-        "EXISTS (SELECT 1 FROM doc_members \
-         WHERE ((doc_members.doc_id = docs.id) AND (doc_members.user_id = current_setting('app.user_id', true))))",
-        "EXISTS (SELECT 1 FROM doc_members \
-         WHERE (doc_members.doc_id = docs.id) AND (doc_members.user_id = current_setting('app.user_id', true)))",
-    ] {
+    for clause in &MEMBERSHIP_PARENTHESES[1..] {
         let (dsl, tuples) = membership_translation(clause);
         assert_eq!(
             dsl, expected_dsl,
@@ -690,14 +502,9 @@ fn a_membership_policy_translates_the_same_however_it_is_parenthesised() {
 /// The same for the `IN` spelling, whose subquery `pg_dump` parenthesises too.
 #[test]
 fn the_in_membership_spelling_translates_the_same_however_it_is_parenthesised() {
-    let (expected_dsl, expected_tuples) = membership_translation(
-        "id IN (SELECT doc_id FROM doc_members WHERE user_id = current_setting('app.user_id', true))",
-    );
+    let (expected_dsl, expected_tuples) = membership_translation(IN_MEMBERSHIP_PARENTHESES[0]);
 
-    let (dsl, tuples) = membership_translation(
-        "(id IN ( SELECT doc_members.doc_id FROM doc_members \
-         WHERE ((doc_members.user_id = current_setting('app.user_id', true)))))",
-    );
+    let (dsl, tuples) = membership_translation(IN_MEMBERSHIP_PARENTHESES[1]);
     assert_eq!(
         dsl, expected_dsl,
         "the parenthesised IN subquery must translate like the flat one"
@@ -712,18 +519,8 @@ fn the_in_membership_spelling_translates_the_same_however_it_is_parenthesised() 
 /// the same parentheses.
 #[test]
 fn parent_inheritance_translates_the_same_however_it_is_parenthesised() {
-    const PARENT_SCHEMA: &str = "
-CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT);
-CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
-ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY projects_own ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-GRANT SELECT ON projects, tasks TO app_user;
-";
     let inherited = |clause: &str| {
-        let db = db_of(&format!(
-            "{PARENT_SCHEMA}CREATE POLICY tasks_sel ON tasks FOR SELECT USING ({clause});"
-        ));
+        let db = db_of(&parent_inheritance_schema(clause));
         let dsl = translator(ConfidenceLevel::B)
             .translate(&db)
             .expect("translation should plan")
@@ -758,18 +555,62 @@ GRANT SELECT ON projects, tasks TO app_user;
 /// `AND` and the query emits tuples for rows the policy refuses.
 #[test]
 fn a_disjunctive_membership_predicate_stays_parenthesised_in_the_tuple_query() {
-    let sql = format!(
-        "{}CREATE POLICY docs_members ON docs FOR SELECT USING (
-EXISTS (SELECT 1 FROM doc_members WHERE doc_members.doc_id = docs.id
-  AND doc_members.user_id = current_setting('app.user_id', true)
-  AND (doc_members.role = 'editor' OR doc_members.role = 'admin')));",
-        support::footgun::MEMBERSHIP_SCHEMA
-    );
+    use sqlparser::ast::{BinaryOperator, Expr, SetExpr, Statement};
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+
+    fn unnest(expression: &Expr) -> &Expr {
+        match expression {
+            Expr::Nested(inner) => unnest(inner),
+            _ => expression,
+        }
+    }
+
+    fn has_disjunctive_conjunct(expression: &Expr) -> bool {
+        match unnest(expression) {
+            Expr::BinaryOp {
+                op: BinaryOperator::Or,
+                ..
+            } => true,
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => has_disjunctive_conjunct(left) || has_disjunctive_conjunct(right),
+            _ => false,
+        }
+    }
+
+    let sql = disjunctive_membership_schema();
     let (_, tuples) = translation(&sql);
-    assert!(
-        tuples.contains("AND (role = 'editor' OR role = 'admin')"),
-        "the disjunction must stay inside its own parentheses:\n{tuples}"
-    );
+    let statements =
+        Parser::parse_sql(&PostgreSqlDialect {}, &tuples).expect("tuple queries should parse");
+    let mut checked = false;
+    for statement in &statements {
+        let Statement::Query(query) = statement else {
+            continue;
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            continue;
+        };
+        let Some(selection) = &select.selection else {
+            continue;
+        };
+        if has_disjunctive_conjunct(selection) {
+            assert!(
+                matches!(
+                    unnest(selection),
+                    Expr::BinaryOp {
+                        op: BinaryOperator::And,
+                        ..
+                    }
+                ),
+                "the disjunction must remain conjoined with the null guards\n{tuples}"
+            );
+            checked = true;
+        }
+    }
+    assert!(checked, "the membership query must retain its disjunction");
 }
 
 /// A foreign key declared by `ALTER TABLE` is what resolves a membership column to the
@@ -777,21 +618,7 @@ EXISTS (SELECT 1 FROM doc_members WHERE doc_members.doc_id = docs.id
 /// singular type no table backs and leaves the real one unreferenced.
 #[test]
 fn a_foreign_key_declared_by_alter_table_resolves_the_parent_type() {
-    let schema = |references: &str, constraint: &str| {
-        format!(
-            "CREATE TABLE users (id UUID PRIMARY KEY);\n\
-             CREATE TABLE teams (id UUID PRIMARY KEY);\n\
-             CREATE TABLE team_members (team_id UUID NOT NULL {references}, \
-             user_id TEXT NOT NULL);\n\
-             CREATE TABLE docs (id UUID PRIMARY KEY, team_id UUID NOT NULL);\n\
-             {constraint}\
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-             CREATE POLICY docs_team ON docs FOR SELECT USING (EXISTS (\n\
-               SELECT 1 FROM team_members\n\
-               WHERE team_members.team_id = docs.team_id \
-               AND team_members.user_id = current_setting('app.user_id', true)));\n"
-        )
-    };
+    let schema = foreign_key_declaration_schema;
     let (inline_dsl, inline_tuples) = translation(&schema("REFERENCES teams(id)", ""));
 
     let (dsl, tuples) = translation(&schema(
@@ -830,14 +657,7 @@ ALTER TABLE doc_links ENABLE ROW LEVEL SECURITY;
 /// link to anyone owning any doc.
 #[test]
 fn an_in_subquery_naming_the_parent_by_its_key_inherits_from_the_parent() {
-    let db = db_of(&format!(
-        "{DOC_LINKS_SCHEMA}CREATE POLICY docs_owner ON docs FOR SELECT \
-         USING (owner_login = current_setting('app.user_id', true));\n\
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-         CREATE POLICY doc_links_visible ON doc_links FOR SELECT \
-         USING (parent_id IN (SELECT id FROM docs WHERE owner_login = current_setting('app.user_id', true)));\n\
-         GRANT SELECT ON docs, doc_links TO app_user;"
-    ));
+    let db = db_of(&an_in_subquery_naming_the_parent_by_its_key_inherits_from_the_parent_schema());
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -916,12 +736,7 @@ fn an_inheritance_parents_tuples_read_only_its_own_rows() {
 /// exact. The root must stay untouched.
 #[test]
 fn a_partitioned_roots_tuples_still_read_every_partition() {
-    let sql = r"
-CREATE TABLE measurements(id INT PRIMARY KEY, owner_id TEXT) PARTITION BY RANGE (id);
-ALTER TABLE measurements ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON measurements FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE TABLE public.measurements_q1 PARTITION OF measurements FOR VALUES FROM (1) TO (100);
-";
+    let sql = A_PARTITIONED_ROOTS_TUPLES_STILL_READ_EVERY_PARTITION_SCHEMA;
     let db = db_of(sql);
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
@@ -953,16 +768,7 @@ CREATE TABLE public.measurements_q1 PARTITION OF measurements FOR VALUES FROM (1
 /// has `INHERITS` children reads only its own rows, the middle of a chain included.
 #[test]
 fn an_inheritance_childs_own_type_reads_only_its_own_rows_too() {
-    let sql = r"
-CREATE TABLE docs(id INT PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE TABLE secret_docs(classification TEXT) INHERITS (docs);
-ALTER TABLE ONLY secret_docs ADD CONSTRAINT secret_docs_pkey PRIMARY KEY (id);
-ALTER TABLE secret_docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY c ON secret_docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE TABLE deep_docs(reason TEXT) INHERITS (secret_docs);
-";
+    let sql = AN_INHERITANCE_CHILDS_OWN_TYPE_READS_ONLY_ITS_OWN_ROWS_TOO_SCHEMA;
     let db = db_of(sql);
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
@@ -1004,20 +810,7 @@ CREATE TABLE deep_docs(reason TEXT) INHERITS (secret_docs);
 /// per parent row that no rule reads, which is an unreferenced grant on the parent.
 #[test]
 fn a_bare_delegation_emits_the_parent_gate_and_nothing_else() {
-    let sql = "
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE papers (id INT PRIMARY KEY, owner TEXT);
-CREATE TABLE paper_shares (id INT PRIMARY KEY, paper_id INT REFERENCES papers(id), viewer TEXT);
-CREATE FUNCTION auth_uid() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.user_id'')';
-ALTER TABLE papers ENABLE ROW LEVEL SECURITY;
-ALTER TABLE paper_shares ENABLE ROW LEVEL SECURITY;
-CREATE POLICY papers_own ON papers FOR SELECT USING (owner = auth_uid());
-CREATE POLICY shares_insert ON paper_shares FOR INSERT WITH CHECK (
-    EXISTS (SELECT 1 FROM papers p WHERE p.id = paper_id));
-GRANT SELECT ON papers TO app_user;
-GRANT INSERT ON paper_shares TO app_user;
-";
+    let sql = A_BARE_DELEGATION_EMITS_THE_PARENT_GATE_AND_NOTHING_ELSE_SCHEMA;
     let db = db_of(sql);
     let (classified, registry) =
         translator(ConfidenceLevel::B).classify_with_effective_registry(&db);
@@ -1054,16 +847,7 @@ GRANT INSERT ON paper_shares TO app_user;
 /// told that a direct read is not the read the model answers for.
 #[test]
 fn a_partition_of_a_protected_root_discloses_its_direct_read() {
-    let db = db_of(
-        "
-CREATE TABLE events (id TEXT, tenant TEXT NOT NULL, region TEXT NOT NULL,
-                     PRIMARY KEY (id, region)) PARTITION BY LIST (region);
-CREATE TABLE events_eu PARTITION OF events FOR VALUES IN ('eu');
-CREATE TABLE events_us PARTITION OF events FOR VALUES IN ('us');
-ALTER TABLE events ENABLE ROW LEVEL SECURITY;
-CREATE POLICY events_visible ON events FOR SELECT USING (tenant = current_setting('app.user_id', true));
-",
-    );
+    let db = db_of(A_PARTITION_OF_A_PROTECTED_ROOT_DISCLOSES_ITS_DIRECT_READ_SCHEMA);
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -1115,17 +899,7 @@ CREATE POLICY events_visible ON events FOR SELECT USING (tenant = current_settin
 /// note exists to name.
 #[test]
 fn a_subpartition_of_a_protected_root_discloses_its_direct_read() {
-    let db = db_of(
-        "
-CREATE TABLE events (id TEXT, tenant TEXT NOT NULL, region TEXT NOT NULL, day DATE NOT NULL,
-                     PRIMARY KEY (id, region, day)) PARTITION BY LIST (region);
-CREATE TABLE events_eu PARTITION OF events FOR VALUES IN ('eu') PARTITION BY RANGE (day);
-CREATE TABLE events_eu_2026 PARTITION OF events_eu
-    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
-ALTER TABLE events ENABLE ROW LEVEL SECURITY;
-CREATE POLICY events_visible ON events FOR SELECT USING (tenant = current_setting('app.user_id', true));
-",
-    );
+    let db = db_of(A_SUBPARTITION_OF_A_PROTECTED_ROOT_DISCLOSES_ITS_DIRECT_READ_SCHEMA);
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -1159,17 +933,7 @@ CREATE POLICY events_visible ON events FOR SELECT USING (tenant = current_settin
 /// partition note to disclose.
 #[test]
 fn a_partition_of_an_open_root_is_answered_through_the_root_route() {
-    let db = db_of(
-        "
-CREATE TABLE events (id TEXT, region TEXT NOT NULL, PRIMARY KEY (id, region))
-    PARTITION BY LIST (region);
-CREATE TABLE events_eu PARTITION OF events FOR VALUES IN ('eu');
-CREATE TABLE guarded(id TEXT PRIMARY KEY, owner_id TEXT);
-ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON guarded FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-GRANT SELECT ON events TO app_user;
-",
-    );
+    let db = db_of(A_PARTITION_OF_AN_OPEN_ROOT_IS_ANSWERED_THROUGH_THE_ROOT_ROUTE_SCHEMA);
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -1202,15 +966,7 @@ GRANT SELECT ON events TO app_user;
 /// nothing, so it falls closed beside the parent's own route, which the model declares.
 #[test]
 fn a_bare_delegation_to_an_unprotected_parent_falls_closed() {
-    let db = db_of(
-        r"
-CREATE TABLE orgs(id UUID PRIMARY KEY);
-CREATE TABLE docs(id UUID PRIMARY KEY, org_id UUID REFERENCES orgs(id));
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-    USING (EXISTS (SELECT 1 FROM orgs o WHERE o.id = docs.org_id));
-",
-    );
+    let db = db_of(A_BARE_DELEGATION_TO_AN_UNPROTECTED_PARENT_FALLS_CLOSED_SCHEMA);
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -1243,18 +999,7 @@ CREATE POLICY p ON docs FOR SELECT
 /// the delegation even when no policy grants through it.
 #[test]
 fn a_bare_delegation_to_a_restricted_parent_keeps_delegating() {
-    let db = db_of(
-        r"
-CREATE TABLE orgs(id UUID PRIMARY KEY, owner_id TEXT);
-CREATE TABLE docs(id UUID PRIMARY KEY, org_id UUID REFERENCES orgs(id));
-ALTER TABLE orgs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY op ON orgs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-    USING (EXISTS (SELECT 1 FROM orgs o WHERE o.id = docs.org_id));
-GRANT SELECT ON orgs, docs TO app_user;
-",
-    );
+    let db = db_of(A_BARE_DELEGATION_TO_A_RESTRICTED_PARENT_KEEPS_DELEGATING_VALID_SCHEMA);
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -1337,4 +1082,503 @@ CREATE POLICY organizations_select ON organizations FOR SELECT
             "a note names `{reason}`, got {notes:#?}\n{sql}"
         );
     }
+}
+
+const MEMBERSHIP_READ_POLICY_WITH_NO_USING_CLAUSE_DENIES_THE_PARENT_GRANT_SCHEMA: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY);
+CREATE TABLE doc_members(doc_id UUID REFERENCES docs(id), user_id TEXT);
+ALTER TABLE doc_members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY members_sel ON doc_members FOR SELECT;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_member ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true))
+);
+GRANT SELECT ON doc_members, docs TO app_user;
+";
+
+const A_PARTITION_OF_A_PROTECTED_ROOT_DISCLOSES_ITS_DIRECT_READ_SCHEMA: &str = "
+CREATE TABLE events (id TEXT, tenant TEXT NOT NULL, region TEXT NOT NULL,
+                     PRIMARY KEY (id, region)) PARTITION BY LIST (region);
+CREATE TABLE events_eu PARTITION OF events FOR VALUES IN ('eu');
+CREATE TABLE events_us PARTITION OF events FOR VALUES IN ('us');
+ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+CREATE POLICY events_visible ON events FOR SELECT USING (tenant = current_setting('app.user_id', true));
+";
+
+const A_SUBPARTITION_OF_A_PROTECTED_ROOT_DISCLOSES_ITS_DIRECT_READ_SCHEMA: &str = "
+CREATE TABLE events (id TEXT, tenant TEXT NOT NULL, region TEXT NOT NULL, day DATE NOT NULL,
+                     PRIMARY KEY (id, region, day)) PARTITION BY LIST (region);
+CREATE TABLE events_eu PARTITION OF events FOR VALUES IN ('eu') PARTITION BY RANGE (day);
+CREATE TABLE events_eu_2026 PARTITION OF events_eu
+    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+CREATE POLICY events_visible ON events FOR SELECT USING (tenant = current_setting('app.user_id', true));
+";
+
+const A_PARTITION_OF_AN_OPEN_ROOT_IS_ANSWERED_THROUGH_THE_ROOT_ROUTE_SCHEMA: &str = "
+CREATE TABLE events (id TEXT, region TEXT NOT NULL, PRIMARY KEY (id, region))
+    PARTITION BY LIST (region);
+CREATE TABLE events_eu PARTITION OF events FOR VALUES IN ('eu');
+CREATE TABLE guarded(id TEXT PRIMARY KEY, owner_id TEXT);
+ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON guarded FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+GRANT SELECT ON events TO app_user;
+";
+
+const A_BARE_DELEGATION_TO_AN_UNPROTECTED_PARENT_FALLS_CLOSED_SCHEMA: &str = r"
+CREATE TABLE orgs(id UUID PRIMARY KEY);
+CREATE TABLE docs(id UUID PRIMARY KEY, org_id UUID REFERENCES orgs(id));
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+    USING (EXISTS (SELECT 1 FROM orgs o WHERE o.id = docs.org_id));
+";
+
+const A_PARTITIONED_ROOTS_TUPLES_STILL_READ_EVERY_PARTITION_SCHEMA: &str = r"
+CREATE TABLE measurements(id INT PRIMARY KEY, owner_id TEXT) PARTITION BY RANGE (id);
+ALTER TABLE measurements ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON measurements FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE TABLE public.measurements_q1 PARTITION OF measurements FOR VALUES FROM (1) TO (100);
+";
+
+const AN_INHERITANCE_CHILDS_OWN_TYPE_READS_ONLY_ITS_OWN_ROWS_TOO_SCHEMA: &str = r"
+CREATE TABLE docs(id INT PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE TABLE secret_docs(classification TEXT) INHERITS (docs);
+ALTER TABLE ONLY secret_docs ADD CONSTRAINT secret_docs_pkey PRIMARY KEY (id);
+ALTER TABLE secret_docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY c ON secret_docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE TABLE deep_docs(reason TEXT) INHERITS (secret_docs);
+";
+
+const A_BARE_DELEGATION_EMITS_THE_PARENT_GATE_AND_NOTHING_ELSE_SCHEMA: &str = "
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE papers (id INT PRIMARY KEY, owner TEXT);
+CREATE TABLE paper_shares (id INT PRIMARY KEY, paper_id INT REFERENCES papers(id), viewer TEXT);
+CREATE FUNCTION auth_uid() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.user_id'')';
+ALTER TABLE papers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE paper_shares ENABLE ROW LEVEL SECURITY;
+CREATE POLICY papers_own ON papers FOR SELECT USING (owner = auth_uid());
+CREATE POLICY shares_insert ON paper_shares FOR INSERT WITH CHECK (
+    EXISTS (SELECT 1 FROM papers p WHERE p.id = paper_id));
+GRANT SELECT ON papers TO app_user;
+GRANT INSERT ON paper_shares TO app_user;
+";
+
+fn an_in_subquery_naming_the_parent_by_its_key_inherits_from_the_parent_schema() -> String {
+    format!(
+        "{DOC_LINKS_SCHEMA}CREATE POLICY docs_owner ON docs FOR SELECT \
+         USING (owner_login = current_setting('app.user_id', true));\n\
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+         CREATE POLICY doc_links_visible ON doc_links FOR SELECT \
+         USING (parent_id IN (SELECT id FROM docs WHERE owner_login = current_setting('app.user_id', true)));\n\
+         GRANT SELECT ON docs, doc_links TO app_user;"
+    )
+}
+
+const MEMBERSHIP_PARENTHESES: [&str; 4] = [
+    "EXISTS (SELECT 1 FROM doc_members \
+         WHERE doc_members.doc_id = docs.id AND doc_members.user_id = current_setting('app.user_id', true))",
+    "(EXISTS ( SELECT 1 FROM doc_members \
+          WHERE ((doc_members.doc_id = docs.id) AND (doc_members.user_id = current_setting('app.user_id', true)))))",
+    "EXISTS (SELECT 1 FROM doc_members \
+         WHERE ((doc_members.doc_id = docs.id) AND (doc_members.user_id = current_setting('app.user_id', true))))",
+    "EXISTS (SELECT 1 FROM doc_members \
+         WHERE (doc_members.doc_id = docs.id) AND (doc_members.user_id = current_setting('app.user_id', true)))",
+];
+
+const IN_MEMBERSHIP_PARENTHESES: [&str; 2] = [
+    "id IN (SELECT doc_id FROM doc_members WHERE user_id = current_setting('app.user_id', true))",
+    "(id IN ( SELECT doc_members.doc_id FROM doc_members \
+         WHERE ((doc_members.user_id = current_setting('app.user_id', true)))))",
+];
+
+fn disjunctive_membership_schema() -> String {
+    format!(
+        "{}CREATE POLICY docs_members ON docs FOR SELECT USING (
+EXISTS (SELECT 1 FROM doc_members WHERE doc_members.doc_id = docs.id
+  AND doc_members.user_id = current_setting('app.user_id', true)
+  AND (doc_members.role = 'editor' OR doc_members.role = 'admin')));",
+        support::footgun::MEMBERSHIP_SCHEMA
+    )
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
+    let mut cases = Vec::new();
+    let mut add = |name: String, schema: String, translator| {
+        cases.push(support::catalog::CatalogCase {
+            name: format!("footgun_inheritance::{name}"),
+            schema: format!("{}{}", support::deployment::ROLES, schema),
+            translator,
+            session_time_zone: None,
+        });
+    };
+    add(
+        "parent_inheritance_resolves_the_disambiguated_parent_type".to_string(),
+        PARENT_INHERITANCE_RESOLVES_THE_DISAMBIGUATED_PARENT_TYPE_VALID_SCHEMA.to_string(),
+        translator(ConfidenceLevel::A),
+    );
+    add(
+        "untyped_parent_does_not_borrow_another_tables_type".to_string(),
+        UNTYPED_PARENT_DOES_NOT_BORROW_ANOTHER_TABLES_TYPE_VALID_SCHEMA.to_string(),
+        translator(ConfidenceLevel::A),
+    );
+    add(
+        "inherited_commands_consult_the_parents_select_policy".to_string(),
+        INHERITED_COMMANDS_CONSULT_THE_PARENTS_SELECT_POLICY_VALID_SCHEMA.to_string(),
+        translator(ConfidenceLevel::A),
+    );
+    add(
+        "no_definition_mixes_operators_without_parentheses".to_string(),
+        NO_DEFINITION_MIXES_OPERATORS_WITHOUT_PARENTHESES_VALID_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "inheritance_requires_only_the_rule_the_policy_names".to_string(),
+        INHERITANCE_REQUIRES_ONLY_THE_RULE_THE_POLICY_NAMES_VALID_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "self_referential_inheritance_keeps_the_rule_it_reads".to_string(),
+        SELF_REFERENTIAL_INHERITANCE_KEEPS_THE_RULE_IT_READS_VALID_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "an_ownership_column_cannot_take_over_a_parent_pointer".to_string(),
+        AN_OWNERSHIP_COLUMN_CANNOT_TAKE_OVER_A_PARENT_POINTER_VALID_SCHEMA.to_string(),
+        translator(ConfidenceLevel::A),
+    );
+    add(
+        "inheritance_is_gated_by_the_parent_own_select_rule".to_string(),
+        INHERITANCE_IS_GATED_BY_THE_PARENT_OWN_SELECT_RULE_VALID_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "inheritance_from_an_unprotected_parent_is_not_gated".to_string(),
+        INHERITANCE_FROM_AN_UNPROTECTED_PARENT_IS_NOT_GATED_VALID_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "a_self_referential_rule_is_gated_like_any_other_parent".to_string(),
+        A_SELF_REFERENTIAL_RULE_IS_GATED_LIKE_ANY_OTHER_PARENT_VALID_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "inheriting_from_a_parent_with_no_policies_grants_nothing".to_string(),
+        INHERITING_FROM_A_PARENT_WITH_NO_POLICIES_GRANTS_NOTHING_VALID_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "a_bare_delegation_to_a_restricted_parent_keeps_delegating".to_string(),
+        A_BARE_DELEGATION_TO_A_RESTRICTED_PARENT_KEEPS_DELEGATING_VALID_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "an_inherited_parent_rule_is_named_after_the_rule_itself_0".to_string(),
+        inherited_parent_rule_schema("tasks_sel"),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "an_inherited_parent_rule_is_named_after_the_rule_itself_1".to_string(),
+        inherited_parent_rule_schema("tasks_select_v2"),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "a_foreign_key_declared_by_alter_table_resolves_the_parent_type_0".to_string(),
+        foreign_key_declaration_schema("REFERENCES teams(id)", ""),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "a_foreign_key_declared_by_alter_table_resolves_the_parent_type_1".to_string(),
+        foreign_key_declaration_schema("", "ALTER TABLE ONLY team_members ADD CONSTRAINT tm_team_fkey FOREIGN KEY (team_id) REFERENCES teams(id);\n"),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "parent_inheritance_parentheses_0".to_string(),
+        parent_inheritance_schema("EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true))"),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "parent_inheritance_parentheses_1".to_string(),
+        parent_inheritance_schema("(EXISTS ( SELECT 1 FROM projects p WHERE ((p.id = tasks.project_id) AND (p.owner_id = current_setting('app.user_id', true)))))"),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "membership_read_policy_with_no_using_clause_denies_the_parent_grant".to_string(),
+        MEMBERSHIP_READ_POLICY_WITH_NO_USING_CLAUSE_DENIES_THE_PARENT_GRANT_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "a_partition_of_a_protected_root_discloses_its_direct_read".to_string(),
+        A_PARTITION_OF_A_PROTECTED_ROOT_DISCLOSES_ITS_DIRECT_READ_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "a_subpartition_of_a_protected_root_discloses_its_direct_read".to_string(),
+        A_SUBPARTITION_OF_A_PROTECTED_ROOT_DISCLOSES_ITS_DIRECT_READ_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "a_partition_of_an_open_root_is_answered_through_the_root_route".to_string(),
+        A_PARTITION_OF_AN_OPEN_ROOT_IS_ANSWERED_THROUGH_THE_ROOT_ROUTE_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "a_bare_delegation_to_an_unprotected_parent_falls_closed".to_string(),
+        A_BARE_DELEGATION_TO_AN_UNPROTECTED_PARENT_FALLS_CLOSED_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "a_partitioned_roots_tuples_still_read_every_partition".to_string(),
+        A_PARTITIONED_ROOTS_TUPLES_STILL_READ_EVERY_PARTITION_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "an_inheritance_childs_own_type_reads_only_its_own_rows_too".to_string(),
+        AN_INHERITANCE_CHILDS_OWN_TYPE_READS_ONLY_ITS_OWN_ROWS_TOO_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "a_bare_delegation_emits_the_parent_gate_and_nothing_else".to_string(),
+        A_BARE_DELEGATION_EMITS_THE_PARENT_GATE_AND_NOTHING_ELSE_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "an_inheritance_parents_tuples_read_only_its_own_rows".to_string(),
+        INHERITANCE_PARENT_SCHEMA.to_string(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "an_in_subquery_naming_the_parent_by_its_key_inherits_from_the_parent".to_string(),
+        an_in_subquery_naming_the_parent_by_its_key_inherits_from_the_parent_schema(),
+        translator(ConfidenceLevel::B),
+    );
+    add(
+        "a_disjunctive_membership_predicate_stays_parenthesised_in_the_tuple_query".to_string(),
+        disjunctive_membership_schema(),
+        translator(ConfidenceLevel::B),
+    );
+    for (index, clause) in MEMBERSHIP_PARENTHESES
+        .into_iter()
+        .chain(IN_MEMBERSHIP_PARENTHESES)
+        .enumerate()
+    {
+        add(
+            format!("membership_parentheses_{index}"),
+            support::footgun::membership_schema(clause),
+            translator(ConfidenceLevel::B),
+        );
+    }
+    cases
+}
+
+const PARENT_INHERITANCE_RESOLVES_THE_DISAMBIGUATED_PARENT_TYPE_VALID_SCHEMA: &str = r"
+CREATE SCHEMA aaa;
+CREATE SCHEMA zzz;
+CREATE TABLE aaa.projects(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE aaa.projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY aaa_sel ON aaa.projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE TABLE zzz.projects(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE zzz.projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY zzz_sel ON zzz.projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES zzz.projects(id));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
+  EXISTS (SELECT 1 FROM zzz.projects p
+          WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
+GRANT SELECT ON zzz.projects TO app_user;
+GRANT SELECT ON tasks TO app_user;
+";
+
+const UNTYPED_PARENT_DOES_NOT_BORROW_ANOTHER_TABLES_TYPE_VALID_SCHEMA: &str = r"
+CREATE SCHEMA aaa;
+CREATE SCHEMA zzz;
+CREATE TABLE aaa.projects(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE aaa.projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY aaa_sel ON aaa.projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE TABLE zzz.projects(id UUID PRIMARY KEY, owner_id TEXT);
+CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES zzz.projects(id));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
+  EXISTS (SELECT 1 FROM zzz.projects p
+          WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
+";
+
+const INHERITED_COMMANDS_CONSULT_THE_PARENTS_SELECT_POLICY_VALID_SCHEMA: &str = r"
+CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY projects_sel ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tasks_all ON tasks FOR ALL USING (
+  EXISTS (SELECT 1 FROM projects p
+          WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
+GRANT SELECT ON projects TO app_user;
+GRANT ALL PRIVILEGES ON tasks TO app_user;
+";
+
+const NO_DEFINITION_MIXES_OPERATORS_WITHOUT_PARENTHESES_VALID_SCHEMA: &str = r"
+CREATE ROLE auditor;
+CREATE ROLE contractor;
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, tenant_id TEXT, reviewer_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT TO auditor USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_tenant ON docs FOR SELECT USING (tenant_id = current_setting('app.user_id', true));
+CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR SELECT TO contractor
+  USING (reviewer_id = current_setting('app.user_id', true));
+GRANT SELECT ON docs TO app_user;
+";
+
+const INHERITANCE_REQUIRES_ONLY_THE_RULE_THE_POLICY_NAMES_VALID_SCHEMA: &str = r"
+CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY projects_own ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY projects_public ON projects FOR SELECT USING (is_public = TRUE);
+CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
+  EXISTS (SELECT 1 FROM projects p
+          WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
+GRANT SELECT ON projects TO app_user;
+GRANT SELECT ON tasks TO app_user;
+";
+
+const SELF_REFERENTIAL_INHERITANCE_KEEPS_THE_RULE_IT_READS_VALID_SCHEMA: &str = r"
+CREATE TABLE docs(
+  id UUID PRIMARY KEY,
+  parent_id UUID REFERENCES docs(id),
+  owner_id TEXT,
+  is_public BOOLEAN
+);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_del ON docs FOR DELETE USING (
+  EXISTS (SELECT 1 FROM docs parent WHERE parent.id = docs.parent_id
+          AND (parent.owner_id = current_setting('app.user_id', true) OR parent.is_public = TRUE)));
+GRANT SELECT, DELETE ON docs TO app_user;
+";
+
+const AN_OWNERSHIP_COLUMN_CANNOT_TAKE_OVER_A_PARENT_POINTER_VALID_SCHEMA: &str = r"
+CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY projects_sel ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE TABLE tasks(
+  id UUID PRIMARY KEY,
+  projects_id TEXT,
+  project_id UUID REFERENCES projects(id)
+);
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tasks_own_column ON tasks FOR SELECT USING (projects_id = current_setting('app.user_id', true));
+CREATE POLICY tasks_parent_link ON tasks FOR DELETE USING (
+  EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
+GRANT SELECT, DELETE ON tasks TO app_user;
+";
+
+const INHERITANCE_IS_GATED_BY_THE_PARENT_OWN_SELECT_RULE_VALID_SCHEMA: &str = r"
+CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY proj_own ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
+  EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id
+          AND (p.owner_id = current_setting('app.user_id', true) OR p.is_public = TRUE)));
+GRANT SELECT ON projects TO app_user;
+GRANT SELECT ON tasks TO app_user;
+";
+
+const INHERITANCE_FROM_AN_UNPROTECTED_PARENT_IS_NOT_GATED_VALID_SCHEMA: &str = r"
+CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);
+CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
+  EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id
+          AND (p.owner_id = current_setting('app.user_id', true) OR p.is_public = TRUE)));
+GRANT SELECT ON projects TO app_user;
+GRANT SELECT ON tasks TO app_user;
+";
+
+const A_SELF_REFERENTIAL_RULE_IS_GATED_LIKE_ANY_OTHER_PARENT_VALID_SCHEMA: &str = r"
+CREATE TABLE docs(
+  id UUID PRIMARY KEY,
+  parent_id UUID REFERENCES docs(id),
+  owner_id TEXT,
+  is_public BOOLEAN
+);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_del ON docs FOR DELETE USING (
+  EXISTS (SELECT 1 FROM docs parent WHERE parent.id = docs.parent_id
+          AND (parent.owner_id = current_setting('app.user_id', true) OR parent.is_public = TRUE)));
+GRANT SELECT, DELETE ON docs TO app_user;
+";
+
+const INHERITING_FROM_A_PARENT_WITH_NO_POLICIES_GRANTS_NOTHING_VALID_SCHEMA: &str = r"
+CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
+  EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
+GRANT SELECT ON tasks TO app_user;
+";
+
+const A_BARE_DELEGATION_TO_A_RESTRICTED_PARENT_KEEPS_DELEGATING_VALID_SCHEMA: &str = r"
+CREATE TABLE orgs(id UUID PRIMARY KEY, owner_id TEXT);
+CREATE TABLE docs(id UUID PRIMARY KEY, org_id UUID REFERENCES orgs(id));
+ALTER TABLE orgs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY op ON orgs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+    USING (EXISTS (SELECT 1 FROM orgs o WHERE o.id = docs.org_id));
+GRANT SELECT ON orgs, docs TO app_user;
+";
+
+fn inherited_parent_rule_schema(tasks_policy: &str) -> String {
+    format!(
+            "CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);\n\
+             ALTER TABLE projects ENABLE ROW LEVEL SECURITY;\n\
+             CREATE POLICY proj_sel ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));\n\
+             CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));\n\
+             ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;\n\
+             CREATE POLICY {tasks_policy} ON tasks FOR SELECT USING (\n\
+               EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id\n\
+                       AND (p.owner_id = current_setting('app.user_id', true) OR p.is_public = TRUE)));\n\
+             CREATE TABLE notes(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));\n\
+             ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n\
+             CREATE POLICY notes_sel ON notes FOR SELECT USING (\n\
+               EXISTS (SELECT 1 FROM projects p WHERE p.id = notes.project_id\n\
+                       AND (p.owner_id = current_setting('app.user_id', true) OR p.is_public = TRUE)));\n\
+             GRANT SELECT ON projects, tasks, notes TO app_user;\n"
+        )
+}
+
+fn foreign_key_declaration_schema(references: &str, constraint: &str) -> String {
+    format!(
+        "CREATE TABLE users (id UUID PRIMARY KEY);\n\
+             CREATE TABLE teams (id UUID PRIMARY KEY);\n\
+             CREATE TABLE team_members (team_id UUID NOT NULL {references}, \
+             user_id TEXT NOT NULL);\n\
+             CREATE TABLE docs (id UUID PRIMARY KEY, team_id UUID NOT NULL);\n\
+             {constraint}\
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+             CREATE POLICY docs_team ON docs FOR SELECT USING (EXISTS (\n\
+               SELECT 1 FROM team_members\n\
+               WHERE team_members.team_id = docs.team_id \
+               AND team_members.user_id = current_setting('app.user_id', true)));\n"
+    )
+}
+
+fn parent_inheritance_schema(clause: &str) -> String {
+    format!(
+        "CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT);
+         CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
+         ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY projects_own ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+         GRANT SELECT ON projects, tasks TO app_user;
+         CREATE POLICY tasks_sel ON tasks FOR SELECT USING ({clause});"
+    )
 }

@@ -8,9 +8,6 @@
 use std::collections::BTreeSet;
 
 use rls2fga::classifier::function_registry::FunctionRegistry;
-use rls2fga::classifier::policy_classifier::{
-    classify_policies, classify_policies_with_effective_registry,
-};
 use rls2fga::generator::model_generator::GeneratorSettings;
 use rls2fga::generator::tuple_generator::TupleQuery;
 use rls2fga::generator::well_known::{
@@ -125,9 +122,9 @@ fn translation(
     settings: &GeneratorSettings,
     deployment: &Deployment,
 ) -> Translation {
-    let (classified, registry) =
-        classify_policies_with_effective_registry(db, registry, deployment);
-    Translation::plan(classified, db, &registry, level, settings).expect("translation should plan")
+    translator(registry, level, settings, deployment)
+        .translate(db)
+        .expect("translation should plan")
 }
 
 fn shapes_of(sql: &str, registry_json: &str) -> Vec<RelationShapes> {
@@ -391,19 +388,7 @@ fn a_compound_key_ownership_relation_is_decided_by_its_own_row() {
 /// and a change to this row does not own it.
 #[test]
 fn a_record_keyed_on_a_foreign_column_is_still_not_decided_by_the_row() {
-    let shapes = shapes_of(
-        "
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
-CREATE TABLE links (id TEXT PRIMARY KEY, doc_id TEXT REFERENCES docs(id), user_id TEXT);
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_shared ON docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM links l WHERE l.doc_id = docs.id AND l.user_id = auth_current_user_id()));
-",
-        ACCESSOR_REGISTRY,
-    );
+    let shapes = shapes_of(FOREIGN_COLUMN_RECORD, ACCESSOR_REGISTRY);
 
     assert!(
         !entry(&shapes, "docs", "can_select").from_one_row,
@@ -518,9 +503,14 @@ fn every_conditional_tuple_filters_its_context_columns() {
     let mut checked = 0usize;
 
     for (fixture, db, registry, deployment) in tuple_contract_cases() {
-        let (classified, registry) =
-            classify_policies_with_effective_registry(&db, &registry, &deployment);
-        let outputs = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
+        let outputs = translation(
+            &db,
+            &registry,
+            ConfidenceLevel::B,
+            &GeneratorSettings::default(),
+            &deployment,
+        )
+        .outputs_accepting_gaps();
 
         for query in outputs.tuple_queries() {
             if query.condition.is_none() {
@@ -617,9 +607,14 @@ fn a_shape_naming_the_guarded_table_names_its_whole_key() {
     ));
 
     for (name, db, registry, deployment) in &cases {
-        let (classified, registry) =
-            classify_policies_with_effective_registry(db, registry, deployment);
-        let planned = support::plan_at(classified, db, &registry, ConfidenceLevel::B);
+        let planned = translation(
+            db,
+            registry,
+            ConfidenceLevel::B,
+            &GeneratorSettings::default(),
+            deployment,
+        )
+        .outputs_accepting_gaps();
         // Keyed by type, not by table: the same table is the object's own in one shape
         // and the join table of another type's shape in the next.
         let keys: Vec<(TableId, TypeName, Vec<ColumnName>)> = planned
@@ -787,9 +782,14 @@ fn a_bound_query_is_its_whole_table_query_plus_one_condition() {
     let mut checked = 0usize;
 
     for (fixture, db, registry, deployment) in tuple_contract_cases() {
-        let (classified, registry) =
-            classify_policies_with_effective_registry(&db, &registry, &deployment);
-        let planned = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
+        let planned = translation(
+            &db,
+            &registry,
+            ConfidenceLevel::B,
+            &GeneratorSettings::default(),
+            &deployment,
+        )
+        .outputs_accepting_gaps();
         let shapes = planned.translation().relations();
         let whole_table: Vec<String> = planned
             .tuple_queries()
@@ -904,12 +904,14 @@ fn appended_predicate_identifier(sql: &str) -> String {
 #[test]
 fn a_bound_condition_quotes_its_column_the_way_the_query_does() {
     let (db, registry) = parsed(QUOTED_MEMBERSHIP, ACCESSOR_REGISTRY);
-    let (classified, registry) = classify_policies_with_effective_registry(
+    let planned = translation(
         &db,
         &registry,
+        ConfidenceLevel::B,
+        &GeneratorSettings::default(),
         &support::deployment::caller_deployment(),
-    );
-    let planned = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
+    )
+    .outputs_accepting_gaps();
     let shapes = planned.translation().relations();
     let whole_table: Vec<String> = planned
         .tuple_queries()
@@ -953,17 +955,9 @@ fn a_bound_condition_quotes_its_column_the_way_the_query_does() {
 /// row's column, and the suffix the plan chose shows in the record's own context key.
 #[test]
 fn the_shapes_read_the_plan_the_caller_configured() {
-    let schema = "
-CREATE TABLE jobs (id TEXT PRIMARY KEY, as_of TIMESTAMPTZ);
-ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY jobs_sel ON jobs FOR SELECT USING (as_of > now());
-";
+    let schema = CONFIGURED_CLOCK;
     let (db, registry) = parsed(schema, "{}");
-    let settings = GeneratorSettings {
-        request_time_parameter: ConditionParameterName::try_from("as_of")
-            .expect("as_of is a valid parameter"),
-        ..GeneratorSettings::default()
-    };
+    let settings = configured_clock_settings();
 
     let context_keys: Vec<String> = translation(
         &db,
@@ -1162,15 +1156,7 @@ fn a_holder_member_list_with_a_clock_conditions_its_member_tuple() {
 /// could.
 #[test]
 fn a_holder_member_list_with_a_row_decidable_residual_settles() {
-    let schema = "
-CREATE TABLE reviewers (user_id TEXT, active BOOLEAN);
-CREATE TABLE memos (id TEXT PRIMARY KEY);
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
-CREATE POLICY memos_reviewers ON memos FOR SELECT USING (EXISTS (SELECT 1 FROM reviewers
-    WHERE reviewers.user_id = auth_current_user_id() AND reviewers.active));
-";
+    let schema = ROW_RESIDUAL_HOLDER;
     let shapes = shapes_of(schema, ACCESSOR_REGISTRY);
     let holder = shapes
         .iter()
@@ -1198,11 +1184,7 @@ CREATE POLICY memos_reviewers ON memos FOR SELECT USING (EXISTS (SELECT 1 FROM r
 
 #[test]
 fn a_text_ordering_attribute_gate_stays_joined() {
-    let schema = "
-CREATE TABLE public.docs (id TEXT PRIMARY KEY, status TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_status ON docs FOR SELECT USING (status > 'draft');
-";
+    let schema = TEXT_ORDERING;
     let shapes = shapes_of(schema, "{}");
     let gate = shapes
         .iter()
@@ -1226,18 +1208,7 @@ CREATE POLICY docs_status ON docs FOR SELECT USING (status > 'draft');
 
 #[test]
 fn a_unique_holder_clock_settles_from_its_member_row() {
-    let schema = "
-CREATE TABLE reviewers (user_id TEXT PRIMARY KEY, active BOOLEAN, vetted_at TIMESTAMPTZ);
-CREATE TABLE memos (id TEXT PRIMARY KEY);
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
-CREATE POLICY memos_reviewers ON memos FOR SELECT USING (EXISTS (SELECT 1 FROM reviewers
-    WHERE reviewers.user_id = auth_current_user_id()
-      AND reviewers.active
-      AND reviewers.active IS NOT NULL
-      AND reviewers.vetted_at > now()));
-";
+    let schema = UNIQUE_HOLDER_CLOCK;
     let shapes = shapes_of(schema, ACCESSOR_REGISTRY);
     let holder = shapes
         .iter()
@@ -1458,9 +1429,14 @@ fn every_condition_parameter_is_supplied_by_its_own_tuples() {
         residual.1,
         residual.2,
     )] {
-        let (classified, registry) =
-            classify_policies_with_effective_registry(&db, &registry, &deployment);
-        let outputs = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
+        let outputs = translation(
+            &db,
+            &registry,
+            ConfidenceLevel::B,
+            &GeneratorSettings::default(),
+            &deployment,
+        )
+        .outputs_accepting_gaps();
         let json = serde_json::to_string(&outputs.json_model()).expect("the model serializes");
         let model: serde_json::Value = serde_json::from_str(&json).expect("parses");
         let queries = outputs.tuple_queries();
@@ -2018,6 +1994,7 @@ CREATE POLICY docs_opaque ON docs FOR SELECT USING (opaque_gate(id));
 /// `can_insert` only through that mirror. Storing an explicit check instead would
 /// reach `can_insert` through the check arm and leave the mirror untested.
 const FOR_ALL_DROP: &str = "
+
 CREATE TABLE users (id TEXT PRIMARY KEY);
 CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
 CREATE FUNCTION opaque_gate(TEXT) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
@@ -2040,6 +2017,7 @@ CREATE POLICY docs_owner ON docs FOR ALL USING (owner_id = auth_current_user_id(
 
 /// One UPDATE policy whose USING survives and whose WITH CHECK does not.
 const WITH_CHECK_DROP: &str = "
+
 CREATE TABLE users (id TEXT PRIMARY KEY);
 CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
 CREATE FUNCTION opaque_gate(TEXT) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
@@ -2248,33 +2226,25 @@ fn a_policy_bound_to_a_ddl_time_role_undecides_what_it_would_have_widened() {
 /// outright with `TableNotFoundForPolicy`.
 #[test]
 fn a_policy_whose_table_does_not_resolve_undecides_every_table_that_bears_the_name() {
-    let sql = "
-CREATE SCHEMA a;
-CREATE SCHEMA b;
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE a.docs (id TEXT PRIMARY KEY, owner_id TEXT, team_id TEXT);
-CREATE TABLE b.docs (id TEXT PRIMARY KEY, owner_id TEXT, team_id TEXT);
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE a.docs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE b.docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY a_owner ON a.docs FOR SELECT USING (owner_id = auth_current_user_id());
-CREATE POLICY b_owner ON b.docs FOR SELECT USING (owner_id = auth_current_user_id());
-CREATE POLICY a_team ON a.docs FOR SELECT USING (team_id = auth_current_user_id());
-";
+    let sql = AMBIGUOUS_TABLES;
     let (db, registry) = parsed(sql, ACCESSOR_REGISTRY);
-    let classified: Vec<_> =
-        classify_policies(&db, &registry, &support::deployment::caller_deployment())
-            .into_iter()
-            .map(|cp| {
-                if cp.name() == "a_team" {
-                    // Both schemas bear `docs`, so the catalog cannot place this spelling.
-                    cp.guarding_unresolvable_table("docs")
-                } else {
-                    cp
-                }
-            })
-            .collect();
+    let classified: Vec<_> = translator(
+        &registry,
+        ConfidenceLevel::B,
+        &GeneratorSettings::default(),
+        &support::deployment::caller_deployment(),
+    )
+    .classify(&db)
+    .into_iter()
+    .map(|cp| {
+        if cp.name() == "a_team" {
+            // Both schemas bear `docs`, so the catalog cannot place this spelling.
+            cp.guarding_unresolvable_table("docs")
+        } else {
+            cp
+        }
+    })
+    .collect();
     let planned = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
     let shapes = planned.translation().relations();
 
@@ -2411,6 +2381,7 @@ CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR SELECT USING (is_public);
 
 /// Nothing survives, so the command falls closed outright.
 const TOTAL_DROP: &str = "
+
 CREATE TABLE users (id TEXT PRIMARY KEY);
 CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
 CREATE FUNCTION opaque_gate(TEXT) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
@@ -3158,7 +3129,7 @@ fn a_membership_grace_window_rides_the_clock_as_a_duration() {
 /// session `TimeZone`.
 #[test]
 fn a_membership_grace_window_in_days_reads_its_threshold_parameter() {
-    let schema = GRACE_SHARE.replace("'36 hours'", "'30 days'");
+    let schema = calendar_grace_schema();
     let (db, registry, deployment) = parsed_with_settings(&schema, EXPIRING_SHARE_SETTINGS);
     let outputs = translation(
         &db,
@@ -3414,17 +3385,19 @@ CREATE POLICY docs_member ON public.docs FOR SELECT USING (
 
 fn resolved_membership_query() -> TupleQuery {
     let (db, registry) = parsed(RESOLVED_MEMBERSHIP, ACCESSOR_REGISTRY);
-    let (classified, registry) = classify_policies_with_effective_registry(
+    translation(
         &db,
         &registry,
+        ConfidenceLevel::B,
+        &GeneratorSettings::default(),
         &support::deployment::caller_deployment(),
-    );
-    support::plan_at(classified, &db, &registry, ConfidenceLevel::B)
-        .tuple_queries()
-        .iter()
-        .find(|query| query.sql.contains("lower("))
-        .cloned()
-        .expect("the residual membership should emit a query")
+    )
+    .outputs_accepting_gaps()
+    .tuple_queries()
+    .iter()
+    .find(|query| query.sql.contains("lower("))
+    .cloned()
+    .expect("the residual membership should emit a query")
 }
 
 #[test]
@@ -3513,9 +3486,14 @@ fn every_tuple_query_states_the_shape_of_its_own_rows() {
         expiring.2,
     ));
     for (fixture, db, registry, deployment) in cases {
-        let (classified, registry) =
-            classify_policies_with_effective_registry(&db, &registry, &deployment);
-        let outputs = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
+        let outputs = translation(
+            &db,
+            &registry,
+            ConfidenceLevel::B,
+            &GeneratorSettings::default(),
+            &deployment,
+        )
+        .outputs_accepting_gaps();
         for query in outputs.tuple_queries() {
             let named = format!("{fixture}: {}", query.comment.trim());
             if query.skipped.is_some() {
@@ -3646,13 +3624,16 @@ fn every_request_scoped_gate_states_its_contract_with_the_caller() {
 /// The clock has carried the same contract since it was built and never announced it.
 #[test]
 fn the_clock_parameter_states_its_contract_too() {
-    let sql = "
-CREATE TABLE docs (id TEXT PRIMARY KEY, expires_at TIMESTAMPTZ);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_unexpired ON docs FOR SELECT USING (expires_at > now());
-";
-    let (classified, db, registry) = support::classify_sql(sql, None);
-    let outputs = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
+    let sql = CLOCK_CONTRACT;
+    let (db, registry) = parsed(sql, "{}");
+    let outputs = translation(
+        &db,
+        &registry,
+        ConfidenceLevel::B,
+        &GeneratorSettings::default(),
+        &support::deployment::caller_deployment(),
+    )
+    .outputs_accepting_gaps();
     assert!(
         outputs.notes().iter().any(|note| matches!(
             note,
@@ -3671,16 +3652,7 @@ CREATE POLICY docs_unexpired ON docs FOR SELECT USING (expires_at > now());
 /// (deny whatever has no readable recipe) turns the second into a wrong refusal.
 #[test]
 fn a_relation_that_grants_nobody_is_not_one_no_row_can_decide() {
-    let reads_only = shapes_of(
-        "CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = auth_current_user_id());
-",
-        ACCESSOR_REGISTRY,
-    );
+    let reads_only = shapes_of(READS_ONLY, ACCESSOR_REGISTRY);
     let refused = entry(&reads_only, "docs", "can_insert");
     assert!(
         refused.grants_nobody,
@@ -3761,12 +3733,14 @@ CREATE POLICY docs_member ON docs FOR SELECT USING (
 #[test]
 fn unqualified_table_declaration_does_not_produce_search_path_dependent_sql() {
     let (db, registry) = parsed(UNQUALIFIED_MEMBERSHIPS, ACCESSOR_REGISTRY);
-    let outputs = support::plan_at(
-        classify_policies(&db, &registry, &support::deployment::caller_deployment()),
+    let outputs = translation(
         &db,
         &registry,
         ConfidenceLevel::B,
-    );
+        &GeneratorSettings::default(),
+        &support::deployment::caller_deployment(),
+    )
+    .outputs_accepting_gaps();
     for query in outputs.tuple_queries() {
         assert!(
             !query.sql.contains(r#"FROM "memberships""#),
@@ -3827,7 +3801,7 @@ fn a_cross_row_residual_refuses_a_keyed_replay() {
     match &shape.derivation {
         RecordDerivation::WholeShape { scope, query, .. } => {
             assert!(
-                query.contains("max(cutoff)"),
+                query.contains("max(tiers.cutoff)"),
                 "the unnarrowed query is the whole filter, got: {query}"
             );
             assert_eq!(
@@ -3899,10 +3873,8 @@ CREATE POLICY papers_p ON papers FOR SELECT USING (EXISTS (
 
 #[test]
 fn a_caller_set_membership_discloses_the_relations_its_proof_rests_on() {
-    let (db, registry, deployment) = parsed_with_settings(
-        CALLER_SET_CROSS_ROW,
-        r#"[{ "setting": "app.subjects", "set": "text", "delimiter": "," }]"#,
-    );
+    let (db, registry, deployment) =
+        parsed_with_settings(CALLER_SET_CROSS_ROW, CALLER_SET_SETTINGS);
     let notes = translation(
         &db,
         &registry,
@@ -4043,14 +4015,7 @@ fn an_open_table_under_a_request_gate_settles_its_open_arm_from_the_row() {
 /// guard says, so the row decides it.
 #[test]
 fn a_public_flag_is_decided_from_its_own_row() {
-    let shapes = shapes_of(
-        "
-CREATE TABLE docs (id TEXT PRIMARY KEY, is_public BOOLEAN NOT NULL);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_public ON docs FOR SELECT USING (is_public = true);
-",
-        "{}",
-    );
+    let shapes = shapes_of(PUBLIC_FLAG, "{}");
     let flag = shapes
         .iter()
         .find(|reported| {
@@ -4081,14 +4046,15 @@ CREATE POLICY docs_public ON docs FOR SELECT USING (is_public = true);
 /// command it covered falls closed as it does in the database, and the report names it.
 #[test]
 fn a_policy_the_acting_role_does_not_hold_leaves_its_command_closed() {
-    let (classified, db, registry) = support::classify_sql(
-        "CREATE ROLE analyst;
-         CREATE TABLE docs (id TEXT PRIMARY KEY, title TEXT);
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY docs_select ON docs FOR SELECT TO analyst USING (true);",
-        None,
-    );
-    let outputs = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
+    let (db, registry) = parsed(OTHER_ROLE, "{}");
+    let outputs = translation(
+        &db,
+        &registry,
+        ConfidenceLevel::B,
+        &GeneratorSettings::default(),
+        &support::deployment::caller_deployment(),
+    )
+    .outputs_accepting_gaps();
     let read = entry(outputs.translation().relations(), "docs", "can_select");
     assert!(
         read.grants_nobody,
@@ -4104,4 +4070,457 @@ fn a_policy_the_acting_role_does_not_hold_leaves_its_command_closed() {
         "the closed command is named by a note: {:?}",
         outputs.notes()
     );
+}
+
+fn translator(
+    registry: &FunctionRegistry,
+    level: ConfidenceLevel,
+    settings: &GeneratorSettings,
+    deployment: &Deployment,
+) -> rls2fga::translator::Translator {
+    rls2fga::translator::TranslatorBuilder::new(deployment.clone())
+        .with_registry(registry.clone())
+        .with_min_confidence(level)
+        .with_request_time_parameter(settings.request_time_parameter.as_str())
+        .expect("the configured parameter is valid")
+        .with_well_known_types(settings.well_known.clone())
+        .build()
+}
+
+const FOREIGN_COLUMN_RECORD: &str = "
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE TABLE links (id TEXT PRIMARY KEY, doc_id TEXT REFERENCES docs(id), user_id TEXT);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_shared ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM links l WHERE l.doc_id = docs.id AND l.user_id = auth_current_user_id()));
+";
+
+const CONFIGURED_CLOCK: &str = "
+CREATE TABLE jobs (id TEXT PRIMARY KEY, as_of TIMESTAMPTZ);
+ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY jobs_sel ON jobs FOR SELECT USING (as_of > now());
+";
+
+const ROW_RESIDUAL_HOLDER: &str = "
+CREATE TABLE reviewers (user_id TEXT, active BOOLEAN);
+CREATE TABLE memos (id TEXT PRIMARY KEY);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
+CREATE POLICY memos_reviewers ON memos FOR SELECT USING (EXISTS (SELECT 1 FROM reviewers
+    WHERE reviewers.user_id = auth_current_user_id() AND reviewers.active));
+";
+
+const TEXT_ORDERING: &str = "
+CREATE TABLE public.docs (id TEXT PRIMARY KEY, status TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_status ON docs FOR SELECT USING (status > 'draft');
+";
+
+const UNIQUE_HOLDER_CLOCK: &str = "
+CREATE TABLE reviewers (user_id TEXT PRIMARY KEY, active BOOLEAN, vetted_at TIMESTAMPTZ);
+CREATE TABLE memos (id TEXT PRIMARY KEY);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
+CREATE POLICY memos_reviewers ON memos FOR SELECT USING (EXISTS (SELECT 1 FROM reviewers
+    WHERE reviewers.user_id = auth_current_user_id()
+      AND reviewers.active
+      AND reviewers.active IS NOT NULL
+      AND reviewers.vetted_at > now()));
+";
+
+const AMBIGUOUS_TABLES: &str = "
+CREATE SCHEMA a;
+CREATE SCHEMA b;
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE a.docs (id TEXT PRIMARY KEY, owner_id TEXT, team_id TEXT);
+CREATE TABLE b.docs (id TEXT PRIMARY KEY, owner_id TEXT, team_id TEXT);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE a.docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY a_owner ON a.docs FOR SELECT USING (owner_id = auth_current_user_id());
+CREATE POLICY b_owner ON b.docs FOR SELECT USING (owner_id = auth_current_user_id());
+CREATE POLICY a_team ON a.docs FOR SELECT USING (team_id = auth_current_user_id());
+";
+
+const CLOCK_CONTRACT: &str = "
+CREATE TABLE docs (id TEXT PRIMARY KEY, expires_at TIMESTAMPTZ);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_unexpired ON docs FOR SELECT USING (expires_at > now());
+";
+
+const READS_ONLY: &str = "CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = auth_current_user_id());
+";
+
+const PUBLIC_FLAG: &str = "
+CREATE TABLE docs (id TEXT PRIMARY KEY, is_public BOOLEAN NOT NULL);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_public ON docs FOR SELECT USING (is_public = true);
+";
+
+const OTHER_ROLE: &str = "CREATE ROLE analyst;
+         CREATE TABLE docs (id TEXT PRIMARY KEY, title TEXT);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY docs_select ON docs FOR SELECT TO analyst USING (true);";
+
+fn configured_clock_settings() -> GeneratorSettings {
+    GeneratorSettings {
+        request_time_parameter: ConditionParameterName::try_from("as_of")
+            .expect("as_of is a valid parameter"),
+        ..GeneratorSettings::default()
+    }
+}
+
+fn calendar_grace_schema() -> String {
+    GRACE_SHARE.replace("'36 hours'", "'30 days'")
+}
+
+const CALLER_SET_SETTINGS: &str =
+    r#"[{ "setting": "app.subjects", "set": "text", "delimiter": "," }]"#;
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
+    let mut cases = Vec::new();
+    let mut add = |name: &str,
+                   sql: &str,
+                   registry_json: &str,
+                   level,
+                   settings: &GeneratorSettings,
+                   deployment: &Deployment| {
+        let mut registry = FunctionRegistry::new();
+        registry
+            .load_from_json(registry_json)
+            .expect("the registry parses");
+        cases.push(support::catalog::CatalogCase {
+            name: format!("relation_shapes/{name}"),
+            schema: format!("{}{sql}", support::deployment::ROLES),
+            translator: translator(&registry, level, settings, deployment),
+            session_time_zone: None,
+        });
+    };
+    for (name, sql, registry, level) in [
+        (
+            "partial_drop_b",
+            PARTIAL_SELECT_DROP,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "partial_drop_d",
+            PARTIAL_SELECT_DROP,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::D,
+        ),
+        (
+            "all_drop_b",
+            FOR_ALL_DROP,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "check_drop_b",
+            WITH_CHECK_DROP,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "total_drop_b",
+            TOTAL_DROP,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        ("expiring_exists", EXPIRING_EXISTS, "{}", ConfidenceLevel::B),
+        (
+            "ownership",
+            OWNERSHIP,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        ("holder", HOLDER, ACCESSOR_REGISTRY, ConfidenceLevel::B),
+        (
+            "grants_without_principals",
+            GRANTS_WITHOUT_PRINCIPALS,
+            GRANT_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "compound_ownership",
+            COMPOUND_OWNERSHIP,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "foreign_column_record",
+            FOREIGN_COLUMN_RECORD,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "composite_key_grants",
+            COMPOSITE_KEY_GRANTS,
+            GRANT_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "quoted_membership",
+            QUOTED_MEMBERSHIP,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "row_residual_holder",
+            ROW_RESIDUAL_HOLDER,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        ("text_ordering", TEXT_ORDERING, "{}", ConfidenceLevel::B),
+        (
+            "unique_holder_clock",
+            UNIQUE_HOLDER_CLOCK,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "grants_on_the_resource_key",
+            GRANTS_ON_THE_RESOURCE_KEY,
+            GRANT_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "or_columns",
+            OR_COLUMNS,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "two_select_policies",
+            TWO_SELECT_POLICIES,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "restrictive_barrier",
+            RESTRICTIVE_BARRIER,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "delete_gated_on_read",
+            DELETE_GATED_ON_READ,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "for_all_keep",
+            FOR_ALL_KEEP,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "ddl_role_drop",
+            DDL_ROLE_DROP,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "guard_discard",
+            GUARD_DISCARD,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::C,
+        ),
+        (
+            "restrictive_drop",
+            RESTRICTIVE_DROP,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::A,
+        ),
+        (
+            "ambiguous_tables",
+            AMBIGUOUS_TABLES,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "clock_gate_compound_key",
+            CLOCK_GATE_COMPOUND_KEY,
+            "{}",
+            ConfidenceLevel::B,
+        ),
+        (
+            "resolved_membership",
+            RESOLVED_MEMBERSHIP,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        ("clock_contract", CLOCK_CONTRACT, "{}", ConfidenceLevel::B),
+        (
+            "reads_only",
+            READS_ONLY,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "unqualified_memberships",
+            UNQUALIFIED_MEMBERSHIPS,
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B,
+        ),
+        (
+            "cross_row_residual",
+            CROSS_ROW_RESIDUAL,
+            "{}",
+            ConfidenceLevel::B,
+        ),
+        ("mixed_cross_row", MIXED_CROSS_ROW, "{}", ConfidenceLevel::B),
+        ("public_flag", PUBLIC_FLAG, "{}", ConfidenceLevel::B),
+        ("other_role", OTHER_ROLE, "{}", ConfidenceLevel::B),
+    ] {
+        add(
+            name,
+            sql,
+            registry,
+            level,
+            &GeneratorSettings::default(),
+            &support::deployment::caller_deployment(),
+        );
+    }
+    add(
+        "configured_clock",
+        CONFIGURED_CLOCK,
+        "{}",
+        ConfidenceLevel::B,
+        &configured_clock_settings(),
+        &support::deployment::caller_deployment(),
+    );
+    let calendar_grace = calendar_grace_schema();
+    for (name, sql, settings_json) in [
+        ("expiring_share", EXPIRING_SHARE, EXPIRING_SHARE_SETTINGS),
+        (
+            "sql_residual_share",
+            SQL_RESIDUAL_SHARE,
+            EXPIRING_SHARE_SETTINGS,
+        ),
+        ("grace_share", GRACE_SHARE, EXPIRING_SHARE_SETTINGS),
+        (
+            "calendar_grace",
+            calendar_grace.as_str(),
+            EXPIRING_SHARE_SETTINGS,
+        ),
+        (
+            "caller_set_cross_row",
+            CALLER_SET_CROSS_ROW,
+            CALLER_SET_SETTINGS,
+        ),
+        ("open_under_gate", OPEN_UNDER_GATE, BOT_LIST_SETTINGS),
+    ] {
+        let deployment = support::deployment::caller_deployment_with(
+            support::deployment::settings_from_json(settings_json),
+        );
+        add(
+            name,
+            sql,
+            "{}",
+            ConfidenceLevel::B,
+            &GeneratorSettings::default(),
+            &deployment,
+        );
+    }
+    cases
+}
+
+const INVALID_PARTIAL_SELECT_DROP: &str = "
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = auth_current_user_id());
+CREATE POLICY docs_opaque ON docs FOR SELECT USING (opaque_gate(id));
+";
+
+const INVALID_FOR_ALL_DROP: &str = "
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR ALL USING (owner_id = auth_current_user_id());
+CREATE POLICY docs_opaque ON docs FOR ALL USING (opaque_gate(id));
+";
+
+const INVALID_WITH_CHECK_DROP: &str = "
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = auth_current_user_id());
+CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = auth_current_user_id())
+    WITH CHECK (opaque_gate(id));
+";
+
+const INVALID_TOTAL_DROP: &str = "
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_opaque ON docs FOR SELECT USING (opaque_gate(id));
+";
+
+const INVALID_EXPIRING_EXISTS: &str = "
+CREATE TABLE public.docs (id UUID PRIMARY KEY);
+CREATE TABLE public.doc_shares (
+    doc_id UUID,
+    user_id UUID,
+    expires_at TIMESTAMPTZ,
+    PRIMARY KEY (doc_id, user_id)
+);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_p ON docs FOR SELECT USING (
+    EXISTS (
+        SELECT 1 FROM doc_shares s
+        WHERE s.doc_id = docs.id AND s.user_id = current_setting('app.user_id', true) AND s.expires_at > now()
+    )
+);
+";
+
+#[test]
+fn invalid_policy_schemas_are_rejected() {
+    for schema in [
+        INVALID_PARTIAL_SELECT_DROP,
+        INVALID_FOR_ALL_DROP,
+        INVALID_WITH_CHECK_DROP,
+        INVALID_TOTAL_DROP,
+        INVALID_EXPIRING_EXISTS,
+    ] {
+        let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+            "{}{schema}",
+            support::deployment::ROLES
+        ))
+        .expect_err("invalid policy schema was accepted");
+        if schema == INVALID_EXPIRING_EXISTS {
+            assert!(matches!(
+                error,
+                rls2fga::parser::sql_parser::SchemaError::Schema(
+                    sql_traits::errors::Error::UnresolvedOperator { .. }
+                )
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                rls2fga::parser::sql_parser::SchemaError::Schema(
+                    sql_traits::errors::Error::UnresolvedCall { .. }
+                )
+            ));
+        }
+    }
 }

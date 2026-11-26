@@ -272,8 +272,9 @@ fn apply_guarded_column_check<DB: DatabaseLike>(
         Some(column) => unknown_d(
             expr,
             format!(
-                "'{table}' has no column '{column}', so this would name a relation \
-                 no tuple can fill"
+                "'{}' has no column '{column}', so this would name a relation \
+                 no tuple can fill",
+                crate::parser::names::displayed_table(db, table)
             ),
         ),
         _ => classified,
@@ -1217,9 +1218,23 @@ fn classify_expr_inner<'db, DB: DatabaseLike>(
              requires runtime filtering",
         );
     }
+    // `PostgreSQL` stores `NOT (... IN (subquery))` as `... NOT IN (subquery)`, so the
+    // refusal names what the positive form would have translated to.
+    let negated_membership = |refusal: &str| {
+        let mut positive = expr.clone();
+        if let Expr::Exists { negated, .. } | Expr::In { negated, .. } = &mut positive {
+            *negated = false;
+        }
+        let classified =
+            classify_expr_depth(&positive, db, registry, table, command, depth + 1, state);
+        if matches!(classified.pattern, PatternClass::Unknown(_)) {
+            return unknown_d(expr, refusal);
+        }
+        let desc = pattern_short_name(&classified.pattern);
+        unknown_d(expr, format!("{refusal}, and here it negates the {desc}"))
+    };
     if let Expr::Exists { negated: true, .. } = expr {
-        return unknown_d(
-            expr,
+        return negated_membership(
             "NOT EXISTS cannot be represented as static OpenFGA membership tuples because \
              negation requires runtime filtering",
         );
@@ -1230,8 +1245,7 @@ fn classify_expr_inner<'db, DB: DatabaseLike>(
         ..
     } = expr
     {
-        return unknown_d(
-            expr,
+        return negated_membership(
             "NOT IN (subquery) cannot be represented as static OpenFGA membership tuples \
              because negation requires runtime filtering",
         );
@@ -1316,16 +1330,18 @@ fn classify_compared_lookup<'db, DB: DatabaseLike>(
         return None;
     };
     let compared = |side: &Expr| {
+        let (casts, called) = CastChain::peeled(side);
         expansion::expand_function_call(
-            side,
+            called,
             db,
             registry,
             table,
             state,
             expansion::CallPosition::Compared,
         )
+        .map(|expansion| (expansion, casts))
     };
-    let (expansion, call_on_left) = compared(left)
+    let ((expansion, casts), call_on_left) = compared(left)
         .map(|expansion| (expansion, true))
         .or_else(|| compared(right).map(|expansion| (expansion, false)))?;
     let returned = match &expansion {
@@ -1348,13 +1364,20 @@ fn classify_compared_lookup<'db, DB: DatabaseLike>(
             op: BinaryOperator::Eq,
             right,
         };
-        recognizers::single_row_lookup(&comparison, db, Some(&returned))
+        let lookup = recognizers::single_row_lookup(&comparison, db, Some(&returned))
             .ok_or_else(|| {
                 "The lookup selects no single column of one table under that table's own \
                  column names, so the row it returns is not proven the only one"
                     .to_string()
             })?
-            .map_err(|refusal| refusal.to_string())
+            .map_err(|refusal| refusal.to_string())?;
+        match casts.renaming(Some(&returned)) {
+            Some(cast) => Err(format!(
+                "The value the lookup hands over as {returned} is cast to {cast}, which can \
+                 change the value PostgreSQL compares while the model compares it as written"
+            )),
+            None => Ok(lookup),
+        }
     };
     Some(classify_expansion(
         expr, expansion, membership, db, registry, table, command, depth, state,
@@ -1734,7 +1757,13 @@ fn describe_set_constructor(name: &str) -> String {
 
 /// Extract a human-readable description of the comparison value in a binary expression.
 fn describe_comparison_value(expr: &Expr) -> String {
-    if let Expr::BinaryOp { left, right, .. } = expr {
+    if let Expr::BinaryOp { left, op, right } = expr {
+        if matches!(
+            op,
+            BinaryOperator::PGLikeMatch | BinaryOperator::PGILikeMatch
+        ) {
+            return "unknown".to_string();
+        }
         for side in [left.as_ref(), right.as_ref()] {
             if let Expr::Value(v) = side {
                 return match &v.value {

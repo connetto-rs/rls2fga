@@ -6,20 +6,85 @@ use rls2fga::parser::sql_parser::parse_schema;
 use rls2fga::types::ConfidenceLevel;
 
 use crate::support;
+use crate::support::catalog::CatalogCase;
+
+const GUARDED_CONJUNCTS: [&str; 2] = ["docs.owner_id = docs.reviewer_id", "owner_id = reviewer_id"];
+
+fn classifier_case(name: &str, schema: &str) -> CatalogCase {
+    CatalogCase {
+        name: format!("classifier_edge/{name}"),
+        schema: format!("{}{schema}", support::deployment::ROLES),
+        translator: support::deployment::translator_builder().build(),
+        session_time_zone: None,
+    }
+}
+
+fn classifications(case: &CatalogCase) -> Vec<ClassifiedPolicy> {
+    let database = case.source().expect("schema parses");
+    case.translator.classify(&database)
+}
+
+fn guarded_conjunct_case(conjunct: &str) -> CatalogCase {
+    classifier_case(
+        conjunct,
+        &format!(
+            r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, reviewer_id TEXT);
+CREATE TABLE members(doc_id UUID REFERENCES docs(id), user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
+  SELECT 1 FROM members m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id')
+    AND {conjunct}));
+"
+        ),
+    )
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
+    let mut cases = vec![
+        classifications_iterator_yields_both_using_and_with_check_case(),
+        classifications_iterator_yields_one_for_select_case(),
+        ownership_beside_a_literal_guard_keeps_the_composite_structure_case(),
+        p8_composite_or_with_all_relationship_parts_case(),
+        confidence_filter_drops_below_threshold_classifications_case(),
+        current_setting_as_user_accessor_case(),
+        p4_in_subquery_form_classified_as_membership_case(),
+        p4_reading_the_guarded_table_in_the_join_is_refused_case(),
+        p4_reversed_correlation_names_the_guarded_column_case(),
+        p4_conflicting_fk_columns_in_where_rejects_case(),
+        p13_uncorrelated_membership_when_subquery_has_no_fk_to_guarded_table_case(),
+        p5_conflicting_join_columns_classified_as_unknown_case(),
+        p5_with_unknown_inner_generates_no_access_todo_case(),
+        registered_function_not_matching_any_pattern_falls_to_unknown_case(),
+        registered_unknown_function_produces_registered_as_unknown_message_case(),
+        registered_role_threshold_function_bare_call_gives_specific_message_case(),
+        guarded_on_clause_0_case(),
+        guarded_on_clause_1_case(),
+        clean_membership_case(),
+        nullif_case(),
+        coalesce_case(),
+        array_membership_case(),
+        array_overlap_case(),
+        parent_flag_case(),
+        two_argument_role_case(),
+        three_argument_role_case(),
+        negative_flag_case(),
+        false_flag_case(),
+        true_case(),
+        false_case(),
+        parent_existence_case(),
+    ];
+    cases.extend(GUARDED_CONJUNCTS.into_iter().map(guarded_conjunct_case));
+    cases
+}
 
 // ── Registered function fallbacks ────────────────────────────────────────────
 
 #[test]
 fn registered_function_not_matching_any_pattern_falls_to_unknown() {
-    let sql = r"
-CREATE FUNCTION my_user_func() RETURNS INT LANGUAGE plpgsql STABLE AS
-$$ BEGIN RETURN NULL; END $$;
-CREATE TABLE docs(id UUID PRIMARY KEY, val INT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (val + my_user_func() > 0);
-
-";
-    let db = parse_schema(sql).unwrap();
+    let case = registered_function_not_matching_any_pattern_falls_to_unknown_case();
+    let db = case.source().expect("schema parses");
     let mut registry = FunctionRegistry::new();
     registry.register_if_absent(
         "my_user_func",
@@ -47,13 +112,8 @@ CREATE POLICY p ON docs FOR SELECT USING (val + my_user_func() > 0);
 
 #[test]
 fn registered_unknown_function_produces_registered_as_unknown_message() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, val INT);
-CREATE FUNCTION mystery_func(INT) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (mystery_func(val));
-";
-    let db = parse_schema(sql).unwrap();
+    let case = registered_unknown_function_produces_registered_as_unknown_message_case();
+    let db = case.source().expect("schema parses");
     let mut registry = FunctionRegistry::new();
     registry.register_if_absent(
         "mystery_func",
@@ -81,13 +141,8 @@ CREATE POLICY p ON docs FOR SELECT USING (mystery_func(val));
 
 #[test]
 fn registered_role_threshold_function_bare_call_gives_specific_message() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, val INT);
-CREATE FUNCTION role_level(INT, UUID) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (role_level(val, id));
-";
-    let db = parse_schema(sql).unwrap();
+    let case = registered_role_threshold_function_bare_call_gives_specific_message_case();
+    let db = case.source().expect("schema parses");
     let mut registry = FunctionRegistry::new();
     registry
         .load_from_json(
@@ -127,14 +182,12 @@ CREATE POLICY p ON docs FOR SELECT USING (role_level(val, id));
 
 #[test]
 fn classifications_iterator_yields_both_using_and_with_check() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR UPDATE
-    USING (owner_id = current_setting('app.user_id'))
-    WITH CHECK (owner_id = current_setting('app.user_id'));
-";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    let case = classifications_iterator_yields_both_using_and_with_check_case();
+    let (classified, _db, _registry) = support::classify_db(
+        case.source().expect("schema parses"),
+        None,
+        &support::deployment::caller_deployment(),
+    );
     assert_eq!(classified.len(), 1);
 
     let count = classified[0].classifications().count();
@@ -146,12 +199,12 @@ CREATE POLICY p ON docs FOR UPDATE
 
 #[test]
 fn classifications_iterator_yields_one_for_select() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    let case = classifications_iterator_yields_one_for_select_case();
+    let (classified, _db, _registry) = support::classify_db(
+        case.source().expect("schema parses"),
+        None,
+        &support::deployment::caller_deployment(),
+    );
     assert_eq!(classified.len(), 1);
 
     let count = classified[0].classifications().count();
@@ -163,18 +216,8 @@ fn an_equality_between_two_guarded_row_columns_refuses_the_membership() {
     // PostgreSQL filters every membership hit through the guarded row's own
     // comparison. The tuple query reads only the membership table, so the
     // conjunct is inexpressible there and the classification must refuse.
-    for conjunct in ["docs.owner_id = docs.reviewer_id", "owner_id = reviewer_id"] {
-        let sql = format!(
-            r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, reviewer_id TEXT);
-CREATE TABLE members(doc_id UUID REFERENCES docs(id), user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
-  SELECT 1 FROM members m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id')
-    AND {conjunct}));
-"
-        );
-        let (classified, _db, _registry) = support::classify_sql_no_registry(&sql);
+    for conjunct in GUARDED_CONJUNCTS {
+        let classified = classifications(&guarded_conjunct_case(conjunct));
         assert_eq!(classified.len(), 1);
         let c = classified[0].using_classification().unwrap();
         assert!(
@@ -185,8 +228,7 @@ CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
     }
 }
 
-#[test]
-fn the_same_membership_without_the_guarded_row_filter_stays_p4() {
+fn clean_membership_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, reviewer_id TEXT);
 CREATE TABLE members(doc_id UUID REFERENCES docs(id), user_id TEXT);
@@ -194,7 +236,12 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
   SELECT 1 FROM members m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id')));
 ";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    classifier_case("clean_membership", sql)
+}
+
+#[test]
+fn the_same_membership_without_the_guarded_row_filter_stays_p4() {
+    let classified = classifications(&clean_membership_case());
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -205,8 +252,7 @@ CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
     assert_eq!(c.confidence, ConfidenceLevel::A);
 }
 
-#[test]
-fn a_nullif_wrapped_ownership_refuses() {
+fn nullif_case() -> CatalogCase {
     // NULLIF(owner_id, 'system') = current_setting('app.user_id') denies the sentinel principal
     // its rows. Tuples built from the raw column would reverse that exclusion.
     let sql = r"
@@ -214,7 +260,12 @@ CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (NULLIF(owner_id, 'system') = current_setting('app.user_id'));
 ";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    classifier_case("nullif", sql)
+}
+
+#[test]
+fn a_nullif_wrapped_ownership_refuses() {
+    let classified = classifications(&nullif_case());
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -224,14 +275,18 @@ CREATE POLICY p ON docs FOR SELECT USING (NULLIF(owner_id, 'system') = current_s
     );
 }
 
-#[test]
-fn a_coalesce_wrapped_ownership_still_classifies_at_b() {
+fn coalesce_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (COALESCE(owner_id, 'nobody') = current_setting('app.user_id'));
 ";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    classifier_case("coalesce", sql)
+}
+
+#[test]
+fn a_coalesce_wrapped_ownership_still_classifies_at_b() {
+    let classified = classifications(&coalesce_case());
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -246,13 +301,12 @@ CREATE POLICY p ON docs FOR SELECT USING (COALESCE(owner_id, 'nobody') = current
 
 #[test]
 fn ownership_beside_a_literal_guard_keeps_the_composite_structure() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, status TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-    USING (owner_id = current_setting('app.user_id') AND status = 'published');
-";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    let case = ownership_beside_a_literal_guard_keeps_the_composite_structure_case();
+    let (classified, _db, _registry) = support::classify_db(
+        case.source().expect("schema parses"),
+        None,
+        &support::deployment::caller_deployment(),
+    );
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     // A literal guard is row data the tuples carry, so the pair keeps its
@@ -273,13 +327,12 @@ CREATE POLICY p ON docs FOR SELECT
 
 #[test]
 fn p8_composite_or_with_all_relationship_parts() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, editor_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-    USING (owner_id = current_setting('app.user_id') OR editor_id = current_setting('app.user_id'));
-";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    let case = p8_composite_or_with_all_relationship_parts_case();
+    let (classified, _db, _registry) = support::classify_db(
+        case.source().expect("schema parses"),
+        None,
+        &support::deployment::caller_deployment(),
+    );
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -292,17 +345,18 @@ CREATE POLICY p ON docs FOR SELECT
     );
 }
 
-/// Was P9 at confidence B, an attribute the model then denied. `PostgreSQL` 18 grants
-/// exactly the rows holding the caller, and an UNNEST enumeration reproduces them, so it
-/// is a relationship at confidence A.
-#[test]
-fn array_any_membership_classified_as_array_membership() {
+fn array_membership_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE docs(id UUID PRIMARY KEY, allowed_users TEXT[]);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (current_setting('app.user_id') = ANY(allowed_users));
 ";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    classifier_case("array_membership", sql)
+}
+
+#[test]
+fn array_any_membership_classified_as_array_membership() {
+    let classified = classifications(&array_membership_case());
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -316,17 +370,18 @@ CREATE POLICY p ON docs FOR SELECT USING (current_setting('app.user_id') = ANY(a
     assert_eq!(c.confidence, ConfidenceLevel::A);
 }
 
-/// Two array columns overlapping name no principal, so this stays an attribute guard the
-/// application has to enforce. Only the spelling that puts the caller on one side became
-/// a relationship.
-#[test]
-fn array_overlap_of_two_columns_stays_an_attribute_condition() {
+fn array_overlap_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE docs(id UUID PRIMARY KEY, tags TEXT[], user_tags TEXT[]);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (tags && user_tags);
 ";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    classifier_case("array_overlap", sql)
+}
+
+#[test]
+fn array_overlap_of_two_columns_stays_an_attribute_condition() {
+    let classified = classifications(&array_overlap_case());
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -340,8 +395,7 @@ CREATE POLICY p ON docs FOR SELECT USING (tags && user_tags);
     assert_eq!(c.confidence, ConfidenceLevel::C);
 }
 
-#[test]
-fn p5_with_p6_inner_does_not_classify_as_p5() {
+fn parent_flag_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE projects(id UUID PRIMARY KEY, is_public BOOLEAN);
 CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
@@ -352,7 +406,12 @@ CREATE POLICY p ON tasks FOR SELECT
         WHERE p.id = tasks.project_id AND p.is_public = TRUE
     ));
 ";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    classifier_case("parent_flag", sql)
+}
+
+#[test]
+fn p5_with_p6_inner_does_not_classify_as_p5() {
+    let classified = classifications(&parent_flag_case());
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -367,18 +426,12 @@ CREATE POLICY p ON tasks FOR SELECT
 
 #[test]
 fn p5_with_unknown_inner_generates_no_access_todo() {
-    let sql = r"
-CREATE TABLE projects(id UUID PRIMARY KEY, val INT);
-CREATE FUNCTION mystery() RETURNS INT LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
-CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON tasks FOR SELECT
-    USING (EXISTS (
-        SELECT 1 FROM projects p
-        WHERE p.id = tasks.project_id AND p.val + mystery() > 0
-    ));
-";
-    let (classified, db, registry) = support::classify_sql_no_registry(sql);
+    let case = p5_with_unknown_inner_generates_no_access_todo_case();
+    let (classified, db, registry) = support::classify_db(
+        case.source().expect("schema parses"),
+        None,
+        &support::deployment::caller_deployment(),
+    );
     assert_eq!(classified.len(), 1);
     let c = classified[0]
         .using_classification()
@@ -387,7 +440,7 @@ CREATE POLICY p ON tasks FOR SELECT
         matches!(
             &c.pattern,
             PatternClass::Unknown(UnclassifiedExpr { reason, .. })
-                if reason.contains("The rule inherited from 'projects' is not translatable")
+                if reason.contains("The rule inherited from 'public.projects' is not translatable")
         ),
         "P5-shaped EXISTS with untranslatable inner should classify as Unknown, got: {:?}",
         c.pattern
@@ -405,7 +458,7 @@ CREATE POLICY p ON tasks FOR SELECT
             if table.to_string() == "public.tasks"
     )));
     assert!(
-        tuples.contains("The rule inherited from 'projects' is not translatable"),
+        tuples.contains("The rule inherited from 'public.projects' is not translatable"),
         "tuple SQL body should name the reason the inner predicate was refused, got:\n{tuples}"
     );
 }
@@ -414,13 +467,12 @@ CREATE POLICY p ON tasks FOR SELECT
 
 #[test]
 fn confidence_filter_drops_below_threshold_classifications() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY p_flag ON docs FOR SELECT USING (is_public = TRUE);
-";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    let case = confidence_filter_drops_below_threshold_classifications_case();
+    let (classified, _db, _registry) = support::classify_db(
+        case.source().expect("schema parses"),
+        None,
+        &support::deployment::caller_deployment(),
+    );
 
     let filtered = filter_policies_for_output(&classified, ConfidenceLevel::A);
     let has_p3 = filtered.iter().any(|cp| {
@@ -443,10 +495,7 @@ CREATE POLICY p_flag ON docs FOR SELECT USING (is_public = TRUE);
     );
 }
 
-/// The two-argument `pg_has_role` asks about the acting role, and the schema's role
-/// memberships settle the answer, so the call classifies as the constant they decide.
-#[test]
-fn pg_has_role_two_arg_is_a_constant_the_schema_decides() {
+fn two_argument_role_case() -> CatalogCase {
     let sql = r"
 CREATE ROLE admin;
 GRANT admin TO app_user;
@@ -454,7 +503,12 @@ CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (pg_has_role('admin', 'MEMBER'));
 ";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    classifier_case("two_argument_role", sql)
+}
+
+#[test]
+fn pg_has_role_two_arg_is_a_constant_the_schema_decides() {
+    let classified = classifications(&two_argument_role_case());
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -467,10 +521,7 @@ CREATE POLICY p ON docs FOR SELECT USING (pg_has_role('admin', 'MEMBER'));
     );
 }
 
-/// The three-argument form reads its member from the acting role the same way, so a
-/// policy written with the keyword classifies as the constant the memberships decide.
-#[test]
-fn pg_has_role_three_arg_is_a_constant_the_schema_decides() {
+fn three_argument_role_case() -> CatalogCase {
     let sql = r"
 CREATE ROLE editor;
 GRANT editor TO app_user;
@@ -478,7 +529,12 @@ CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (pg_has_role(current_user, 'editor', 'MEMBER'));
 ";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    classifier_case("three_argument_role", sql)
+}
+
+#[test]
+fn pg_has_role_three_arg_is_a_constant_the_schema_decides() {
+    let classified = classifications(&three_argument_role_case());
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -495,12 +551,8 @@ CREATE POLICY p ON docs FOR SELECT USING (pg_has_role(current_user, 'editor', 'M
 
 #[test]
 fn current_setting_as_user_accessor() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
-    let db = parse_schema(sql).unwrap();
+    let case = current_setting_as_user_accessor_case();
+    let db = case.source().expect("schema parses");
     let mut registry = FunctionRegistry::new();
     registry.register_if_absent(
         "current_setting",
@@ -563,14 +615,18 @@ CREATE POLICY p ON docs FOR SELECT USING (owner_id = (SELECT auth.uid()));
 
 // ── Boolean / constant ───────────────────────────────────────────────────────
 
-#[test]
-fn negated_boolean_flag_classified_as_unknown() {
+fn negative_flag_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE docs(id UUID PRIMARY KEY, is_public BOOLEAN);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (is_public = FALSE);
 ";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    classifier_case("negative_flag", sql)
+}
+
+#[test]
+fn negated_boolean_flag_classified_as_unknown() {
+    let classified = classifications(&negative_flag_case());
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -580,14 +636,18 @@ CREATE POLICY p ON docs FOR SELECT USING (is_public = FALSE);
     );
 }
 
-#[test]
-fn is_false_boolean_flag_classified_as_unknown() {
+fn false_flag_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE docs(id UUID PRIMARY KEY, is_public BOOLEAN);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (is_public IS FALSE);
 ";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    classifier_case("false_flag", sql)
+}
+
+#[test]
+fn is_false_boolean_flag_classified_as_unknown() {
+    let classified = classifications(&false_flag_case());
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -597,14 +657,18 @@ CREATE POLICY p ON docs FOR SELECT USING (is_public IS FALSE);
     );
 }
 
-#[test]
-fn constant_true_classified_as_p10() {
+fn true_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE docs(id UUID PRIMARY KEY);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (TRUE);
 ";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    classifier_case("true", sql)
+}
+
+#[test]
+fn constant_true_classified_as_p10() {
+    let classified = classifications(&true_case());
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -617,14 +681,18 @@ CREATE POLICY p ON docs FOR SELECT USING (TRUE);
     );
 }
 
-#[test]
-fn constant_false_classified_as_p10() {
+fn false_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE docs(id UUID PRIMARY KEY);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (FALSE);
 ";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    classifier_case("false", sql)
+}
+
+#[test]
+fn constant_false_classified_as_p10() {
+    let classified = classifications(&false_case());
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -641,14 +709,12 @@ CREATE POLICY p ON docs FOR SELECT USING (FALSE);
 
 #[test]
 fn p4_in_subquery_form_classified_as_membership() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE shares(id UUID PRIMARY KEY, doc_id UUID, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-    USING (id IN (SELECT doc_id FROM shares WHERE shares.user_id = current_setting('app.user_id')));
-";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    let case = p4_in_subquery_form_classified_as_membership_case();
+    let (classified, _db, _registry) = support::classify_db(
+        case.source().expect("schema parses"),
+        None,
+        &support::deployment::caller_deployment(),
+    );
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -666,18 +732,12 @@ CREATE POLICY p ON docs FOR SELECT
 /// `PostgreSQL` 18), and the inner scan names its own rows rather than the guarded one.
 #[test]
 fn p4_reading_the_guarded_table_in_the_join_is_refused() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE doc_members(id UUID PRIMARY KEY, doc_id UUID, member_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-    USING (EXISTS (
-        SELECT 1 FROM doc_members m
-        JOIN docs d ON m.doc_id = d.id
-        WHERE m.member_id = current_setting('app.user_id')
-    ));
-";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    let case = p4_reading_the_guarded_table_in_the_join_is_refused_case();
+    let (classified, _db, _registry) = support::classify_db(
+        case.source().expect("schema parses"),
+        None,
+        &support::deployment::caller_deployment(),
+    );
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -690,31 +750,12 @@ CREATE POLICY p ON docs FOR SELECT
 
 #[test]
 fn p4_on_clause_joining_guarded_table_is_refused() {
-    for sql in [
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE shares(id UUID PRIMARY KEY, doc_id UUID, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-    USING (EXISTS (
-        SELECT 1 FROM shares s
-        JOIN docs d ON s.user_id = current_setting('app.user_id')
-        WHERE s.doc_id = docs.id
-    ));
-",
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE shares(id UUID PRIMARY KEY, doc_id UUID, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-    USING (EXISTS (
-        SELECT 1 FROM shares s
-        JOIN docs d ON current_setting('app.user_id') = s.user_id
-        WHERE s.doc_id = docs.id
-    ));
-",
-    ] {
-        let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    for case in [guarded_on_clause_0_case(), guarded_on_clause_1_case()] {
+        let (classified, _db, _registry) = support::classify_db(
+            case.source().expect("schema parses"),
+            None,
+            &support::deployment::caller_deployment(),
+        );
         assert_eq!(classified.len(), 1);
         let c = classified[0].using_classification().unwrap();
         assert!(
@@ -728,18 +769,12 @@ CREATE POLICY p ON docs FOR SELECT
 
 #[test]
 fn p4_reversed_correlation_names_the_guarded_column() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE doc_access(id UUID PRIMARY KEY, doc_id UUID, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-    USING (EXISTS (
-        SELECT 1 FROM doc_access a
-        WHERE docs.id = a.doc_id
-          AND a.user_id = current_setting('app.user_id')
-    ));
-";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    let case = p4_reversed_correlation_names_the_guarded_column_case();
+    let (classified, _db, _registry) = support::classify_db(
+        case.source().expect("schema parses"),
+        None,
+        &support::deployment::caller_deployment(),
+    );
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -753,17 +788,12 @@ CREATE POLICY p ON docs FOR SELECT
 
 #[test]
 fn p4_conflicting_fk_columns_in_where_rejects() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, project_id UUID);
-CREATE TABLE access(id UUID PRIMARY KEY, doc_id UUID, project_id UUID, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-    USING (EXISTS (
-        SELECT 1 FROM access a
-        WHERE a.doc_id = docs.id AND a.project_id = docs.project_id AND a.user_id = current_setting('app.user_id')
-    ));
-";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    let case = p4_conflicting_fk_columns_in_where_rejects_case();
+    let (classified, _db, _registry) = support::classify_db(
+        case.source().expect("schema parses"),
+        None,
+        &support::deployment::caller_deployment(),
+    );
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -776,16 +806,12 @@ CREATE POLICY p ON docs FOR SELECT
 
 #[test]
 fn p13_uncorrelated_membership_when_subquery_has_no_fk_to_guarded_table() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE log(id UUID PRIMARY KEY, doc_id UUID, editor TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-    USING (EXISTS (
-        SELECT 1 FROM log WHERE log.editor = current_setting('app.user_id')
-    ));
-";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    let case = p13_uncorrelated_membership_when_subquery_has_no_fk_to_guarded_table_case();
+    let (classified, _db, _registry) = support::classify_db(
+        case.source().expect("schema parses"),
+        None,
+        &support::deployment::caller_deployment(),
+    );
     assert_eq!(classified.len(), 1);
     let c = classified[0]
         .using_classification()
@@ -808,17 +834,12 @@ CREATE POLICY p ON docs FOR SELECT
 
 #[test]
 fn p5_conflicting_join_columns_classified_as_unknown() {
-    let sql = r"
-CREATE TABLE orgs(id UUID PRIMARY KEY, owner_id TEXT);
-CREATE TABLE docs(id UUID PRIMARY KEY, org_id UUID REFERENCES orgs(id), alt_org_id UUID REFERENCES orgs(id));
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-    USING (EXISTS (
-        SELECT 1 FROM orgs o
-        WHERE o.id = docs.org_id AND o.id = docs.alt_org_id AND o.owner_id = current_setting('app.user_id')
-    ));
-";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    let case = p5_conflicting_join_columns_classified_as_unknown_case();
+    let (classified, _db, _registry) = support::classify_db(
+        case.source().expect("schema parses"),
+        None,
+        &support::deployment::caller_deployment(),
+    );
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -831,10 +852,7 @@ CREATE POLICY p ON docs FOR SELECT
     );
 }
 
-/// A read policy that only requires the parent row to exist inherits the parent's own
-/// read rule, which requires the parent to enforce one.
-#[test]
-fn p5_no_inner_predicates_delegates_to_the_parent() {
+fn parent_existence_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE orgs(id UUID PRIMARY KEY);
 CREATE TABLE docs(id UUID PRIMARY KEY, org_id UUID REFERENCES orgs(id));
@@ -845,7 +863,12 @@ CREATE POLICY p ON docs FOR SELECT
         SELECT 1 FROM orgs o WHERE o.id = docs.org_id
     ));
 ";
-    let (classified, _db, _registry) = support::classify_sql_no_registry(sql);
+    classifier_case("parent_existence", sql)
+}
+
+#[test]
+fn p5_no_inner_predicates_delegates_to_the_parent() {
+    let classified = classifications(&parent_existence_case());
     assert_eq!(classified.len(), 1);
     let c = classified[0].using_classification().unwrap();
     assert!(
@@ -861,4 +884,387 @@ CREATE POLICY p ON docs FOR SELECT
         "the parent's own rule is the whole requirement, got: {:?}",
         c.pattern
     );
+}
+
+fn classifications_iterator_yields_both_using_and_with_check_case() -> CatalogCase {
+    CatalogCase {
+        name:
+            "classifier_edge_case_tests/classifications_iterator_yields_both_using_and_with_check"
+                .into(),
+        schema: format!(
+            "{}{}",
+            support::deployment::ROLES,
+            r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR UPDATE
+    USING (owner_id = current_setting('app.user_id'))
+    WITH CHECK (owner_id = current_setting('app.user_id'));
+"
+        ),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn classifications_iterator_yields_one_for_select_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/classifications_iterator_yields_one_for_select".into(),
+        schema: format!(
+            "{}{}",
+            support::deployment::ROLES,
+            r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+"
+        ),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn ownership_beside_a_literal_guard_keeps_the_composite_structure_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/ownership_beside_a_literal_guard_keeps_the_composite_structure".into(),
+        schema: format!("{}{}", support::deployment::ROLES, r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, status TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+    USING (owner_id = current_setting('app.user_id') AND status = 'published');
+"),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn p8_composite_or_with_all_relationship_parts_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/p8_composite_or_with_all_relationship_parts".into(),
+        schema: format!(
+            "{}{}",
+            support::deployment::ROLES,
+            r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, editor_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+    USING (owner_id = current_setting('app.user_id') OR editor_id = current_setting('app.user_id'));
+"
+        ),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn confidence_filter_drops_below_threshold_classifications_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/confidence_filter_drops_below_threshold_classifications"
+            .into(),
+        schema: format!(
+            "{}{}",
+            support::deployment::ROLES,
+            r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY p_flag ON docs FOR SELECT USING (is_public = TRUE);
+"
+        ),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn current_setting_as_user_accessor_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/current_setting_as_user_accessor".into(),
+        schema: format!(
+            "{}{}",
+            support::deployment::ROLES,
+            r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+"
+        ),
+        translator: support::deployment::translator_builder()
+            .with_registry_json(
+                r#"{"current_setting":{"kind":"current_user_accessor","returns":"text"}}"#,
+            )
+            .expect("registry parses")
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn p4_in_subquery_form_classified_as_membership_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/p4_in_subquery_form_classified_as_membership".into(),
+        schema: format!(
+            "{}{}",
+            support::deployment::ROLES,
+            r"
+CREATE TABLE docs(id UUID PRIMARY KEY);
+CREATE TABLE shares(id UUID PRIMARY KEY, doc_id UUID, user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+    USING (id IN (SELECT doc_id FROM shares WHERE shares.user_id = current_setting('app.user_id')));
+"
+        ),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn p4_reading_the_guarded_table_in_the_join_is_refused_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/p4_reading_the_guarded_table_in_the_join_is_refused"
+            .into(),
+        schema: format!(
+            "{}{}",
+            support::deployment::ROLES,
+            r"
+CREATE TABLE docs(id UUID PRIMARY KEY);
+CREATE TABLE doc_members(id UUID PRIMARY KEY, doc_id UUID, member_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+    USING (EXISTS (
+        SELECT 1 FROM doc_members m
+        JOIN docs d ON m.doc_id = d.id
+        WHERE m.member_id = current_setting('app.user_id')
+    ));
+"
+        ),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn p4_reversed_correlation_names_the_guarded_column_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/p4_reversed_correlation_names_the_guarded_column".into(),
+        schema: format!(
+            "{}{}",
+            support::deployment::ROLES,
+            r"
+CREATE TABLE docs(id UUID PRIMARY KEY);
+CREATE TABLE doc_access(id UUID PRIMARY KEY, doc_id UUID, user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+    USING (EXISTS (
+        SELECT 1 FROM doc_access a
+        WHERE docs.id = a.doc_id
+          AND a.user_id = current_setting('app.user_id')
+    ));
+"
+        ),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn p4_conflicting_fk_columns_in_where_rejects_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/p4_conflicting_fk_columns_in_where_rejects".into(),
+        schema: format!(
+            "{}{}",
+            support::deployment::ROLES,
+            r"
+CREATE TABLE docs(id UUID PRIMARY KEY, project_id UUID);
+CREATE TABLE access(id UUID PRIMARY KEY, doc_id UUID, project_id UUID, user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+    USING (EXISTS (
+        SELECT 1 FROM access a
+        WHERE a.doc_id = docs.id AND a.project_id = docs.project_id AND a.user_id = current_setting('app.user_id')
+    ));
+"
+        ),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn p13_uncorrelated_membership_when_subquery_has_no_fk_to_guarded_table_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/p13_uncorrelated_membership_when_subquery_has_no_fk_to_guarded_table".into(),
+        schema: format!("{}{}", support::deployment::ROLES, r"
+CREATE TABLE docs(id UUID PRIMARY KEY);
+CREATE TABLE log(id UUID PRIMARY KEY, doc_id UUID, editor TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+    USING (EXISTS (
+        SELECT 1 FROM log WHERE log.editor = current_setting('app.user_id')
+    ));
+"),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn p5_conflicting_join_columns_classified_as_unknown_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/p5_conflicting_join_columns_classified_as_unknown".into(),
+        schema: format!(
+            "{}{}",
+            support::deployment::ROLES,
+            r"
+CREATE TABLE orgs(id UUID PRIMARY KEY, owner_id TEXT);
+CREATE TABLE docs(id UUID PRIMARY KEY, org_id UUID REFERENCES orgs(id), alt_org_id UUID REFERENCES orgs(id));
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+    USING (EXISTS (
+        SELECT 1 FROM orgs o
+        WHERE o.id = docs.org_id AND o.id = docs.alt_org_id AND o.owner_id = current_setting('app.user_id')
+    ));
+"
+        ),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn p5_with_unknown_inner_generates_no_access_todo_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/p5_with_unknown_inner_generates_no_access_todo".into(),
+        schema: format!(
+            "{}{}",
+            support::deployment::ROLES,
+            r"CREATE FUNCTION mystery() RETURNS INT LANGUAGE plpgsql AS 'BEGIN RETURN 0; END';
+
+CREATE TABLE projects(id UUID PRIMARY KEY, val INT);
+CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON tasks FOR SELECT
+    USING (EXISTS (
+        SELECT 1 FROM projects p
+        WHERE p.id = tasks.project_id AND p.val + mystery() > 0
+    ));
+"
+        ),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::D)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn registered_function_not_matching_any_pattern_falls_to_unknown_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/registered_function_not_matching_any_pattern_falls_to_unknown".into(),
+        schema: format!("{}{}", support::deployment::ROLES, r"CREATE FUNCTION my_user_func() RETURNS INT LANGUAGE plpgsql AS 'BEGIN RETURN 0; END';
+
+CREATE TABLE docs(id UUID PRIMARY KEY, val INT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (val + my_user_func() > 0);
+
+"),
+        translator: support::deployment::translator_builder()
+            .with_registry_json(r#"{"my_user_func":{"kind":"current_user_accessor","returns":"uuid"}}"#).expect("registry parses")
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn registered_unknown_function_produces_registered_as_unknown_message_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/registered_unknown_function_produces_registered_as_unknown_message".into(),
+        schema: format!("{}{}", support::deployment::ROLES, r"CREATE FUNCTION mystery_func(value INT) RETURNS BOOLEAN LANGUAGE plpgsql AS 'BEGIN RETURN TRUE; END';
+
+CREATE TABLE docs(id UUID PRIMARY KEY, val INT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (mystery_func(val));
+"),
+        translator: support::deployment::translator_builder()
+            .with_registry_json(r#"{"mystery_func":{"kind":"unknown","reason":"semantics not analyzable"}}"#).expect("registry parses")
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn registered_role_threshold_function_bare_call_gives_specific_message_case() -> CatalogCase {
+    CatalogCase {
+        name: "classifier_edge_case_tests/registered_role_threshold_function_bare_call_gives_specific_message".into(),
+        schema: format!("{}{}", support::deployment::ROLES, r"CREATE FUNCTION role_level(value INT, resource UUID) RETURNS BOOLEAN LANGUAGE plpgsql AS 'BEGIN RETURN TRUE; END';
+
+CREATE TABLE docs(id UUID PRIMARY KEY, val INT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (role_level(val, id));
+"),
+        translator: support::deployment::translator_builder()
+            .with_registry_json(r#"{
+        "role_level": {
+            "kind": "role_threshold",
+            "user_param_index": 0,
+            "resource_param_index": 1,
+            "role_levels": {"viewer": 1, "editor": 2},
+            "grant_table": "grants",
+            "grant_grantee_col": "grantee",
+            "grant_resource_col": "resource",
+            "grant_role_col": "role"
+        }
+    }"#).expect("registry parses")
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn guarded_on_clause_0_case() -> CatalogCase {
+    classifier_case(
+        "guarded_on_clause_0",
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY);
+CREATE TABLE shares(id UUID PRIMARY KEY, doc_id UUID, user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+    USING (EXISTS (
+        SELECT 1 FROM shares s
+        JOIN docs d ON s.user_id = current_setting('app.user_id')
+        WHERE s.doc_id = docs.id
+    ));
+",
+    )
+}
+
+fn guarded_on_clause_1_case() -> CatalogCase {
+    classifier_case(
+        "guarded_on_clause_1",
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY);
+CREATE TABLE shares(id UUID PRIMARY KEY, doc_id UUID, user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+    USING (EXISTS (
+        SELECT 1 FROM shares s
+        JOIN docs d ON current_setting('app.user_id') = s.user_id
+        WHERE s.doc_id = docs.id
+    ));
+",
+    )
 }

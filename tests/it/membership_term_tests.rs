@@ -268,11 +268,7 @@ fn a_term_over_a_table_without_row_level_security_is_served() {
 #[test]
 fn a_term_whose_related_table_has_its_own_read_rules_is_refused() {
     let reason = refuse_on(
-        "CREATE TABLE customers (id TEXT PRIMARY KEY);
-CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id TEXT REFERENCES customers(id));
-CREATE TABLE line_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id));
-ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-",
+        GUARDED_ORDERS,
         "line_items",
         &format!("order_id IN (SELECT id FROM orders WHERE customer_id = {CALLER})"),
         ConfidenceLevel::B,
@@ -287,7 +283,7 @@ ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 #[test]
 fn an_ownership_term_names_one_link() {
     let shapes = compile_on(
-        "CREATE TABLE notes (id TEXT PRIMARY KEY, owner_id TEXT);",
+        OWNERSHIP_NOTES,
         "notes",
         &format!("owner_id = {CALLER}"),
         ConfidenceLevel::B,
@@ -306,9 +302,7 @@ fn an_ownership_term_names_one_link() {
 #[test]
 fn a_term_that_admits_every_row_is_refused() {
     let reason = refuse_on(
-        "CREATE TABLE docs (id TEXT PRIMARY KEY);
-CREATE TABLE staff (user_id TEXT);
-",
+        UNRELATED_STAFF,
         "docs",
         &format!("EXISTS (SELECT 1 FROM staff WHERE user_id = {CALLER})"),
         ConfidenceLevel::B,
@@ -324,7 +318,7 @@ CREATE TABLE staff (user_id TEXT);
 #[test]
 fn a_term_reading_the_filtered_table_is_refused() {
     let reason = refuse_on(
-        "CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT, parent_id TEXT);",
+        SELF_READ_DOCS,
         "docs",
         &format!("parent_id IN (SELECT id FROM docs WHERE owner_id = {CALLER})"),
         ConfidenceLevel::B,
@@ -339,10 +333,7 @@ fn a_term_reading_the_filtered_table_is_refused() {
 #[test]
 fn a_term_over_a_composite_key_names_every_key_column() {
     let shapes = compile_on(
-        "CREATE TABLE customers (id TEXT PRIMARY KEY);
-CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id TEXT REFERENCES customers(id));
-CREATE TABLE line_items (order_id INTEGER REFERENCES orders(id), line_no INTEGER, PRIMARY KEY (order_id, line_no));
-",
+        COMPOSITE_ITEMS,
         "line_items",
         &format!("order_id IN (SELECT id FROM orders WHERE customer_id = {CALLER})"),
         ConfidenceLevel::B,
@@ -372,11 +363,7 @@ CREATE TABLE line_items (order_id INTEGER REFERENCES orders(id), line_no INTEGER
 #[test]
 fn a_filter_with_two_chains_is_refused() {
     let reason = refuse_on(
-        "CREATE TABLE customers (id TEXT PRIMARY KEY);
-CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id TEXT);
-CREATE TABLE teams (id INTEGER PRIMARY KEY, lead TEXT);
-CREATE TABLE line_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), team_id INTEGER REFERENCES teams(id));
-",
+        TWO_CHAINS,
         "line_items",
         &format!(
             "order_id IN (SELECT id FROM orders WHERE customer_id = {CALLER}) \
@@ -395,10 +382,7 @@ CREATE TABLE line_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES ord
 #[test]
 fn a_filter_answered_by_a_row_or_a_relationship_is_refused() {
     let reason = refuse_on(
-        "CREATE TABLE customers (id TEXT PRIMARY KEY);
-CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id TEXT);
-CREATE TABLE line_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), picker TEXT);
-",
+        DIRECT_OR_CHAIN,
         "line_items",
         &format!(
             "picker = {CALLER} OR order_id IN (SELECT id FROM orders WHERE customer_id = {CALLER})"
@@ -417,12 +401,7 @@ CREATE TABLE line_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES ord
 #[test]
 fn a_related_table_with_a_clean_policy_is_refused_by_name() {
     let reason = refuse_on(
-        "CREATE TABLE customers (id TEXT PRIMARY KEY);
-CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id TEXT);
-CREATE TABLE line_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id));
-ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-CREATE POLICY o ON orders FOR SELECT USING (customer_id = current_setting('app.user_id', true));
-",
+        ORDERS_POLICY,
         "line_items",
         &format!("order_id IN (SELECT id FROM orders WHERE customer_id = {CALLER})"),
         ConfidenceLevel::B,
@@ -439,11 +418,7 @@ CREATE POLICY o ON orders FOR SELECT USING (customer_id = current_setting('app.u
 #[test]
 fn a_membership_table_with_its_own_read_rules_is_refused_by_name() {
     let reason = refuse_on(
-        "CREATE TABLE docs (id TEXT PRIMARY KEY);
-CREATE TABLE doc_members (doc_id TEXT REFERENCES docs(id), user_id TEXT);
-ALTER TABLE doc_members ENABLE ROW LEVEL SECURITY;
-CREATE POLICY m ON doc_members FOR SELECT USING (user_id = current_setting('app.user_id', true));
-",
+        MEMBERS_POLICY,
         "docs",
         &format!("id IN (SELECT doc_id FROM doc_members WHERE user_id = {CALLER})"),
         ConfidenceLevel::B,
@@ -459,10 +434,7 @@ CREATE POLICY m ON doc_members FOR SELECT USING (user_id = current_setting('app.
 #[test]
 fn a_membership_through_a_third_table_names_both_links() {
     let shapes = compile_on(
-        "CREATE TABLE projects (id TEXT PRIMARY KEY);
-CREATE TABLE docs (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id));
-CREATE TABLE project_members (project_id TEXT REFERENCES projects(id), user_id TEXT);
-",
+        PROJECT_CHAIN,
         "docs",
         &format!("project_id IN (SELECT project_id FROM project_members WHERE user_id = {CALLER})"),
         ConfidenceLevel::B,
@@ -491,7 +463,7 @@ CREATE TABLE project_members (project_id TEXT REFERENCES projects(id), user_id T
 #[test]
 fn a_filter_reading_a_json_field_names_one_link() {
     let shapes = compile_on(
-        "CREATE TABLE docs (id TEXT PRIMARY KEY, meta JSONB);",
+        JSON_DOCS,
         "docs",
         &format!("meta ->> 'owner' = {CALLER}"),
         ConfidenceLevel::B,
@@ -537,12 +509,7 @@ fn the_callers_threshold_still_refuses() {
 /// place, so a schema where the name is not the table's own still agrees.
 #[test]
 fn the_filter_and_the_row_naming_agree_on_the_type() {
-    let sql = "CREATE SCHEMA a;
-CREATE SCHEMA b;
-CREATE TABLE a.notes (id TEXT PRIMARY KEY, owner_id TEXT);
-CREATE TABLE b.notes (id TEXT PRIMARY KEY, owner_id TEXT);
-ALTER TABLE a.notes ENABLE ROW LEVEL SECURITY;
-";
+    let sql = NAMING_SCHEMA;
     let db = support::deployment::db(sql);
     let registry = registry(&db);
     let compiled = describe_membership_term(
@@ -555,8 +522,8 @@ ALTER TABLE a.notes ENABLE ROW LEVEL SECURITY;
     )
     .expect("the filter compiles");
 
-    let deployment = support::deployment::deployment([support::deployment::caller("app.user_id")]);
-    let planned = TranslatorBuilder::new(deployment)
+    let deployment = identity_deployment();
+    let planned = translator_builder(deployment)
         .with_min_confidence(ConfidenceLevel::B)
         .build()
         .translate(&db)
@@ -581,18 +548,8 @@ ALTER TABLE a.notes ENABLE ROW LEVEL SECURITY;
 /// says, which is the wrong-allow direction.
 #[test]
 fn a_filter_that_narrows_further_is_refused() {
-    let db: ParserDB = parse_schema(
-        "CREATE TABLE customers (id TEXT PRIMARY KEY);
-CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id TEXT);
-CREATE TABLE line_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), tenant TEXT);
-",
-    )
-    .expect("the schema should parse");
-    let deployment = support::deployment::deployment([
-        support::deployment::caller("app.user_id"),
-        support::deployment::delimited_set("app.subjects", ","),
-        support::deployment::scalar("app.tenant_id"),
-    ]);
+    let db: ParserDB = parse_schema(TENANT_ITEMS).expect("the schema should parse");
+    let deployment = tenant_deployment();
     let mut registry = FunctionRegistry::new();
     registry.enrich_from_schema(&db, &deployment);
 
@@ -621,9 +578,7 @@ CREATE TABLE line_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES ord
 #[test]
 fn a_correlation_the_bridge_cannot_honour_is_refused() {
     let reason = refuse_on(
-        "CREATE TABLE docs(id TEXT PRIMARY KEY);
-CREATE TABLE doc_members(doc_id TEXT, user_id TEXT);
-",
+        CORRELATION_DOCS,
         "docs",
         &format!(
             "EXISTS (SELECT 1 FROM doc_members m \
@@ -642,10 +597,7 @@ CREATE TABLE doc_members(doc_id TEXT, user_id TEXT);
 #[test]
 fn a_correlation_the_bridge_honours_reads_the_compared_column() {
     let shapes = compile_on(
-        "CREATE TABLE customers(id TEXT PRIMARY KEY);
-CREATE TABLE orders(id INTEGER PRIMARY KEY, customer_id TEXT, status TEXT);
-CREATE TABLE line_items(id INTEGER PRIMARY KEY, sku TEXT, status TEXT);
-",
+        STATUS_ITEMS,
         "line_items",
         &format!("sku IN (SELECT status FROM orders WHERE customer_id = {CALLER})"),
         ConfidenceLevel::B,
@@ -711,24 +663,8 @@ fn a_declared_set_names_the_caller_on_an_ownership_term() {
 fn direct_read_terms_are_independent_of_catalog_write_coverage() {
     for term in [format!("owner = {CALLER}"), format!("owner = {SUBJECTS}")] {
         let expected = compile_on(PROJECTS, "docs", &term, ConfidenceLevel::B);
-        for policy in [
-            "FOR SELECT USING (TRUE)".to_string(),
-            "FOR ALL USING (TRUE)".to_string(),
-            format!("FOR ALL USING (owner = {CALLER} OR owner = {SUBJECTS})"),
-            "FOR INSERT WITH CHECK (FALSE)".to_string(),
-            "FOR UPDATE USING (FALSE) WITH CHECK (FALSE)".to_string(),
-            "FOR DELETE USING (FALSE)".to_string(),
-            "FOR SELECT".to_string(),
-            "FOR ALL".to_string(),
-            "FOR INSERT".to_string(),
-            "FOR UPDATE".to_string(),
-            "FOR DELETE".to_string(),
-        ] {
-            let schema = format!(
-                "{PROJECTS}
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_p ON docs {policy};"
-            );
+        for policy in write_coverage_policies() {
+            let schema = projects_policy_schema(&policy);
             let actual = compile_on(&schema, "docs", &term, ConfidenceLevel::B);
             assert_eq!(actual, expected, "{policy}, {term}");
         }
@@ -740,13 +676,7 @@ fn read_terms_ignore_guarded_table_read_policy_recursion() {
     for term in [format!("owner = {CALLER}"), format!("owner = {SUBJECTS}")] {
         let expected = compile_on(PROJECTS, "docs", &term, ConfidenceLevel::B);
         for command in ["SELECT", "ALL"] {
-            let schema = format!(
-                "{PROJECTS}
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_p ON docs FOR {command} USING (
-    EXISTS (SELECT 1 FROM docs d WHERE d.id = docs.id)
-);"
-            );
+            let schema = recursive_docs_schema(command);
             let actual = compile_on(&schema, "docs", &term, ConfidenceLevel::B);
             assert_eq!(actual, expected, "{command}, {term}");
         }
@@ -758,11 +688,7 @@ fn read_terms_ignore_unrelated_catalog_policy_coverage() {
     let term = format!("owner = {SUBJECTS}");
     let expected = compile_on(PROJECTS, "docs", &term, ConfidenceLevel::B);
     for command in ["SELECT", "ALL"] {
-        let schema = format!(
-            "{PROJECTS}
-ALTER TABLE project_members ENABLE ROW LEVEL SECURITY;
-CREATE POLICY members_p ON project_members FOR {command} USING (TRUE);"
-        );
+        let schema = members_policy_schema(command);
         let actual = compile_on(&schema, "docs", &term, ConfidenceLevel::B);
         assert_eq!(actual, expected, "{command}");
     }
@@ -770,17 +696,7 @@ CREATE POLICY members_p ON project_members FOR {command} USING (TRUE);"
 
 #[test]
 fn read_terms_report_only_relevant_type_name_collisions() {
-    let schema = format!(
-        "{PROJECTS}
-CREATE SCHEMA a;
-CREATE SCHEMA b;
-CREATE TABLE a.members(id TEXT PRIMARY KEY, owner TEXT);
-CREATE TABLE b.members(id TEXT PRIMARY KEY, owner TEXT);
-ALTER TABLE a.members ENABLE ROW LEVEL SECURITY;
-ALTER TABLE b.members ENABLE ROW LEVEL SECURITY;
-CREATE POLICY members_a ON a.members FOR ALL USING (TRUE);
-CREATE POLICY members_b ON b.members FOR ALL USING (TRUE);"
-    );
+    let schema = colliding_names_schema();
     let term = format!("owner = {CALLER}");
     let expected = compile_on(PROJECTS, "docs", &term, ConfidenceLevel::B);
     let unrelated = compile_on(&schema, "docs", &term, ConfidenceLevel::B);
@@ -788,7 +704,7 @@ CREATE POLICY members_b ON b.members FOR ALL USING (TRUE);"
 
     let related = compile_on(&schema, "b.members", &term, ConfidenceLevel::B);
     let db = support::deployment::db(&schema);
-    let planned = TranslatorBuilder::new(terms_deployment())
+    let planned = translator_builder(terms_deployment())
         .with_registry(registry(&db))
         .build()
         .translate(&db)
@@ -807,12 +723,7 @@ CREATE POLICY members_b ON b.members FOR ALL USING (TRUE);"
 
 #[test]
 fn read_terms_ignore_unused_catalog_enforcement_metadata() {
-    let schema = format!(
-        "{PROJECTS}
-CREATE ROLE reporting BYPASSRLS;
-CREATE FUNCTION current_user_id() RETURNS TEXT LANGUAGE sql SECURITY DEFINER
-    AS 'SELECT current_user';"
-    );
+    let schema = enforcement_metadata_schema();
     let db: ParserDB = parse_schema(&schema).expect("the schema should parse");
     let mut enriched = FunctionRegistry::new();
     enriched.enrich_from_schema(&db, &terms_deployment());
@@ -843,25 +754,9 @@ CREATE FUNCTION current_user_id() RETURNS TEXT LANGUAGE sql SECURITY DEFINER
 fn read_terms_ignore_catalog_write_policy_recursion() {
     let term = format!("owner = {CALLER}");
     let expected = compile_on(PROJECTS, "docs", &term, ConfidenceLevel::B);
-    let recursive_members = format!(
-        "{PROJECTS}
-ALTER TABLE project_members ENABLE ROW LEVEL SECURITY;
-CREATE POLICY members_p ON project_members FOR SELECT USING (
-    EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = project_members.project_id)
-);"
-    );
-    for policy in [
-        "FOR INSERT WITH CHECK",
-        "FOR UPDATE USING",
-        "FOR DELETE USING",
-    ] {
-        let schema = format!(
-            "{recursive_members}
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_p ON docs {policy} (
-    EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = docs.project_id)
-);"
-        );
+    let recursive_members = recursive_members_schema();
+    for policy in RECURSIVE_WRITE_POLICIES {
+        let schema = recursive_write_schema(policy);
         let actual = compile_on(&schema, "docs", &term, ConfidenceLevel::B);
         assert_eq!(actual, expected, "{policy}");
     }
@@ -882,11 +777,7 @@ CREATE POLICY docs_p ON docs {policy} (
 
 #[test]
 fn membership_read_terms_ignore_guarded_table_writes_but_require_readable_members() {
-    let schema = format!(
-        "{PROJECTS}
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_p ON docs FOR ALL USING (TRUE);"
-    );
+    let schema = projects_policy_schema("FOR ALL USING (TRUE)");
     for caller in [CALLER, SUBJECTS] {
         let term = format!(
             "project_id IN (SELECT project_id FROM project_members WHERE user_id = {caller})"
@@ -895,11 +786,7 @@ CREATE POLICY docs_p ON docs FOR ALL USING (TRUE);"
         let actual = compile_on(&schema, "docs", &term, ConfidenceLevel::B);
         assert_eq!(actual, expected, "{term}");
 
-        let guarded_members = format!(
-            "{schema}
-ALTER TABLE project_members ENABLE ROW LEVEL SECURITY;
-CREATE POLICY members_p ON project_members FOR ALL USING (TRUE);"
-        );
+        let guarded_members = guarded_members_schema();
         let db: ParserDB = parse_schema(&guarded_members).expect("the schema should parse");
         describe_membership_term(
             &parse_term(&term),
@@ -916,16 +803,8 @@ CREATE POLICY members_p ON project_members FOR ALL USING (TRUE);"
 #[test]
 fn catalog_write_coverage_does_not_license_read_terms_below_the_threshold() {
     let term = parse_term(&format!("owner = {CALLER} AND title = 'published'"));
-    for policy in [
-        "FOR SELECT USING (TRUE)",
-        "FOR ALL USING (TRUE)",
-        "FOR INSERT WITH CHECK (TRUE)",
-    ] {
-        let schema = format!(
-            "{PROJECTS}
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_p ON docs {policy};"
-        );
+    for policy in BELOW_THRESHOLD_POLICIES {
+        let schema = projects_policy_schema(policy);
         let db: ParserDB = parse_schema(&schema).expect("the schema should parse");
         let refusal =
             describe_membership_term(&term, &db, &registry(&db), "docs", ConfidenceLevel::A, None)
@@ -987,13 +866,6 @@ fn a_declared_set_names_the_caller_on_a_membership_term() {
 /// the identity spelling states, so both links compile as they do for one column.
 #[test]
 fn a_declared_set_membership_on_a_composite_key_names_both_links() {
-    const TENANTED: &str = "
-CREATE TABLE tenants(id INT PRIMARY KEY);
-CREATE TABLE papers(tenant_id INT NOT NULL REFERENCES tenants(id), id INT NOT NULL, PRIMARY KEY(tenant_id, id));
-CREATE TABLE shares(tenant_id INT NOT NULL, paper_id INT NOT NULL, viewer TEXT NOT NULL,
-    PRIMARY KEY(tenant_id, paper_id, viewer),
-    FOREIGN KEY (tenant_id, paper_id) REFERENCES papers(tenant_id, id));
-";
     let membership = |caller: &str| {
         format!(
             "EXISTS (SELECT 1 FROM shares s WHERE s.tenant_id = papers.tenant_id \
@@ -1033,13 +905,9 @@ fn a_filter_comparing_the_caller_two_ways_is_refused() {
 /// half of a gate, so a tenant filter compiles to no chain of records here either.
 #[test]
 fn a_declared_single_value_still_compiles_to_no_chain() {
-    let schema = "CREATE TABLE docs(id INTEGER PRIMARY KEY, tenant_id TEXT);";
+    let schema = TENANT_DOCS;
     let db: ParserDB = parse_schema(schema).expect("the schema should parse");
-    let deployment = support::deployment::deployment([
-        support::deployment::caller("app.user_id"),
-        support::deployment::delimited_set("app.subjects", ","),
-        support::deployment::scalar("app.tenant_id"),
-    ]);
+    let deployment = tenant_deployment();
     let mut registry = FunctionRegistry::new();
     registry.enrich_from_schema(&db, &deployment);
     let reason = refuse_in(
@@ -1060,7 +928,7 @@ fn a_declared_single_value_still_compiles_to_no_chain() {
 #[test]
 fn an_undeclared_set_is_refused_naming_the_declaration() {
     let db: ParserDB = parse_schema(PROJECTS).expect("the schema should parse");
-    let deployment = support::deployment::deployment([support::deployment::caller("app.user_id")]);
+    let deployment = identity_deployment();
     let mut undeclared = FunctionRegistry::new();
     undeclared.enrich_from_schema(&db, &deployment);
     for spelling in [
@@ -1102,13 +970,7 @@ CREATE POLICY team_members_cap_read ON team_members AS RESTRICTIVE FOR SELECT TO
 
 /// The registry a `TEAMS` term reads for, acting as every role the schema declares.
 fn teams_registry(db: &ParserDB) -> FunctionRegistry {
-    let deployment = support::deployment::caller_deployment_acting_as(
-        &["authenticated", "bot", "bot_installation"],
-        [
-            support::deployment::caller("app.user_id"),
-            support::deployment::delimited_set("app.bot_list", ","),
-        ],
-    );
+    let deployment = teams_deployment();
     let mut registry = FunctionRegistry::new();
     registry.enrich_from_schema(db, &deployment);
     registry
@@ -1131,7 +993,7 @@ fn team_term(schema: &str, role: Option<&str>) -> Result<TermShapes, TermRefusal
 /// A role outside the membership cap compiles the same records as a table without row security.
 #[test]
 fn a_membership_table_no_policy_narrows_for_the_role_compiles_as_unguarded() {
-    let unguarded = TEAMS.replace("ALTER TABLE team_members ENABLE ROW LEVEL SECURITY;", "");
+    let unguarded = unguarded_teams_schema();
     let expected = team_term(&unguarded, Some("authenticated"))
         .unwrap_or_else(|refusal| panic!("refused without row security: {}", refusal.reason));
     let actual = team_term(TEAMS, Some("authenticated"))
@@ -1149,6 +1011,230 @@ fn a_membership_table_no_policy_narrows_for_the_role_compiles_as_unguarded() {
 
 #[test]
 fn a_membership_table_narrowing_the_role_is_refused() {
+    let (narrowing_open, scoped_open, cap_at_ddl_time) = narrowed_teams_schemas();
+    for (schema, role) in [
+        (TEAMS, Some("bot")),
+        (TEAMS, Some("bot_installation")),
+        (TEAMS, None),
+        (narrowing_open.as_str(), Some("authenticated")),
+        (scoped_open.as_str(), Some("authenticated")),
+        (cap_at_ddl_time.as_str(), Some("authenticated")),
+    ] {
+        team_term(schema, role).expect_err("membership read rules must refuse the term");
+    }
+}
+
+const GUARDED_ORDERS: &str = "CREATE TABLE customers (id TEXT PRIMARY KEY);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id TEXT REFERENCES customers(id));
+CREATE TABLE line_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id));
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+";
+
+const OWNERSHIP_NOTES: &str = "CREATE TABLE notes (id TEXT PRIMARY KEY, owner_id TEXT);";
+
+const UNRELATED_STAFF: &str = "CREATE TABLE docs (id TEXT PRIMARY KEY);
+CREATE TABLE staff (user_id TEXT);
+";
+
+const SELF_READ_DOCS: &str =
+    "CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT, parent_id TEXT);";
+
+const COMPOSITE_ITEMS: &str = "CREATE TABLE customers (id TEXT PRIMARY KEY);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id TEXT REFERENCES customers(id));
+CREATE TABLE line_items (order_id INTEGER REFERENCES orders(id), line_no INTEGER, PRIMARY KEY (order_id, line_no));
+";
+
+const TWO_CHAINS: &str = "CREATE TABLE customers (id TEXT PRIMARY KEY);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id TEXT);
+CREATE TABLE teams (id INTEGER PRIMARY KEY, lead TEXT);
+CREATE TABLE line_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), team_id INTEGER REFERENCES teams(id));
+";
+
+const DIRECT_OR_CHAIN: &str = "CREATE TABLE customers (id TEXT PRIMARY KEY);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id TEXT);
+CREATE TABLE line_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), picker TEXT);
+";
+
+const ORDERS_POLICY: &str = "CREATE TABLE customers (id TEXT PRIMARY KEY);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id TEXT);
+CREATE TABLE line_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id));
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY o ON orders FOR SELECT USING (customer_id = current_setting('app.user_id', true));
+";
+
+const MEMBERS_POLICY: &str = "CREATE TABLE docs (id TEXT PRIMARY KEY);
+CREATE TABLE doc_members (doc_id TEXT REFERENCES docs(id), user_id TEXT);
+ALTER TABLE doc_members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY m ON doc_members FOR SELECT USING (user_id = current_setting('app.user_id', true));
+";
+
+const PROJECT_CHAIN: &str = "CREATE TABLE projects (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id));
+CREATE TABLE project_members (project_id TEXT REFERENCES projects(id), user_id TEXT);
+";
+
+const JSON_DOCS: &str = "CREATE TABLE docs (id TEXT PRIMARY KEY, meta JSONB);";
+
+const TENANT_ITEMS: &str = "CREATE TABLE customers (id TEXT PRIMARY KEY);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id TEXT);
+CREATE TABLE line_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), tenant TEXT);
+";
+
+const CORRELATION_DOCS: &str = "CREATE TABLE docs(id TEXT PRIMARY KEY);
+CREATE TABLE doc_members(doc_id TEXT, user_id TEXT);
+";
+
+const STATUS_ITEMS: &str = "CREATE TABLE customers(id TEXT PRIMARY KEY);
+CREATE TABLE orders(id INTEGER PRIMARY KEY, customer_id TEXT, status TEXT);
+CREATE TABLE line_items(id INTEGER PRIMARY KEY, sku TEXT, status TEXT);
+";
+
+const NAMING_SCHEMA: &str = "CREATE SCHEMA a;
+CREATE SCHEMA b;
+CREATE TABLE a.notes (id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE TABLE b.notes (id TEXT PRIMARY KEY, owner_id TEXT);
+ALTER TABLE a.notes ENABLE ROW LEVEL SECURITY;
+";
+
+const TENANT_DOCS: &str = "CREATE TABLE docs(id INTEGER PRIMARY KEY, tenant_id TEXT);";
+
+const TENANTED: &str = "
+CREATE TABLE tenants(id INT PRIMARY KEY);
+CREATE TABLE papers(tenant_id INT NOT NULL REFERENCES tenants(id), id INT NOT NULL, PRIMARY KEY(tenant_id, id));
+CREATE TABLE shares(tenant_id INT NOT NULL, paper_id INT NOT NULL, viewer TEXT NOT NULL,
+    PRIMARY KEY(tenant_id, paper_id, viewer),
+    FOREIGN KEY (tenant_id, paper_id) REFERENCES papers(tenant_id, id));
+";
+
+fn tenant_deployment() -> Deployment {
+    support::deployment::deployment([
+        support::deployment::caller("app.user_id"),
+        support::deployment::delimited_set("app.subjects", ","),
+        support::deployment::scalar("app.tenant_id"),
+    ])
+}
+
+fn identity_deployment() -> Deployment {
+    support::deployment::deployment([support::deployment::caller("app.user_id")])
+}
+
+fn teams_deployment() -> Deployment {
+    support::deployment::caller_deployment_acting_as(
+        &["authenticated", "bot", "bot_installation"],
+        [
+            support::deployment::caller("app.user_id"),
+            support::deployment::delimited_set("app.bot_list", ","),
+        ],
+    )
+}
+
+fn write_coverage_policies() -> [String; 11] {
+    [
+        "FOR SELECT USING (TRUE)".to_string(),
+        "FOR ALL USING (TRUE)".to_string(),
+        format!("FOR ALL USING (owner = {CALLER} OR owner = {SUBJECTS})"),
+        "FOR INSERT WITH CHECK (FALSE)".to_string(),
+        "FOR UPDATE USING (FALSE) WITH CHECK (FALSE)".to_string(),
+        "FOR DELETE USING (FALSE)".to_string(),
+        "FOR SELECT".to_string(),
+        "FOR ALL".to_string(),
+        "FOR INSERT".to_string(),
+        "FOR UPDATE".to_string(),
+        "FOR DELETE".to_string(),
+    ]
+}
+
+fn projects_policy_schema(policy: &str) -> String {
+    format!(
+        "{PROJECTS}
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_p ON docs {policy};"
+    )
+}
+
+fn recursive_docs_schema(command: &str) -> String {
+    let schema = format!(
+        "{PROJECTS}
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_p ON docs FOR {command} USING (
+    EXISTS (SELECT 1 FROM docs d WHERE d.id = docs.id)
+);"
+    );
+    schema
+}
+
+fn members_policy_schema(command: &str) -> String {
+    let schema = format!(
+        "{PROJECTS}
+ALTER TABLE project_members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY members_p ON project_members FOR {command} USING (TRUE);"
+    );
+    schema
+}
+
+fn colliding_names_schema() -> String {
+    let schema = format!(
+        "{PROJECTS}
+CREATE SCHEMA a;
+CREATE SCHEMA b;
+CREATE TABLE a.members(id TEXT PRIMARY KEY, owner TEXT);
+CREATE TABLE b.members(id TEXT PRIMARY KEY, owner TEXT);
+ALTER TABLE a.members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b.members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY members_a ON a.members FOR ALL USING (TRUE);
+CREATE POLICY members_b ON b.members FOR ALL USING (TRUE);"
+    );
+    schema
+}
+
+fn enforcement_metadata_schema() -> String {
+    let schema = format!(
+        "{PROJECTS}
+CREATE ROLE reporting BYPASSRLS;
+CREATE FUNCTION current_user_id() RETURNS TEXT LANGUAGE sql SECURITY DEFINER
+    AS 'SELECT current_user';"
+    );
+    schema
+}
+
+fn recursive_members_schema() -> String {
+    let recursive_members = format!(
+        "{PROJECTS}
+ALTER TABLE project_members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY members_p ON project_members FOR SELECT USING (
+    EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = project_members.project_id)
+);"
+    );
+    recursive_members
+}
+
+fn recursive_write_schema(policy: &str) -> String {
+    let recursive_members = recursive_members_schema();
+    let schema = format!(
+        "{recursive_members}
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_p ON docs {policy} (
+    EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = docs.project_id)
+);"
+    );
+    schema
+}
+
+fn guarded_members_schema() -> String {
+    let schema = projects_policy_schema("FOR ALL USING (TRUE)");
+    let guarded_members = format!(
+        "{schema}
+ALTER TABLE project_members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY members_p ON project_members FOR ALL USING (TRUE);"
+    );
+    guarded_members
+}
+
+fn unguarded_teams_schema() -> String {
+    TEAMS.replace("ALTER TABLE team_members ENABLE ROW LEVEL SECURITY;", "")
+}
+
+fn narrowed_teams_schemas() -> (String, String, String) {
     let narrowing_open = TEAMS.replace(
         "FOR ALL USING (true)",
         "FOR ALL USING (member_id = current_setting('app.user_id', true))",
@@ -1161,16 +1247,7 @@ fn a_membership_table_narrowing_the_role_is_refused() {
         "AS RESTRICTIVE FOR SELECT TO bot",
         "AS RESTRICTIVE FOR SELECT TO bot, CURRENT_USER",
     );
-    for (schema, role) in [
-        (TEAMS, Some("bot")),
-        (TEAMS, Some("bot_installation")),
-        (TEAMS, None),
-        (narrowing_open.as_str(), Some("authenticated")),
-        (scoped_open.as_str(), Some("authenticated")),
-        (cap_at_ddl_time.as_str(), Some("authenticated")),
-    ] {
-        team_term(schema, role).expect_err("membership read rules must refuse the term");
-    }
+    (narrowing_open, scoped_open, cap_at_ddl_time)
 }
 
 /// A flag reads rows and never the caller, so subtracting one names nobody.
@@ -1188,3 +1265,185 @@ fn a_term_subtracting_only_a_flag_names_no_caller() {
     );
     assert!(reason.contains("names the caller"), "{reason}");
 }
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
+    let mut cases = Vec::new();
+    let mut add = |name: &str, schema: String, deployment: Deployment, level| {
+        cases.push(support::catalog::CatalogCase {
+            name: format!("membership_term::{name}"),
+            schema,
+            translator: translator_builder(deployment)
+                .with_min_confidence(level)
+                .build(),
+            session_time_zone: None,
+        });
+    };
+    for (name, schema) in [
+        ("shop", SHOP),
+        ("projects", PROJECTS),
+        ("guarded_orders", GUARDED_ORDERS),
+        ("ownership_notes", OWNERSHIP_NOTES),
+        ("unrelated_staff", UNRELATED_STAFF),
+        ("self_read_docs", SELF_READ_DOCS),
+        ("composite_items", COMPOSITE_ITEMS),
+        ("two_chains", TWO_CHAINS),
+        ("direct_or_chain", DIRECT_OR_CHAIN),
+        ("orders_policy", ORDERS_POLICY),
+        ("members_policy", MEMBERS_POLICY),
+        ("project_chain", PROJECT_CHAIN),
+        ("json_docs", JSON_DOCS),
+        ("correlation_docs", CORRELATION_DOCS),
+        ("status_items", STATUS_ITEMS),
+        ("tenanted", TENANTED),
+    ] {
+        add(
+            name,
+            schema.to_string(),
+            terms_deployment(),
+            ConfidenceLevel::B,
+        );
+    }
+    for level in [ConfidenceLevel::C, ConfidenceLevel::D] {
+        add(
+            &format!("shop_{level:?}"),
+            SHOP.to_string(),
+            terms_deployment(),
+            level,
+        );
+    }
+    add(
+        "tenant_items",
+        TENANT_ITEMS.to_string(),
+        tenant_deployment(),
+        ConfidenceLevel::B,
+    );
+    add(
+        "tenant_docs",
+        TENANT_DOCS.to_string(),
+        tenant_deployment(),
+        ConfidenceLevel::B,
+    );
+    add(
+        "undeclared_set",
+        PROJECTS.to_string(),
+        identity_deployment(),
+        ConfidenceLevel::B,
+    );
+    add(
+        "naming",
+        format!("{}{NAMING_SCHEMA}", support::deployment::ROLES),
+        identity_deployment(),
+        ConfidenceLevel::B,
+    );
+    add(
+        "naming_term",
+        format!("{}{NAMING_SCHEMA}", support::deployment::ROLES),
+        terms_deployment(),
+        ConfidenceLevel::B,
+    );
+    for (index, policy) in write_coverage_policies().into_iter().enumerate() {
+        add(
+            &format!("write_coverage_{index}"),
+            projects_policy_schema(&policy),
+            terms_deployment(),
+            ConfidenceLevel::B,
+        );
+    }
+    for command in ["SELECT", "ALL"] {
+        add(
+            &format!("recursive_docs_{command}"),
+            recursive_docs_schema(command),
+            terms_deployment(),
+            ConfidenceLevel::B,
+        );
+        add(
+            &format!("members_{command}"),
+            members_policy_schema(command),
+            terms_deployment(),
+            ConfidenceLevel::B,
+        );
+    }
+    add(
+        "colliding_names",
+        colliding_names_schema(),
+        terms_deployment(),
+        ConfidenceLevel::B,
+    );
+    add(
+        "colliding_names_planned",
+        format!("{}{}", support::deployment::ROLES, colliding_names_schema()),
+        terms_deployment(),
+        ConfidenceLevel::B,
+    );
+    add(
+        "enforcement_metadata",
+        enforcement_metadata_schema(),
+        terms_deployment(),
+        ConfidenceLevel::B,
+    );
+    add(
+        "recursive_members",
+        recursive_members_schema(),
+        terms_deployment(),
+        ConfidenceLevel::B,
+    );
+    for (index, policy) in RECURSIVE_WRITE_POLICIES.into_iter().enumerate() {
+        add(
+            &format!("recursive_write_{index}"),
+            recursive_write_schema(policy),
+            terms_deployment(),
+            ConfidenceLevel::B,
+        );
+    }
+    add(
+        "guarded_members",
+        guarded_members_schema(),
+        terms_deployment(),
+        ConfidenceLevel::B,
+    );
+    for (index, policy) in BELOW_THRESHOLD_POLICIES.into_iter().enumerate() {
+        add(
+            &format!("below_threshold_{index}"),
+            projects_policy_schema(policy),
+            terms_deployment(),
+            ConfidenceLevel::A,
+        );
+    }
+    add(
+        "teams",
+        TEAMS.to_string(),
+        teams_deployment(),
+        ConfidenceLevel::B,
+    );
+    add(
+        "unguarded_teams",
+        unguarded_teams_schema(),
+        teams_deployment(),
+        ConfidenceLevel::B,
+    );
+    let (narrowing, scoped, creation_role) = narrowed_teams_schemas();
+    for (name, schema) in [
+        ("narrowing_teams", narrowing),
+        ("scoped_teams", scoped),
+        ("creation_role_teams", creation_role),
+    ] {
+        add(name, schema, teams_deployment(), ConfidenceLevel::B);
+    }
+    cases
+}
+
+fn translator_builder(deployment: Deployment) -> TranslatorBuilder {
+    TranslatorBuilder::new(deployment)
+}
+
+const RECURSIVE_WRITE_POLICIES: [&str; 3] = [
+    "FOR INSERT WITH CHECK",
+    "FOR UPDATE USING",
+    "FOR DELETE USING",
+];
+
+const BELOW_THRESHOLD_POLICIES: [&str; 3] = [
+    "FOR SELECT USING (TRUE)",
+    "FOR ALL USING (TRUE)",
+    "FOR INSERT WITH CHECK (TRUE)",
+];

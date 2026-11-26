@@ -1,6 +1,6 @@
 #[cfg(not(feature = "std"))]
 use crate::no_std_prelude::*;
-use crate::parser::names::lookup_table_id;
+use crate::parser::names::{lookup_table_id, stored_identifier};
 use crate::parser::sql_parser::{
     ColumnCollation, ColumnLike, DataTypeLike, DatabaseLike, ForeignKeyLike, IndexLike,
     TableIndexLike, TableLike,
@@ -8,6 +8,7 @@ use crate::parser::sql_parser::{
 use crate::types::ColumnKind;
 use crate::types::{ColumnName, TableId};
 use core::num::NonZeroU32;
+use sql_traits::structs::TargetName;
 use sql_traits::utils::scalar_family::ScalarFamily;
 
 /// SQL tables a user principal conventionally lives in, most specific first.
@@ -204,7 +205,19 @@ pub(crate) fn key_collation_refusal<DB: DatabaseLike>(
         Ok(ColumnCollation::Named(named)) if named.postgres_deterministic() == Some(true) => {
             return None;
         }
-        Ok(ColumnCollation::Named(named)) => format!("the collation {}", named.name()),
+        Ok(ColumnCollation::Named(named)) => {
+            if let Some((identity, schema)) = named
+                .postgres_resolution()
+                .and_then(|identity| identity.schema().map(|schema| (identity, schema)))
+            {
+                let name = stored_identifier(identity.name(), identity.name_is_quoted());
+                let schema = stored_identifier(schema, identity.schema_is_quoted());
+                let identity = TargetName::new(&name, true).with_schema(&schema, true);
+                format!("the collation {identity}")
+            } else {
+                format!("the collation {}", named.name())
+            }
+        }
         Ok(ColumnCollation::Unknown) | Err(_) => "a collation the schema does not resolve".into(),
     };
     Some(format!(
@@ -310,6 +323,61 @@ mod tests {
 
     fn table(name: &str) -> TableId {
         TableId::from_stored(None, name.to_string())
+    }
+
+    #[test]
+    fn collation_refusals_use_the_resolved_stored_identity() {
+        for (declaration, reference, identity) in [
+            (
+                "case_insensitive",
+                "case_insensitive",
+                r#""public"."case_insensitive""#,
+            ),
+            (
+                "PUBLIC.CASE_INSENSITIVE",
+                "case_insensitive",
+                r#""public"."case_insensitive""#,
+            ),
+            (
+                r#""public"."case_insensitive""#,
+                r#""public"."case_insensitive""#,
+                r#""public"."case_insensitive""#,
+            ),
+            (
+                "other.case_insensitive",
+                "other.case_insensitive",
+                r#""other"."case_insensitive""#,
+            ),
+            (
+                r#""Other"."Case.Insensitive""#,
+                r#""Other"."Case.Insensitive""#,
+                r#""Other"."Case.Insensitive""#,
+            ),
+            (
+                r#""Other"."Case""Insensitive""#,
+                r#""Other"."Case""Insensitive""#,
+                r#""Other"."Case""Insensitive""#,
+            ),
+        ] {
+            let schema = format!(
+                "CREATE SCHEMA other; CREATE SCHEMA \"Other\";
+                 CREATE COLLATION {declaration}
+                     (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+                 CREATE TABLE docs (id text PRIMARY KEY, owner text COLLATE {reference});"
+            );
+            let database = parse_schema(&schema).expect("schema parses");
+            let refusal =
+                key_collation_refusal(&table("docs"), &ColumnName::from_stored("owner"), &database);
+            assert_eq!(
+                refusal,
+                Some(format!(
+                    "{}.owner compares under the collation {identity}, which PostgreSQL can find equal for two \
+                     spellings OpenFGA holds as different keys, since OpenFGA compares them byte for byte",
+                    table("docs")
+                )),
+                "{declaration} referenced as {reference}"
+            );
+        }
     }
 
     #[test]

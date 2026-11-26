@@ -7,7 +7,6 @@ use rls2fga::classifier::patterns::{
 use rls2fga::types::ConfidenceLevel;
 use sqlparser::ast::DataType;
 
-use crate::support;
 use crate::support::deployment::{self, json_setting, typed_scalar};
 use rls2fga::parser::sql_parser::{SessionSetting, SettingValue};
 
@@ -19,6 +18,77 @@ const DECLARED: &str = r#"{"auth.role": {"kind": "role_accessor"}}"#;
 
 /// Supabase's `auth.role()` body, a fallback across two settings.
 const SUPABASE_BODY: &str = "SELECT coalesce(nullif(current_setting('request.jwt.claim.role', true), ''), (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'))::text";
+
+const CURRENT_USER_COMPARISONS: [&str; 4] = [
+    "auth.role() = 'reader'",
+    "'reader' = auth.role()",
+    "auth.role() IN ('reader', 'nobody')",
+    "auth.role() = ANY (ARRAY['reader'::text, 'nobody'::text])",
+];
+
+fn current_user_schema(using: &str) -> String {
+    format!("{}{}", accessor("SELECT current_user"), docs(using))
+}
+
+fn session_user_schema() -> String {
+    format!(
+        "{}{}",
+        accessor("SELECT session_user"),
+        docs(&format!("auth.role() = '{}'", deployment::LOGIN_ROLE))
+    )
+}
+
+fn setting_schema() -> String {
+    format!(
+        "{}{}",
+        accessor("SELECT current_setting('request.jwt.claim.role', true)"),
+        docs("auth.role() = 'authenticated'")
+    )
+}
+
+fn granted_setting_schema() -> String {
+    format!("{}\nGRANT SELECT ON docs TO reader;", setting_schema())
+}
+
+fn fallback_schema() -> String {
+    format!(
+        "{}{}",
+        accessor(SUPABASE_BODY),
+        docs("auth.role() = 'authenticated'")
+    )
+}
+
+fn scalar_settings() -> [SessionSetting; 1] {
+    [typed_scalar("request.jwt.claim.role", DataType::Text)]
+}
+
+fn fallback_settings() -> [SessionSetting; 2] {
+    [
+        typed_scalar("request.jwt.claim.role", DataType::Text),
+        json_setting(
+            "request.jwt.claims",
+            [(&["role"], SettingValue::Scalar(DataType::Text))],
+        ),
+    ]
+}
+
+fn accessor_translator(
+    registry_json: Option<&str>,
+    acting_roles: &[&str],
+    settings: &[SessionSetting],
+    level: ConfidenceLevel,
+) -> rls2fga::translator::Translator {
+    let mut builder = rls2fga::translator::TranslatorBuilder::new(
+        deployment::caller_deployment_acting_as(acting_roles, settings.iter().cloned()),
+    )
+    .with_min_confidence(level);
+    if let Some(registry_json) = registry_json {
+        builder = builder
+            .with_registry_json(registry_json)
+            .expect("registry should parse");
+    }
+    builder.build()
+}
 
 /// `auth.role()` returning `body`.
 fn accessor(body: &str) -> String {
@@ -45,12 +115,7 @@ fn read_per_role(
     registry_json: Option<&str>,
     acting_roles: &[&str],
 ) -> Vec<(String, PatternClass)> {
-    read_patterns(
-        sql,
-        registry_json,
-        acting_roles,
-        &[typed_scalar("request.jwt.claim.role", DataType::Text)],
-    )
+    read_patterns(sql, registry_json, acting_roles, &scalar_settings())
 }
 
 /// The pattern each acting role reads the read policy of `sql` as, for the deployment's
@@ -61,11 +126,8 @@ fn read_patterns(
     acting_roles: &[&str],
     settings: &[SessionSetting],
 ) -> Vec<(String, PatternClass)> {
-    let (classified, _, _) = support::classify_with(
-        &format!("{ACTING_ROLES}{sql}"),
-        registry_json,
-        &deployment::caller_deployment_acting_as(acting_roles, settings.iter().cloned()),
-    );
+    let classified = accessor_translator(registry_json, acting_roles, settings, ConfidenceLevel::D)
+        .classify(&deployment::db(&format!("{ACTING_ROLES}{sql}")));
     classified
         .iter()
         .map(|policy| {
@@ -113,17 +175,10 @@ fn refusal(sql: &str, registry_json: Option<&str>) -> String {
 /// order and as a list, and a registry declaration yields to the body.
 #[test]
 fn an_accessor_returning_current_user_is_a_constant_per_acting_role() {
-    for using in [
-        "auth.role() = 'reader'",
-        "'reader' = auth.role()",
-        "auth.role() IN ('reader', 'nobody')",
-    ] {
+    for using in CURRENT_USER_COMPARISONS {
         for registry_json in [None, Some(DECLARED)] {
             assert_eq!(
-                constants(
-                    &format!("{}{}", accessor("SELECT current_user"), docs(using)),
-                    registry_json
-                ),
+                constants(&current_user_schema(using), registry_json),
                 [("reader".to_string(), true), ("writer".to_string(), false)],
                 "{using} with {registry_json:?}"
             );
@@ -136,14 +191,7 @@ fn an_accessor_returning_current_user_is_a_constant_per_acting_role() {
 #[test]
 fn an_accessor_returning_session_user_names_the_login_role() {
     assert_eq!(
-        constants(
-            &format!(
-                "{}{}",
-                accessor("SELECT session_user"),
-                docs(&format!("auth.role() = '{}'", deployment::LOGIN_ROLE))
-            ),
-            None
-        ),
+        constants(&session_user_schema(), None),
         [("reader".to_string(), true), ("writer".to_string(), true)]
     );
 }
@@ -152,11 +200,7 @@ fn an_accessor_returning_session_user_names_the_login_role() {
 /// comparison is a request gate on it, and no role scope is minted.
 #[test]
 fn a_declared_accessor_reading_a_setting_is_a_request_gate() {
-    let sql = format!(
-        "{}{}",
-        accessor("SELECT current_setting('request.jwt.claim.role', true)"),
-        docs("auth.role() = 'authenticated'")
-    );
+    let sql = setting_schema();
     let [(_, pattern)] = read_per_role(&sql, Some(DECLARED), &["reader"])
         .try_into()
         .expect("one acting role");
@@ -169,15 +213,19 @@ fn a_declared_accessor_reading_a_setting_is_a_request_gate() {
         "the call is the declared setting, got {pattern:?}"
     );
 
-    let (classified, db, registry) = support::classify_with(
-        &format!("{ACTING_ROLES}{sql}\nGRANT SELECT ON docs TO reader;"),
+    let model = accessor_translator(
         Some(DECLARED),
-        &deployment::caller_deployment_acting_as(
-            &["reader"],
-            [typed_scalar("request.jwt.claim.role", DataType::Text)],
-        ),
-    );
-    let model = support::plan_at(classified, &db, &registry, ConfidenceLevel::B).model();
+        &["reader"],
+        &scalar_settings(),
+        ConfidenceLevel::B,
+    )
+    .translate(&deployment::db(&format!(
+        "{ACTING_ROLES}{}",
+        granted_setting_schema()
+    )))
+    .expect("translation should plan")
+    .outputs_accepting_gaps()
+    .model();
     assert!(
         !model.contains("pg_role_scope") && !model.contains("scope_"),
         "a role accessor mints no role scope:\n{model}"
@@ -208,11 +256,7 @@ fn a_declared_accessor_without_a_body_is_refused() {
 /// never as a body the schema lacks.
 #[test]
 fn an_accessor_body_of_neither_shape_is_blamed_for_its_body() {
-    let sql = format!(
-        "{}{}",
-        accessor(SUPABASE_BODY),
-        docs("auth.role() = 'authenticated'")
-    );
+    let sql = fallback_schema();
     for registry_json in [None, Some(DECLARED)] {
         let reason = refusal(&sql, registry_json);
         assert!(
@@ -220,13 +264,7 @@ fn an_accessor_body_of_neither_shape_is_blamed_for_its_body() {
             "{registry_json:?}: {reason}"
         );
     }
-    let settings = [
-        typed_scalar("request.jwt.claim.role", DataType::Text),
-        json_setting(
-            "request.jwt.claims",
-            [(&["role"], SettingValue::Scalar(DataType::Text))],
-        ),
-    ];
+    let settings = fallback_settings();
     let [(_, pattern)] = read_patterns(&sql, Some(DECLARED), &["reader"], &settings)
         .try_into()
         .expect("one acting role");
@@ -239,6 +277,79 @@ fn an_accessor_body_of_neither_shape_is_blamed_for_its_body() {
         ),
         "the body reads the fallback it spells, got {pattern:?}"
     );
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
+    let mut cases = Vec::new();
+    let mut push = |name: String,
+                    schema: String,
+                    registry_json,
+                    acting_roles: &[&str],
+                    settings: &[SessionSetting],
+                    level| {
+        cases.push(crate::support::catalog::CatalogCase {
+            name: format!("role-accessor/{name}"),
+            schema: format!("{}{ACTING_ROLES}{schema}", deployment::ROLES),
+            translator: accessor_translator(registry_json, acting_roles, settings, level),
+            session_time_zone: None,
+        });
+    };
+    for using in CURRENT_USER_COMPARISONS {
+        for registry_json in [None, Some(DECLARED)] {
+            push(
+                format!("current-user/{using}/{}", registry_json.is_some()),
+                current_user_schema(using),
+                registry_json,
+                &["reader", "writer"],
+                &scalar_settings(),
+                ConfidenceLevel::D,
+            );
+        }
+    }
+    push(
+        "session-user".into(),
+        session_user_schema(),
+        None,
+        &["reader", "writer"],
+        &scalar_settings(),
+        ConfidenceLevel::D,
+    );
+    push(
+        "setting".into(),
+        setting_schema(),
+        Some(DECLARED),
+        &["reader"],
+        &scalar_settings(),
+        ConfidenceLevel::D,
+    );
+    push(
+        "setting-planned".into(),
+        granted_setting_schema(),
+        Some(DECLARED),
+        &["reader"],
+        &scalar_settings(),
+        ConfidenceLevel::B,
+    );
+    for registry_json in [None, Some(DECLARED)] {
+        push(
+            format!("fallback-undeclared-source/{}", registry_json.is_some()),
+            fallback_schema(),
+            registry_json,
+            &["reader"],
+            &scalar_settings(),
+            ConfidenceLevel::D,
+        );
+    }
+    push(
+        "fallback-declared-sources".into(),
+        fallback_schema(),
+        Some(DECLARED),
+        &["reader"],
+        &fallback_settings(),
+        ConfidenceLevel::D,
+    );
+    cases
 }
 
 #[cfg(all(not(target_os = "windows"), feature = "client"))]

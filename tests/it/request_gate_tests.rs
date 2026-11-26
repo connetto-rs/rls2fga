@@ -20,16 +20,20 @@ use crate::support::footgun::{
     db_of, defines_in_type, gated_tables, relation_definition, OPEN_PLUS_CAP_BOT_LIST_GATES,
 };
 
-fn outputs_of(sql: &str) -> Outputs {
+fn gate_translator() -> rls2fga::translator::Translator {
     TranslatorBuilder::new(deployment::caller_deployment_with([
         deployment::delimited_set("app.bot_list", ","),
     ]))
     .with_min_confidence(ConfidenceLevel::B)
     .build()
-    .translate(&db_of(sql))
-    .expect("translation should plan")
-    .outputs()
-    .expect("every clause translates")
+}
+
+fn outputs_of(sql: &str) -> Outputs {
+    gate_translator()
+        .translate(&db_of(sql))
+        .expect("translation should plan")
+        .outputs()
+        .expect("every clause translates")
 }
 
 fn condition_count(dsl: &str) -> usize {
@@ -85,15 +89,7 @@ fn gate_entries_are_loaded_once_per_table() {
 #[test]
 fn equivalent_spellings_of_a_gate_share_one_formula() {
     let set = "string_to_array(current_setting('app.bot_list', true), ',')";
-    let schema = |clause: &str| {
-        format!(
-            "CREATE TABLE docs (id TEXT PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_open ON docs FOR SELECT USING (true);
-CREATE POLICY docs_cap ON docs AS RESTRICTIVE FOR SELECT USING ({clause});
-"
-        )
-    };
+    let schema = gate_formula_schema;
     let plain = outputs_of(&schema(&format!(
         "'docs:read' = ANY({set}) OR '*' = ANY({set})"
     )))
@@ -113,14 +109,7 @@ CREATE POLICY docs_cap ON docs AS RESTRICTIVE FOR SELECT USING ({clause});
 /// Two tables guarding on the same comparison declare it once.
 #[test]
 fn identical_guards_on_two_tables_share_one_condition() {
-    let table = |name: &str| {
-        format!(
-            "CREATE TABLE {name} (id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);
-ALTER TABLE {name} ENABLE ROW LEVEL SECURITY;
-CREATE POLICY {name}_live ON {name} FOR SELECT USING (expires_at > now());
-"
-        )
-    };
+    let table = timed_table_schema;
     let dsl = outputs_of(&format!("{}{}", table("offers"), table("coupons"))).model();
     assert_eq!(condition_count(&dsl), 1, "{dsl}");
 }
@@ -258,18 +247,11 @@ fn request_children<'a>(
 /// the gate admits, so a subject of another type or a userset is refused rather than let in.
 #[test]
 fn a_request_gate_names_its_link_and_the_type_it_admits() {
-    let names = WellKnownTypes::new("principal", "team", "pg_role", "request_gate", "nobody")
-        .expect("the names are valid");
-    let outputs = TranslatorBuilder::new(deployment::caller_deployment_with([
-        deployment::delimited_set("app.bot_list", ","),
-    ]))
-    .with_min_confidence(ConfidenceLevel::B)
-    .with_well_known_types(names)
-    .build()
-    .translate(&db_of(&gated_tables(1)))
-    .expect("translation should plan")
-    .outputs()
-    .expect("every clause translates");
+    let outputs = named_gate_translator()
+        .translate(&db_of(&gated_tables(1)))
+        .expect("translation should plan")
+        .outputs()
+        .expect("every clause translates");
     let relations = outputs.translation().relations();
     let entry = |type_name: &str, relation: &str| {
         relations
@@ -351,6 +333,25 @@ CREATE POLICY paper_read ON papers FOR SELECT USING (
     )
 }
 
+fn gate_formula_schema(clause: &str) -> String {
+    format!(
+        "CREATE TABLE docs (id TEXT PRIMARY KEY);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_open ON docs FOR SELECT USING (true);
+CREATE POLICY docs_cap ON docs AS RESTRICTIVE FOR SELECT USING ({clause});
+"
+    )
+}
+
+fn timed_table_schema(name: &str) -> String {
+    format!(
+        "CREATE TABLE {name} (id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);
+ALTER TABLE {name} ENABLE ROW LEVEL SECURITY;
+CREATE POLICY {name}_live ON {name} FOR SELECT USING (expires_at > now());
+"
+    )
+}
+
 /// A residual reading a gated table beside the join table translates, and the grant carries
 /// the gate of each.
 #[test]
@@ -419,7 +420,35 @@ fn an_aliased_aggregate_residual_is_accepted_as_its_written_form() {
 /// so the translation grants none instead of recursing.
 #[test]
 fn a_residual_reading_the_table_its_gate_decides_grants_no_read() {
-    let sql = "
+    let sql = RECURSIVE_GATE_SCHEMA;
+    let dsl = recursive_gate_translator()
+        .translate(&db_of(sql))
+        .expect("translation should plan")
+        .outputs_accepting_gaps()
+        .model();
+    assert_eq!(
+        relation_definition(&dsl, "papers", "can_select").as_deref(),
+        Some("no_access"),
+        "{dsl}"
+    );
+}
+
+fn named_gate_translator() -> rls2fga::translator::Translator {
+    let names = WellKnownTypes::new("principal", "team", "pg_role", "request_gate", "nobody")
+        .expect("the names are valid");
+    TranslatorBuilder::new(deployment::caller_deployment_with([
+        deployment::delimited_set("app.bot_list", ","),
+    ]))
+    .with_min_confidence(ConfidenceLevel::B)
+    .with_well_known_types(names)
+    .build()
+}
+
+fn recursive_gate_translator() -> rls2fga::translator::Translator {
+    TranslatorBuilder::new(deployment::caller_deployment()).build()
+}
+
+const RECURSIVE_GATE_SCHEMA: &str = "
 CREATE TABLE papers (id UUID PRIMARY KEY);
 CREATE TABLE paper_shares (id UUID PRIMARY KEY, paper_id UUID REFERENCES papers(id), viewer TEXT);
 ALTER TABLE papers ENABLE ROW LEVEL SECURITY;
@@ -434,17 +463,72 @@ CREATE POLICY paper_cap ON papers AS RESTRICTIVE FOR SELECT USING (
     )
 );
 ";
-    let dsl = TranslatorBuilder::new(deployment::caller_deployment())
-        .build()
-        .translate(&db_of(sql))
-        .expect("translation should plan")
-        .outputs_accepting_gaps()
-        .model();
-    assert_eq!(
-        relation_definition(&dsl, "papers", "can_select").as_deref(),
-        Some("no_access"),
-        "{dsl}"
-    );
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
+    let set = "string_to_array(current_setting('app.bot_list', true), ',')";
+    let mut cases = Vec::new();
+    for (name, schema) in [
+        ("thirty_tables", gated_tables(30)),
+        ("two_tables", gated_tables(2)),
+        ("one_table", gated_tables(1)),
+        (
+            "plain_formula",
+            gate_formula_schema(&format!("'docs:read' = ANY({set}) OR '*' = ANY({set})")),
+        ),
+        (
+            "shuffled_formula",
+            gate_formula_schema(&format!(
+                "'*' = ANY({set}) OR ('docs:read' = ANY({set}) OR '*' = ANY({set}))"
+            )),
+        ),
+        (
+            "identical_guards",
+            format!(
+                "{}{}",
+                timed_table_schema("offers"),
+                timed_table_schema("coupons")
+            ),
+        ),
+        (
+            "constant_names",
+            docs_gated_on(&[("a_b", "c"), ("a", "b_c")]),
+        ),
+        (
+            "atom_names",
+            docs_gated_on(&[
+                ("upper", "ABCDEFghiJkLmnopqrst"),
+                ("lower", "AbCDEfghijkLmnoPqrst"),
+            ]),
+        ),
+        (
+            "residual",
+            gated_residual_schema("s.weight > (SELECT max(cutoff) FROM tiers)"),
+        ),
+    ] {
+        cases.push(crate::support::catalog::CatalogCase {
+            name: format!("request_gate/{name}"),
+            schema: format!("{}{schema}", deployment::ROLES),
+            translator: gate_translator(),
+            session_time_zone: None,
+        });
+    }
+    for (name, schema, translator) in [
+        ("named_types", gated_tables(1), named_gate_translator()),
+        (
+            "recursive",
+            RECURSIVE_GATE_SCHEMA.to_string(),
+            recursive_gate_translator(),
+        ),
+    ] {
+        cases.push(crate::support::catalog::CatalogCase {
+            name: format!("request_gate/{name}"),
+            schema: format!("{}{schema}", deployment::ROLES),
+            translator,
+            session_time_zone: None,
+        });
+    }
+    cases
 }
 
 /// `lower` of a declared value reaches the model as a value of its own, so the clause

@@ -6,10 +6,11 @@
 
 #![cfg(not(target_os = "windows"))]
 
-use rls2fga::translator::TranslatorBuilder;
+use rls2fga::translator::{Translator, TranslatorBuilder};
 use rls2fga::types::ConfidenceLevel;
 
 use crate::support;
+use crate::support::catalog::CatalogCase;
 
 const OWNERSHIP: &str = "
 CREATE TABLE users (id TEXT PRIMARY KEY);
@@ -23,6 +24,23 @@ CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = auth_current_user_
 const ACCESSOR_REGISTRY: &str =
     r#"{"auth_current_user_id": {"kind": "current_user_accessor", "returns": "text"}}"#;
 
+fn ownership_translator() -> Translator {
+    TranslatorBuilder::new(support::deployment::caller_deployment())
+        .with_min_confidence(ConfidenceLevel::B)
+        .with_registry_json(ACCESSOR_REGISTRY)
+        .expect("the registry parses")
+        .build()
+}
+
+pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
+    vec![CatalogCase {
+        name: "openfga_client/ownership".into(),
+        schema: format!("{}{OWNERSHIP}", support::deployment::ROLES),
+        translator: ownership_translator(),
+        session_time_zone: None,
+    }]
+}
+
 #[tokio::test]
 #[ignore = "requires Docker and an openfga/openfga container"]
 async fn a_written_model_is_the_model_the_server_answers_from() {
@@ -32,11 +50,7 @@ async fn a_written_model_is_the_model_the_server_answers_from() {
     let store_id = support::openfga::create_store(&mut service, "client-surface").await;
 
     let db = support::deployment::db(OWNERSHIP);
-    let model = TranslatorBuilder::new(support::deployment::caller_deployment())
-        .with_min_confidence(ConfidenceLevel::B)
-        .with_registry_json(ACCESSOR_REGISTRY)
-        .expect("the registry parses")
-        .build()
+    let model = ownership_translator()
         .translate(&db)
         .expect("translation should plan")
         .outputs_accepting_gaps()
@@ -103,11 +117,7 @@ async fn the_denial_cannot_be_lifted_by_writing_a_fact() {
     let grpc_port = container.get_host_port_ipv4(8081).await.unwrap();
 
     let db = support::deployment::db(OWNERSHIP);
-    let outputs = TranslatorBuilder::new(support::deployment::caller_deployment())
-        .with_min_confidence(ConfidenceLevel::B)
-        .with_registry_json(ACCESSOR_REGISTRY)
-        .expect("the registry parses")
-        .build()
+    let outputs = ownership_translator()
         .translate(&db)
         .expect("translation should plan")
         .outputs_accepting_gaps();
@@ -149,11 +159,7 @@ async fn the_reported_size_and_type_count_are_what_the_server_measures() {
     const TYPES: &str = "OPENFGA_MAX_TYPES_PER_AUTHORIZATION_MODEL";
 
     let db = support::deployment::db(OWNERSHIP);
-    let outputs = TranslatorBuilder::new(support::deployment::caller_deployment())
-        .with_min_confidence(ConfidenceLevel::B)
-        .with_registry_json(ACCESSOR_REGISTRY)
-        .expect("the registry parses")
-        .build()
+    let outputs = ownership_translator()
         .translate(&db)
         .expect("translation should plan")
         .outputs_accepting_gaps();

@@ -66,6 +66,7 @@ mod helper_walk_edge_tests;
 mod indirect_membership_tests;
 mod joined_inner_rule_tests;
 mod labelled_helper_tests;
+mod live_catalog_tests;
 mod membership_term_tests;
 mod model_equivalence_tests;
 mod money_literal_tests;

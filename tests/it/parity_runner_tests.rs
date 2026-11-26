@@ -155,6 +155,7 @@ async fn every_parity_case_agrees() {
             a_plain_and_a_gated_read_of_the_same_join_table_do_not_share_access,
             a_command_revoked_from_the_owner_is_denied,
             a_grant_to_a_quoted_public_reaches_every_role,
+            a_grant_to_a_named_public_is_scoped_to_that_role,
         ]
     ];
     let total = cases.len();
@@ -6525,4 +6526,39 @@ GRANT SELECT ON notes TO "public";
         support::parity::assert_postgres(&case, &run, subject, object, statement, allowed);
     }
     assert_agrees(&case, &run);
+}
+
+async fn a_grant_to_a_named_public_is_scoped_to_that_role(cluster: Arc<Cluster>) {
+    for role in ["PUBLIC", "Public", "pUbLiC"] {
+        let case = ParityCase::reading(
+            &format!("runner-named-public-{role}"),
+            &format!(
+                r#"
+CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY notes_all ON notes USING (true) WITH CHECK (true);
+GRANT SELECT ON notes TO "{role}";
+GRANT UPDATE (body) ON notes TO "{role}";
+"#
+            ),
+            &["INSERT INTO notes(id, body) VALUES ('n1', 'one')"],
+            vec![
+                Principal::as_role("reader", "reader"),
+                Principal::as_role("auditor", "auditor"),
+            ],
+        )
+        .after(&[&format!(
+            r#"CREATE ROLE "{role}" NOLOGIN;
+CREATE ROLE reader LOGIN;
+CREATE ROLE auditor LOGIN;
+GRANT "{role}" TO reader;"#
+        )])
+        .updating("notes", "body = 'changed'");
+        let run = support::parity::run(&cluster, &case).await;
+        for statement in [ActionStatement::Select, ActionStatement::Update] {
+            support::parity::assert_postgres(&case, &run, "reader", "notes:n1", statement, true);
+            support::parity::assert_postgres(&case, &run, "auditor", "notes:n1", statement, false);
+        }
+        assert_agrees(&case, &run);
+    }
 }

@@ -10,6 +10,8 @@ pub(crate) mod containers;
 #[cfg(not(target_os = "windows"))]
 pub(crate) mod fixture_bootstrap;
 
+pub(crate) mod catalog;
+
 pub(crate) mod deployment;
 pub(crate) mod exact_support;
 pub(crate) mod footgun;
@@ -21,7 +23,7 @@ use std::path::PathBuf;
 use rls2fga::classifier::function_registry::FunctionRegistry;
 use rls2fga::classifier::patterns::ClassifiedPolicy;
 use rls2fga::classifier::policy_classifier;
-use rls2fga::parser::sql_parser::{Deployment, ParserDB, SessionSetting};
+use rls2fga::parser::sql_parser::{Deployment, ParserDB};
 use rls2fga::types::{ColumnKind, RowCell, RowList, RowValues};
 
 /// The accessor registry the classification tests declare.
@@ -161,17 +163,6 @@ pub(crate) fn plan_at(
     .outputs_accepting_gaps()
 }
 
-/// The tuple SQL a classification plans at the lowest confidence bar.
-pub(crate) fn plan_tuples(
-    classified: Vec<ClassifiedPolicy>,
-    db: &ParserDB,
-    registry: &FunctionRegistry,
-) -> String {
-    rls2fga::generator::tuple_generator::format_tuples(
-        plan_at(classified, db, registry, rls2fga::types::ConfidenceLevel::D).tuple_queries(),
-    )
-}
-
 /// Text of a JSON scalar the way `PostgreSQL` renders it in `||` and `->>`.
 pub(crate) fn scalar_text(value: &serde_json::Value) -> Option<Cow<'_, str>> {
     match value {
@@ -298,22 +289,6 @@ pub(crate) fn classify_db_confirming(
     let (classified, registry) =
         policy_classifier::classify_policies_with_effective_registry(&db, &registry, deployment);
     (classified, db, registry)
-}
-
-/// Classify SQL for the suite's callers and `settings`, with no function registry.
-pub(crate) fn classify_sql_with_settings(
-    sql: &str,
-    settings: impl IntoIterator<Item = SessionSetting>,
-) -> (Vec<ClassifiedPolicy>, ParserDB, FunctionRegistry) {
-    classify_with(sql, None, &deployment::caller_deployment_with(settings))
-}
-
-/// Classify SQL with an empty function registry, for the common case where no registry
-/// metadata is needed.
-pub(crate) fn classify_sql_no_registry(
-    sql: &str,
-) -> (Vec<ClassifiedPolicy>, ParserDB, FunctionRegistry) {
-    classify_sql(sql, None)
 }
 
 pub(crate) fn try_load_fixture_classified(

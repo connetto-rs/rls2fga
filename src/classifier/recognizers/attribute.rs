@@ -485,7 +485,7 @@ pub fn attribute_literal_predicate(expr: &Expr) -> Option<AttributePredicate> {
     }
     if let Some((column, list)) = constant_in_list(expr) {
         let as_text = column_cast_to_text(column) || list_compares_as_text(expr, list);
-        return literal_list_predicate(column, list, as_text);
+        return literal_list_predicate(column, list, as_text, &array_literal_targets(expr)?);
     }
     let null_test = match expr {
         Expr::IsNull(operand) => Some((operand, AttributeTest::IsNull)),
@@ -578,6 +578,23 @@ fn list_compares_as_text(expr: &Expr, list: &[Expr]) -> bool {
     !typed
 }
 
+/// The explicit array casts applied to each literal element, outermost first.
+fn array_literal_targets(expr: &Expr) -> Option<Vec<&DataType>> {
+    let Expr::AnyOp { right, .. } = expr else {
+        return Some(Vec::new());
+    };
+    let mut targets = Vec::new();
+    let mut supported = true;
+    peel_noting_casts(right, |data_type| match data_type {
+        DataType::Array(
+            ast::ArrayElemTypeDef::SquareBracket(element, _)
+            | ast::ArrayElemTypeDef::Qualified(element, _),
+        ) => targets.push(element.as_ref()),
+        _ => supported = false,
+    });
+    supported.then_some(targets)
+}
+
 /// The list item a list of several values compares, without the `text` and unbounded
 /// `varchar` casts its column's type overrides.
 pub(super) fn listed_value(item: &Expr) -> &Expr {
@@ -595,11 +612,19 @@ fn literal_list_predicate(
     column: &Expr,
     list: &[Expr],
     as_text: bool,
+    targets: &[&DataType],
 ) -> Option<AttributePredicate> {
     let column = extract_column_name(column)?;
     let mut values = list
         .iter()
-        .map(|item| attribute_literal(item).map(|value| compared_as_text(value, as_text)))
+        .map(|item| {
+            let value = if targets.is_empty() {
+                attribute_literal(item)
+            } else {
+                folded_literal_with_targets(item, targets.to_vec())
+            }?;
+            Some(compared_as_text(value, as_text))
+        })
         .collect::<Option<Vec<_>>>()?;
     values.sort();
     values.dedup();
@@ -637,10 +662,13 @@ pub(crate) fn residual_predicate_reading(
     expr: &Expr,
     zoned: &[String],
     relations: Vec<TableId>,
+    sql: String,
 ) -> ResidualPredicate {
     let residual = ResidualPredicate {
+        sql,
+        guard: residual_guard(expr),
+        request: attribute_request_predicate(expr),
         relations,
-        ..residual_predicate(expr)
     };
     match local_literal_comparison(expr, zoned) {
         Some(Ok(request)) => ResidualPredicate {
@@ -942,15 +970,15 @@ pub(crate) fn temporal_literal_comparisons(expr: &Expr, columns: &TemporalColumn
     };
     let temporal_column =
         |column: &Expr| bare_column(column).is_some_and(|name| columns.kind(&name).is_some());
+    let temporal_value =
+        |value: &Expr| temporal_literal(value).is_some() || local_literal(value).is_some();
     match unparenthesize(expr) {
         Expr::Between {
             expr: column,
             negated: false,
             low,
             high,
-        } if temporal_column(column)
-            && (temporal_literal(low).is_some() || temporal_literal(high).is_some()) =>
-        {
+        } if temporal_column(column) && (temporal_value(low) || temporal_value(high)) => {
             Some(Expr::BinaryOp {
                 left: Box::new(compared(column, BinaryOperator::GtEq, low)),
                 op: BinaryOperator::And,
@@ -962,17 +990,14 @@ pub(crate) fn temporal_literal_comparisons(expr: &Expr, columns: &TemporalColumn
             target: InTarget::List(list),
             negated: false,
             ..
-        } if temporal_column(column)
-            && list.iter().any(|value| temporal_literal(value).is_some()) =>
-        {
-            list.iter()
-                .map(|value| compared(column, BinaryOperator::Eq, value))
-                .reduce(|left, right| Expr::BinaryOp {
-                    left: Box::new(left),
-                    op: BinaryOperator::Or,
-                    right: Box::new(right),
-                })
-        }
+        } if temporal_column(column) && list.iter().any(temporal_value) => list
+            .iter()
+            .map(|value| compared(column, BinaryOperator::Eq, value))
+            .reduce(|left, right| Expr::BinaryOp {
+                left: Box::new(left),
+                op: BinaryOperator::Or,
+                right: Box::new(right),
+            }),
         _ => None,
     }
 }
@@ -1160,8 +1185,9 @@ pub(crate) fn column_comparison<DB: DatabaseLike>(
         return None;
     };
     let operator = attribute_operator(op)?;
-    let left = bare_column(left)?;
-    let right = bare_column(right)?;
+    let mut converted = false;
+    let left = bare_column(peel_noting_casts(left, |_| converted = true))?;
+    let right = bare_column(peel_noting_casts(right, |_| converted = true))?;
     let (column, other, operator) = if left <= right {
         (left, right, operator)
     } else {
@@ -1194,6 +1220,11 @@ pub(crate) fn column_comparison<DB: DatabaseLike>(
             other_type: other_type.into_owned(),
         }));
     }
+    // A cast between columns of one type can still truncate or reinterpret, so only the
+    // conversion between two types is read through.
+    if converted {
+        return None;
+    }
     // The database default yields to any named collation, so only two named ones conflict.
     if let (Ok(ColumnCollation::Named(named)), Ok(ColumnCollation::Named(other_named))) =
         (column_declared.collation(db), other_declared.collation(db))
@@ -1217,8 +1248,9 @@ pub(crate) fn column_comparison<DB: DatabaseLike>(
 
 /// The comparison a boolean column of `table` tested bare spells, `column = TRUE`, or
 /// `column = FALSE` under `NOT`, which `PostgreSQL` evaluates alike on every row, a `NULL` one
-/// included. A domain over `boolean` is boolean. `None` for anything else, a column of another
-/// type included.
+/// included. A domain over `boolean` is boolean, and its comparison with a boolean, which
+/// `PostgreSQL` stores relabeled as `column::boolean = TRUE`, reads as `column = TRUE`. `None`
+/// for anything else, a column of another type included.
 pub(crate) fn boolean_column_comparison<DB: DatabaseLike>(
     expr: &Expr,
     table: &DB::Table,
@@ -1229,6 +1261,26 @@ pub(crate) fn boolean_column_comparison<DB: DatabaseLike>(
             op: UnaryOperator::Not,
             expr: operand,
         } => (operand.as_ref(), false),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => {
+            let (relabeled, literal) =
+                match (relabeled_to_boolean(left), relabeled_to_boolean(right)) {
+                    (Some(relabeled), None) => (relabeled, right),
+                    (None, Some(relabeled)) => (relabeled, left),
+                    _ => return None,
+                };
+            let Expr::Value(ValueWithSpan {
+                value: Value::Boolean(value),
+                ..
+            }) = unparenthesize(literal)
+            else {
+                return None;
+            };
+            (relabeled, *value)
+        }
         tested => (tested, true),
     };
     let column = bare_column(tested)?;
@@ -1247,6 +1299,18 @@ pub(crate) fn boolean_column_comparison<DB: DatabaseLike>(
         op: BinaryOperator::Eq,
         right: Box::new(Expr::Value(Value::Boolean(value).into())),
     })
+}
+
+/// The operand of a single cast to `boolean` around `expr`.
+fn relabeled_to_boolean(expr: &Expr) -> Option<&Expr> {
+    match unparenthesize(expr) {
+        Expr::Cast {
+            expr,
+            data_type: DataType::Bool | DataType::Boolean,
+            ..
+        } => Some(expr),
+        _ => None,
+    }
 }
 
 /// The type and printed value of a quoted literal cast once to `date`, `timestamp` or
@@ -1296,38 +1360,80 @@ fn bare_column(expr: &Expr) -> Option<ColumnName> {
     }
 }
 
-/// The local time a quoted literal cast once to `date` or `timestamp` names, a date as its
-/// midnight, or why it has none. `None` for any other literal, and for an infinity, which
-/// every zone converts alike.
+/// The finite local value before the terminal zone conversion the request evaluates.
 fn local_literal(
     expr: &Expr,
 ) -> Option<Result<sql_values::postgres::PgTimestamp, LocalLiteralRefusal>> {
-    use sql_values::postgres::{CastError, CastTarget, CastValue, PgTime, PgTimestamp};
-    let (text, data_type) = cast_once(expr)?;
+    use sql_values::postgres::{CastError, CastTarget, CastValue};
+    let expr = match unparenthesize(expr) {
+        Expr::Cast {
+            expr,
+            data_type,
+            format: None,
+            ..
+        } if matches!(cast_target(data_type), Some(CastTarget::TimestampTz(None))) => expr.as_ref(),
+        other => other,
+    };
+    let data_type = match unparenthesize(expr) {
+        Expr::Cast { data_type, .. } => data_type,
+        Expr::TypedString(typed) => &typed.data_type,
+        _ => return None,
+    };
     let target = cast_target(data_type)
         .filter(|target| matches!(target, CastTarget::Date | CastTarget::Timestamp(_)))?;
-    let read = || -> Result<Option<PgTimestamp>, CastError> {
-        Ok(
-            match sql_values::postgres::cast_literal(
-                sql_values::postgres::Literal::Quoted(text),
-                target,
-            )? {
+    local_literal_value(expr)?
+        .and_then(|value| {
+            Ok(match value {
                 CastValue::Date(date) if date.is_finite() => Some(
-                    PgTimestamp::new(date, PgTime::MIDNIGHT)
-                        .ok_or(CastError::DateOutOfRangeForTimestamp)?,
+                    date.to_timestamp()
+                        .map_err(|_| CastError::DateOutOfRangeForTimestamp)?,
                 ),
                 CastValue::Timestamp(local) if local.is_finite() => Some(local),
                 _ => None,
-            },
-        )
-    };
-    read()
+            })
+        })
         .map_err(|source| LocalLiteralRefusal::Unreadable {
-            text: text.to_string(),
+            text: cast_once(expr).map_or_else(|| expr.to_string(), |(text, _)| text.to_string()),
             pg_type: target.pg_type(),
             source,
         })
         .transpose()
+}
+
+/// Evaluates local temporal casts innermost first without resolving a session zone.
+fn local_literal_value(
+    expr: &Expr,
+) -> Option<Result<sql_values::postgres::CastValue, sql_values::postgres::CastError>> {
+    use sql_values::postgres::{cast_literal, cast_value, CastTarget, Literal};
+    let local_target = |data_type| {
+        cast_target(data_type)
+            .filter(|target| matches!(target, CastTarget::Date | CastTarget::Timestamp(_)))
+    };
+    match unparenthesize(expr) {
+        Expr::TypedString(typed) => Some(cast_literal(
+            Literal::Quoted(sql_string_value(&typed.value.value)?),
+            local_target(&typed.data_type)?,
+        )),
+        Expr::Cast {
+            expr,
+            data_type,
+            format: None,
+            ..
+        } => {
+            let target = local_target(data_type)?;
+            if let Expr::Value(value) = unparenthesize(expr) {
+                return Some(cast_literal(
+                    Literal::Quoted(sql_string_value(&value.value)?),
+                    target,
+                ));
+            }
+            match local_literal_value(expr)? {
+                Ok(value) => cast_value(value, target).transpose(),
+                Err(source) => Some(Err(source)),
+            }
+        }
+        _ => None,
+    }
 }
 
 fn string_literal_value(expr: &Expr) -> Option<&str> {
@@ -1439,7 +1545,11 @@ pub(super) fn attribute_literal(expr: &Expr) -> Option<AttributeLiteral> {
     let Expr::Value(value) = peeled else {
         return None;
     };
-    if casts.renaming(None).is_some() {
+    let renaming = match &value.value {
+        Value::SingleQuotedString(text) => casts.renaming_literal(text),
+        _ => casts.renaming(None),
+    };
+    if renaming.is_some() {
         return folded_literal(expr);
     }
     match &value.value {
@@ -1460,7 +1570,14 @@ pub(super) fn attribute_literal(expr: &Expr) -> Option<AttributeLiteral> {
 /// without the blank padding its cast to `text` drops. A last cast to `money` stays for the
 /// database, which reads it under `lc_monetary`.
 fn folded_literal(expr: &Expr) -> Option<AttributeLiteral> {
-    let mut targets = Vec::new();
+    folded_literal_with_targets(expr, Vec::new())
+}
+
+/// The literal after its own casts and the enclosing array's element casts.
+fn folded_literal_with_targets<'expression>(
+    expr: &'expression Expr,
+    mut targets: Vec<&'expression DataType>,
+) -> Option<AttributeLiteral> {
     let peeled = peel_noting_casts(expr, |data_type| targets.push(data_type));
     let Expr::Value(ValueWithSpan { value, .. }) = peeled else {
         return None;
@@ -1699,6 +1816,11 @@ pub fn is_attribute_check(expr: &Expr) -> Option<ColumnName> {
         negated: false,
         expr: col_expr,
         ..
+    }
+    | Expr::BinaryOp {
+        left: col_expr,
+        op: BinaryOperator::PGLikeMatch | BinaryOperator::PGILikeMatch,
+        ..
     } = expr
     {
         if let Some(col) = extract_column_name(col_expr) {
@@ -1879,7 +2001,13 @@ fn shifted_clock(expr: &Expr) -> Option<&Expr> {
 fn operand_renaming_cast(operand: &Expr) -> Option<(&Expr, String)> {
     let (casts, peeled) = CastChain::peeled(operand);
     if !is_clock_shaped(peeled) {
-        let cast = casts.renaming(None)?;
+        let cast = match peeled {
+            Expr::Value(ValueWithSpan {
+                value: Value::SingleQuotedString(text),
+                ..
+            }) => casts.renaming_literal(text),
+            _ => casts.renaming(None),
+        }?;
         return folded_literal(operand)
             .is_none()
             .then(|| (operand, cast.to_string()));

@@ -230,7 +230,7 @@ fn fixture_wrapped_membership_predicate_translates_without_alias_leak() {
     );
     let tuples_lower = tuples.to_ascii_lowercase();
     assert!(
-        tuples_lower.contains("lower(role) = 'admin'"),
+        tuples_lower.contains("lower(\"role\") = cast('admin' as text)"),
         "tuple SQL should preserve wrapped extra predicate, got:\n{tuples}"
     );
     assert!(

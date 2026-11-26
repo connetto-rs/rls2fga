@@ -12,6 +12,22 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_deadline ON docs FOR SELECT USING (expires_at < '2026-01-01 12:00');
 ";
 
+const ROME: &str = "Europe/Rome";
+const KIRITIMATI: &str = "Pacific/Kiritimati";
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
+    [Some(ROME), Some(KIRITIMATI), None]
+        .into_iter()
+        .map(|time_zone| crate::support::catalog::CatalogCase {
+            name: format!("session_time_zone/{time_zone:?}"),
+            schema: schema(),
+            translator: translator(ConfidenceLevel::B),
+            session_time_zone: time_zone.map(str::to_owned),
+        })
+        .collect()
+}
+
 /// The deadline policy after the roles the suite's deployment names.
 fn schema() -> String {
     format!("{ROLES}{DEADLINE}")
@@ -33,7 +49,7 @@ fn translated(db: &ParserDB) -> (String, Vec<TranslationNote>) {
 
 #[test]
 fn a_literal_without_an_offset_is_read_in_the_session_zone() {
-    let db = parse_schema_in_time_zone(&schema(), "Europe/Rome").expect("schema parses");
+    let db = parse_schema_in_time_zone(&schema(), ROME).expect("schema parses");
     let (sql, _) = translated(&db);
     assert!(
         sql.contains("'2026-01-01 11:00:00+00'"),
@@ -43,7 +59,7 @@ fn a_literal_without_an_offset_is_read_in_the_session_zone() {
 
 #[test]
 fn the_same_literal_in_another_zone_is_another_instant() {
-    let db = parse_schema_in_time_zone(&schema(), "Pacific/Kiritimati").expect("schema parses");
+    let db = parse_schema_in_time_zone(&schema(), KIRITIMATI).expect("schema parses");
     let (sql, _) = translated(&db);
     assert!(
         sql.contains("'2025-12-31 22:00:00+00'"),

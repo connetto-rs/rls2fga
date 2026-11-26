@@ -891,7 +891,7 @@ fn excluded_helper<DB: DatabaseLike>(
         .is_some_and(|guarded| declared_not_null(db, guarded, helper.column.as_str()))
     {
         return Err(NullableExclusion::Compared {
-            table: table.to_string(),
+            table: crate::parser::names::displayed_table(db, table),
             column: helper.column,
         }
         .into());
@@ -921,7 +921,7 @@ fn excluded_pairs<DB: DatabaseLike>(
     if let Some(at) = nullable {
         let (_, column) = pairs.columns.swap_remove(at);
         return Err(NullableExclusion::Compared {
-            table: table.to_string(),
+            table: crate::parser::names::displayed_table(db, table),
             column,
         }
         .into());

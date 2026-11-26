@@ -28,9 +28,8 @@ use rls2fga::json_row;
 use rls2fga::parser::sql_parser::SessionSetting;
 use rls2fga::types::{
     records_from_row, ActionAnswer, ActionRelations, ActionStatement, ColumnCommand, ColumnName,
-    ConfidenceLevel, NoteSeverity, Record, RecordDescription, RecordError, RequestAtom,
-    RequestComparison, RequestPredicate, RowDecision, RowNaming, RowVersion, TableId,
-    TranslationNote, ValueSource,
+    NoteSeverity, Record, RecordDescription, RecordError, RequestAtom, RequestComparison,
+    RequestPredicate, RowDecision, RowNaming, RowVersion, TableId, TranslationNote, ValueSource,
 };
 
 use super::openfga;
@@ -1694,7 +1693,9 @@ fn case_database(name: &str) -> String {
         .chars()
         .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
         .collect();
-    format!("case_{at}_{folded}")
+    let mut database = format!("case_{at}_{folded}");
+    database.truncate(63);
+    database
 }
 
 /// Drop a case's database and roles whether or not the case reached its assertions.
@@ -1795,8 +1796,10 @@ async fn run_in(
     doctor: impl FnOnce(Vec<ActionRelations>) -> Vec<ActionRelations>,
 ) -> Run {
     apply_case(conn, case);
-    let (planned, disclosed, deployment) = plan_case(case, expectation);
-    let sources = DeclaredSources::of(&deployment);
+    let (planned, disclosed, translator) = plan_case(case, expectation);
+    crate::live_catalog_tests::compare_catalog_outputs(conn, database, &translator, &planned)
+        .unwrap_or_else(|error| panic!("{} live catalog differential\n{error:#?}", case.name));
+    let sources = DeclaredSources::of(translator.deployment());
 
     let answers = doctor(planned.translation().action_relations().to_vec());
     let naming = planned.translation().row_naming().to_vec();
@@ -1864,13 +1867,17 @@ fn assert_recipes_agree(case: &ParityCase, observations: &[Mismatch]) {
 
 /// Put the case's schema and rows in the database it was given.
 fn apply_case(conn: &mut PgConnection, case: &ParityCase) {
+    let time_zone = case.session_time_zone.as_deref().unwrap_or("UTC");
+    conn.batch_execute(&format!("SET TIME ZONE '{time_zone}'"))
+        .unwrap_or_else(|error| panic!("{}: setting the zone {time_zone}: {error}", case.name));
+    conn.batch_execute(&format!(
+        "CREATE ROLE {} LOGIN NOINHERIT",
+        super::deployment::LOGIN_ROLE
+    ))
+    .unwrap_or_else(|error| panic!("{}: login role: {error}", case.name));
     for sql in &case.prelude {
         conn.batch_execute(sql)
             .unwrap_or_else(|error| panic!("{}: prelude {sql}: {error}", case.name));
-    }
-    if let Some(zone) = &case.session_time_zone {
-        conn.batch_execute(&format!("SET TIME ZONE '{zone}'"))
-            .unwrap_or_else(|error| panic!("{}: setting the zone {zone}: {error}", case.name));
     }
     if let Some(locale) = &case.monetary_locale {
         conn.batch_execute(&format!("SET lc_monetary = '{locale}'"))
@@ -1891,7 +1898,7 @@ fn plan_case(
 ) -> (
     rls2fga::translator::Outputs,
     Vec<Disclosure>,
-    rls2fga::parser::sql_parser::Deployment,
+    rls2fga::translator::Translator,
 ) {
     // The roles a case runs its callers as are created by its prelude and seed, and the
     // deployment resolves them in the schema it reads, so all three are read together.
@@ -1905,10 +1912,10 @@ fn plan_case(
             source.push_str(";\n");
         }
     }
-    let db = match &case.session_time_zone {
-        Some(zone) => rls2fga::parser::sql_parser::parse_schema_in_time_zone(&source, zone),
-        None => rls2fga::parser::sql_parser::parse_schema(&source),
-    }
+    let db = super::catalog::parse_in_creation_context(
+        &source,
+        case.session_time_zone.as_deref().unwrap_or("UTC"),
+    )
     .expect("schema should parse");
     let deployment = case.set_together.iter().fold(
         super::deployment::caller_deployment_acting_as(
@@ -1921,14 +1928,23 @@ fn plan_case(
                 .expect("the case declares every setting it sets together")
         },
     );
-    let (classified, db, registry) = super::classify_db_confirming(
-        db,
-        case.registry_json.as_deref(),
-        case.monetary_locale.as_deref(),
-        &case.attribute_columns,
-        &deployment,
-    );
-    let planned = super::plan_at(classified, &db, &registry, ConfidenceLevel::B);
+    let mut registry = rls2fga::classifier::function_registry::FunctionRegistry::new();
+    if let Some(json) = &case.registry_json {
+        registry.load_from_json(json).expect("case registry parses");
+    }
+    for (table, column) in &case.attribute_columns {
+        registry.register_attribute_column(table, column);
+    }
+    if let Some(locale) = &case.monetary_locale {
+        registry.declare_monetary_locale(locale);
+    }
+    let translator = rls2fga::translator::TranslatorBuilder::new(deployment)
+        .with_registry(registry)
+        .build();
+    let planned = translator
+        .translate(&db)
+        .expect("case translation plans")
+        .outputs_accepting_gaps();
     let disclosed: Vec<Disclosure> = planned
         .notes()
         .iter()
@@ -1936,7 +1952,7 @@ fn plan_case(
         .map(licence_of)
         .collect();
     hold_to_class(case, expectation, &disclosed);
-    (planned, disclosed, deployment)
+    (planned, disclosed, translator)
 }
 
 /// Whether `sql` is one anonymous `DO` block, which sets up the database and declares no

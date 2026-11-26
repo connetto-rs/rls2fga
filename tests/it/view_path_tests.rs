@@ -4,13 +4,14 @@
 
 use rls2fga::classifier::function_registry::FunctionRegistry;
 use rls2fga::parser::sql_parser::Deployment;
-use rls2fga::translator::{Translation, TranslatorBuilder};
+use rls2fga::translator::{Translation, Translator, TranslatorBuilder};
 use rls2fga::types::{
     ActionAnswer, ActionJudgement, ActionStatement, BelowThresholdCause, ColumnName,
     ConfidenceLevel, Holding, RowVersion, TableId, TranslationNote, TypeName, ViewPath,
 };
 
-use crate::support::deployment::{caller_deployment_acting_as, db, deployment};
+use crate::support::catalog::CatalogCase;
+use crate::support::deployment::{caller_deployment_acting_as, db, deployment, ROLES};
 
 /// Resources whose own `UPDATE` policy refuses every row, moved through a view its owner
 /// writes for the acting role. `VIEW` stands for the view's options and `WHERE` for its
@@ -47,7 +48,7 @@ fn translate(sql: &str) -> Translation {
     translate_for(sql, deployment([]))
 }
 
-fn translate_for(sql: &str, deployment: Deployment) -> Translation {
+fn translator(deployment: Deployment) -> Translator {
     let mut registry = FunctionRegistry::new();
     registry.register_attribute_column("resources", "parent_id");
     registry.register_attribute_column("resources", "archived");
@@ -55,8 +56,133 @@ fn translate_for(sql: &str, deployment: Deployment) -> Translation {
         .with_registry(registry)
         .with_min_confidence(ConfidenceLevel::A)
         .build()
+}
+
+fn translate_for(sql: &str, deployment: Deployment) -> Translation {
+    translator(deployment)
         .translate(&db(sql))
         .expect("translation should plan")
+}
+
+const FOREIGN_VIEW: &str = "CREATE SERVER remote FOREIGN DATA WRAPPER postgres_fdw;
+         CREATE FOREIGN TABLE remote_resources (id INTEGER, parent_id INTEGER) SERVER remote;
+         CREATE VIEW remote_moves AS SELECT id, parent_id FROM remote_resources;
+         ALTER VIEW remote_moves OWNER TO authz_writer;";
+
+fn variant_schema(variant: &str) -> String {
+    let checked = || moves("WITH (check_option = cascaded)", "parent_id > 0");
+    match variant {
+        "checked" => checked(),
+        "empty" => moves("WITH (check_option = cascaded)", "FALSE"),
+        "unchecked" => moves("", "parent_id > 0"),
+        "invoker" => moves("WITH (security_invoker = true)", "parent_id > 0"),
+        "rls_owner" => checked().replace("NOLOGIN BYPASSRLS", "NOLOGIN"),
+        "nested" => checked_moves_with(
+            "CREATE VIEW nested_moves AS SELECT id, parent_id FROM resource_moves;
+ALTER VIEW nested_moves OWNER TO authz_writer;
+REVOKE ALL ON nested_moves FROM app_user;
+GRANT UPDATE (parent_id) ON nested_moves TO app_user;",
+        ),
+        "qualified" => format!(
+            "CREATE SCHEMA moves;\n{}",
+            checked().replace(" resource_moves", " moves.resource_moves")
+        ),
+        "delete" => checked().replace(
+            "GRANT SELECT, UPDATE (parent_id) ON resource_moves",
+            "GRANT DELETE ON resources TO authz_writer;\nGRANT DELETE ON resource_moves",
+        ),
+        "no_view_grant" => checked().replace(
+            "GRANT SELECT, UPDATE (parent_id) ON resource_moves TO app_user;", "",
+        ),
+        "no_owner_grant" => checked().replace(
+            "GRANT SELECT, UPDATE (parent_id) ON resources TO authz_writer;", "",
+        ),
+        "all_columns" => checked()
+            .replace("SELECT id, parent_id FROM resources", "SELECT id, parent_id, archived FROM resources")
+            .replace("GRANT SELECT, UPDATE (parent_id) ON resources TO authz_writer;", "GRANT SELECT, UPDATE ON resources TO authz_writer;"),
+        "auditor" => format!(
+            "CREATE ROLE app_auditor NOLOGIN;\n\
+             GRANT app_auditor TO app_login WITH INHERIT FALSE, SET TRUE;\n{}", checked()
+        ),
+        "no_policies" => checked()
+            .replace("CREATE POLICY resources_select ON resources FOR SELECT TO app_user USING (TRUE);", "")
+            .replace("CREATE POLICY resources_update ON resources FOR UPDATE TO app_user\n  USING (FALSE) WITH CHECK (FALSE);", ""),
+        "both_paths" => checked()
+            .replace("GRANT SELECT, UPDATE (archived) ON resources TO app_user;", "GRANT SELECT, UPDATE (archived, parent_id) ON resources TO app_user;")
+            .replace("USING (FALSE) WITH CHECK (FALSE);", "USING (TRUE) WITH CHECK (archived = FALSE);"),
+        "materialized" => checked_moves_with(
+            "CREATE MATERIALIZED VIEW resource_list AS SELECT id FROM resources;",
+        ),
+        "aggregate" => checked_moves_with(
+            "CREATE VIEW resource_counts AS \
+               SELECT parent_id, count(*) AS children FROM resources GROUP BY parent_id;
+             ALTER VIEW resource_counts OWNER TO authz_writer;",
+        ),
+        "foreign" => format!(
+            "CREATE EXTENSION postgres_fdw;\n{}", checked_moves_with(FOREIGN_VIEW)
+        ),
+        "trigger" => checked_moves_with(
+            "CREATE FUNCTION move_resource() RETURNS trigger LANGUAGE plpgsql
+               AS $$ BEGIN RETURN NEW; END $$;
+             CREATE TRIGGER moves_instead INSTEAD OF UPDATE ON resource_moves
+               FOR EACH ROW EXECUTE FUNCTION move_resource();",
+        ),
+        "rule" => checked_moves_with(
+            "CREATE RULE moves_rule AS ON UPDATE TO resource_moves DO INSTEAD NOTHING;",
+        ),
+        "inherited" => checked_moves_with(
+            "CREATE TABLE archived_resources () INHERITS (resources);",
+        ),
+        "keyless" => checked().replace(
+            "id INTEGER PRIMARY KEY,\n  parent_id INTEGER REFERENCES resources (id),",
+            "id INTEGER NOT NULL,\n  parent_id INTEGER,",
+        ),
+        "below_threshold" => moves("WITH (check_option = cascaded)", "CAST(parent_id AS TEXT) ~ '^1'"),
+        _ => panic!("unknown view variant {variant}"),
+    }
+}
+
+fn variant_deployment(variant: &str) -> Deployment {
+    if variant == "auditor" {
+        caller_deployment_acting_as(&["app_user", "app_auditor"], [])
+    } else {
+        deployment([])
+    }
+}
+
+pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
+    [
+        "checked",
+        "empty",
+        "unchecked",
+        "invoker",
+        "rls_owner",
+        "nested",
+        "qualified",
+        "delete",
+        "no_view_grant",
+        "no_owner_grant",
+        "all_columns",
+        "auditor",
+        "no_policies",
+        "both_paths",
+        "materialized",
+        "aggregate",
+        "trigger",
+        "rule",
+        "inherited",
+        "keyless",
+        "below_threshold",
+        "foreign",
+    ]
+    .into_iter()
+    .map(|variant| CatalogCase {
+        name: format!("view_path/{variant}"),
+        schema: format!("{ROLES}{}", variant_schema(variant)),
+        translator: translator(variant_deployment(variant)),
+        session_time_zone: None,
+    })
+    .collect()
 }
 
 fn answer(translation: &Translation, statement: ActionStatement) -> ActionAnswer {
@@ -121,7 +247,7 @@ fn every_judgement(answer: &ActionAnswer) -> Vec<&ActionJudgement> {
 
 #[test]
 fn the_view_moves_rows_the_table_refuses_to_update() {
-    let translation = translate(&moves("WITH (check_option = cascaded)", "parent_id > 0"));
+    let translation = translate(&variant_schema("checked"));
     let update = answer(&translation, ActionStatement::Update);
     let ActionAnswer::ByColumn(columns) = &update else {
         panic!("the move is gated on the column the view grants, got {update:?}");
@@ -149,7 +275,7 @@ fn the_view_moves_rows_the_table_refuses_to_update() {
 
 #[test]
 fn a_view_admitting_no_row_moves_nothing() {
-    let translation = translate(&moves("WITH (check_option = cascaded)", "FALSE"));
+    let translation = translate(&variant_schema("empty"));
     assert_eq!(
         answer(&translation, ActionStatement::Update),
         ActionAnswer::Denied
@@ -159,16 +285,16 @@ fn a_view_admitting_no_row_moves_nothing() {
 #[test]
 fn the_three_views_translate_apart() {
     let model = |sql: &str| translate(sql).outputs_accepting_gaps().model();
-    let checked = model(&moves("WITH (check_option = cascaded)", "parent_id > 0"));
-    let admitting_none = model(&moves("WITH (check_option = cascaded)", "FALSE"));
-    let unchecked = model(&moves("", "parent_id > 0"));
+    let checked = model(&variant_schema("checked"));
+    let admitting_none = model(&variant_schema("empty"));
+    let unchecked = model(&variant_schema("unchecked"));
     assert_ne!(checked, admitting_none);
     assert_ne!(checked, unchecked);
 }
 
 #[test]
 fn a_view_running_with_its_readers_rights_opens_no_path() {
-    let translation = translate(&moves("WITH (security_invoker = true)", "parent_id > 0"));
+    let translation = translate(&variant_schema("invoker"));
     assert_eq!(
         answer(&translation, ActionStatement::Update),
         ActionAnswer::Denied
@@ -178,8 +304,7 @@ fn a_view_running_with_its_readers_rights_opens_no_path() {
 
 #[test]
 fn an_owner_the_table_policies_reach_is_refused() {
-    let sql = moves("WITH (check_option = cascaded)", "parent_id > 0")
-        .replace("NOLOGIN BYPASSRLS", "NOLOGIN");
+    let sql = variant_schema("rls_owner");
     let translation = translate(&sql);
     assert_eq!(refusals(&translation), ["public.resource_moves app_user"]);
     assert_eq!(
@@ -191,21 +316,14 @@ fn an_owner_the_table_policies_reach_is_refused() {
 
 #[test]
 fn a_view_over_a_view_is_refused() {
-    let sql = format!(
-        "{}
-CREATE VIEW nested_moves AS SELECT id, parent_id FROM resource_moves;
-ALTER VIEW nested_moves OWNER TO authz_writer;
-REVOKE ALL ON nested_moves FROM app_user;
-GRANT UPDATE (parent_id) ON nested_moves TO app_user;",
-        moves("WITH (check_option = cascaded)", "parent_id > 0")
-    );
+    let sql = variant_schema("nested");
     let translation = translate(&sql);
     assert_eq!(refusals(&translation), ["public.nested_moves app_user"]);
 }
 
 #[test]
 fn each_view_path_names_its_view_table_and_type() {
-    let translation = translate(&moves("WITH (check_option = cascaded)", "parent_id > 0"));
+    let translation = translate(&variant_schema("checked"));
     let path_type = TypeName::canonicalized("resource_moves");
     assert_eq!(
         translation.view_paths(),
@@ -226,11 +344,7 @@ fn each_view_path_names_its_view_table_and_type() {
 
 #[test]
 fn a_view_outside_public_is_named_with_its_schema() {
-    let sql = MOVES
-        .replace(" resource_moves", " moves.resource_moves")
-        .replace(" VIEW AS", " WITH (check_option = cascaded) AS")
-        .replace("WHERE;", "WHERE parent_id > 0;");
-    let translation = translate(&format!("CREATE SCHEMA moves;\n{sql}"));
+    let translation = translate(&variant_schema("qualified"));
     let views: Vec<String> = translation
         .view_paths()
         .iter()
@@ -241,10 +355,7 @@ fn a_view_outside_public_is_named_with_its_schema() {
 
 #[test]
 fn a_view_granting_only_delete_carries_only_delete() {
-    let sql = moves("WITH (check_option = cascaded)", "parent_id > 0").replace(
-        "GRANT SELECT, UPDATE (parent_id) ON resource_moves",
-        "GRANT DELETE ON resources TO authz_writer;\nGRANT DELETE ON resource_moves",
-    );
+    let sql = variant_schema("delete");
     let translation = translate(&sql);
     let held = translation
         .acting_privileges()
@@ -259,10 +370,7 @@ fn a_view_granting_only_delete_carries_only_delete() {
 
 #[test]
 fn a_view_no_acting_role_holds_opens_no_path() {
-    let sql = moves("WITH (check_option = cascaded)", "parent_id > 0").replace(
-        "GRANT SELECT, UPDATE (parent_id) ON resource_moves TO app_user;",
-        "",
-    );
+    let sql = variant_schema("no_view_grant");
     let translation = translate(&sql);
     assert_eq!(translation.view_paths(), []);
     assert_eq!(refusals(&translation), Vec::<String>::new());
@@ -270,10 +378,7 @@ fn a_view_no_acting_role_holds_opens_no_path() {
 
 #[test]
 fn an_owner_holding_nothing_on_the_table_opens_no_path() {
-    let sql = moves("WITH (check_option = cascaded)", "parent_id > 0").replace(
-        "GRANT SELECT, UPDATE (parent_id) ON resources TO authz_writer;",
-        "",
-    );
+    let sql = variant_schema("no_owner_grant");
     let translation = translate(&sql);
     assert_eq!(translation.view_paths(), []);
     assert_eq!(
@@ -284,15 +389,7 @@ fn an_owner_holding_nothing_on_the_table_opens_no_path() {
 
 #[test]
 fn a_view_reading_every_column_carries_the_whole_table_grant() {
-    let sql = moves("WITH (check_option = cascaded)", "parent_id > 0")
-        .replace(
-            "SELECT id, parent_id FROM resources",
-            "SELECT id, parent_id, archived FROM resources",
-        )
-        .replace(
-            "GRANT SELECT, UPDATE (parent_id) ON resources TO authz_writer;",
-            "GRANT SELECT, UPDATE ON resources TO authz_writer;",
-        );
+    let sql = variant_schema("all_columns");
     let translation = translate(&sql);
     let held = translation
         .acting_privileges()
@@ -308,15 +405,7 @@ fn a_view_reading_every_column_carries_the_whole_table_grant() {
 
 #[test]
 fn a_second_acting_role_without_the_view_holds_nothing_through_it() {
-    let sql = format!(
-        "CREATE ROLE app_auditor NOLOGIN;\n\
-         GRANT app_auditor TO app_login WITH INHERIT FALSE, SET TRUE;\n{}",
-        moves("WITH (check_option = cascaded)", "parent_id > 0")
-    );
-    let translation = translate_for(
-        &sql,
-        caller_deployment_acting_as(&["app_user", "app_auditor"], []),
-    );
+    let translation = translate_for(&variant_schema("auditor"), variant_deployment("auditor"));
     let held: Vec<&str> = translation
         .acting_privileges()
         .iter()
@@ -328,15 +417,7 @@ fn a_second_acting_role_without_the_view_holds_nothing_through_it() {
 
 #[test]
 fn a_table_without_policies_is_moved_through_the_view_alone() {
-    let sql = moves("WITH (check_option = cascaded)", "parent_id > 0")
-        .replace(
-            "CREATE POLICY resources_select ON resources FOR SELECT TO app_user USING (TRUE);",
-            "",
-        )
-        .replace(
-            "CREATE POLICY resources_update ON resources FOR UPDATE TO app_user\n  USING (FALSE) WITH CHECK (FALSE);",
-            "",
-        );
+    let sql = variant_schema("no_policies");
     let translation = translate(&sql);
     let update = answer(&translation, ActionStatement::Update);
     let ActionAnswer::ByColumn(columns) = &update else {
@@ -351,15 +432,7 @@ fn a_table_without_policies_is_moved_through_the_view_alone() {
 
 #[test]
 fn a_move_both_the_table_and_the_view_check_names_both_written_rows() {
-    let sql = moves("WITH (check_option = cascaded)", "parent_id > 0")
-        .replace(
-            "GRANT SELECT, UPDATE (archived) ON resources TO app_user;",
-            "GRANT SELECT, UPDATE (archived, parent_id) ON resources TO app_user;",
-        )
-        .replace(
-            "USING (FALSE) WITH CHECK (FALSE);",
-            "USING (TRUE) WITH CHECK (archived = FALSE);",
-        );
+    let sql = variant_schema("both_paths");
     let translation = translate(&sql);
     let update = answer(&translation, ActionStatement::Update);
     let ActionAnswer::AnyOf(paths) = &update else {
@@ -390,9 +463,7 @@ fn a_move_both_the_table_and_the_view_check_names_both_written_rows() {
 
 #[test]
 fn a_materialized_view_a_role_reads_is_refused() {
-    let translation = translate(&checked_moves_with(
-        "CREATE MATERIALIZED VIEW resource_list AS SELECT id FROM resources;",
-    ));
+    let translation = translate(&variant_schema("materialized"));
     assert_eq!(refusals(&translation), ["public.resource_list app_user"]);
     assert_eq!(
         refusal_messages(&translation),
@@ -406,11 +477,7 @@ fn a_materialized_view_a_role_reads_is_refused() {
 
 #[test]
 fn a_view_postgres_cannot_write_through_is_refused() {
-    let translation = translate(&checked_moves_with(
-        "CREATE VIEW resource_counts AS \
-           SELECT parent_id, count(*) AS children FROM resources GROUP BY parent_id;
-         ALTER VIEW resource_counts OWNER TO authz_writer;",
-    ));
+    let translation = translate(&variant_schema("aggregate"));
     assert_eq!(refusals(&translation), ["public.resource_counts app_user"]);
     assert!(
         refusal_messages(&translation)[0].contains("it is not automatically updatable"),
@@ -421,37 +488,28 @@ fn a_view_postgres_cannot_write_through_is_refused() {
 
 #[test]
 fn a_view_over_a_foreign_table_is_refused() {
-    let translation = translate(&checked_moves_with(
-        "CREATE SERVER remote FOREIGN DATA WRAPPER postgres_fdw;
-         CREATE FOREIGN TABLE remote_resources (id INTEGER, parent_id INTEGER) SERVER remote;
-         CREATE VIEW remote_moves AS SELECT id, parent_id FROM remote_resources;
-         ALTER VIEW remote_moves OWNER TO authz_writer;",
-    ));
-    assert_eq!(refusals(&translation), ["public.remote_moves app_user"]);
-    assert!(
-        refusal_messages(&translation)[0].contains("it reads a foreign table"),
-        "{:?}",
-        refusal_messages(&translation)
-    );
+    // The original input leaves `postgres_fdw` undeclared and remains parser-only.
+    for schema in [checked_moves_with(FOREIGN_VIEW), variant_schema("foreign")] {
+        let translation = translate(&schema);
+        assert_eq!(refusals(&translation), ["public.remote_moves app_user"]);
+        assert!(
+            refusal_messages(&translation)[0].contains("it reads a foreign table"),
+            "{:?}",
+            refusal_messages(&translation)
+        );
+    }
 }
 
 #[test]
 fn a_view_a_trigger_or_a_rule_writes_for_is_refused() {
-    let trigger = translate(&checked_moves_with(
-        "CREATE FUNCTION move_resource() RETURNS trigger LANGUAGE plpgsql
-           AS $$ BEGIN RETURN NEW; END $$;
-         CREATE TRIGGER moves_instead INSTEAD OF UPDATE ON resource_moves
-           FOR EACH ROW EXECUTE FUNCTION move_resource();",
-    ));
+    let trigger = translate(&variant_schema("trigger"));
     assert_eq!(refusals(&trigger), ["public.resource_moves app_user"]);
     assert!(
         refusal_messages(&trigger)[0].contains("trigger 'moves_instead' takes a write to it"),
         "{:?}",
         refusal_messages(&trigger)
     );
-    let rule = translate(&checked_moves_with(
-        "CREATE RULE moves_rule AS ON UPDATE TO resource_moves DO INSTEAD NOTHING;",
-    ));
+    let rule = translate(&variant_schema("rule"));
     assert_eq!(refusals(&rule), ["public.resource_moves app_user"]);
     assert!(
         refusal_messages(&rule)[0].contains("rule 'moves_rule' takes a write to it"),
@@ -462,9 +520,7 @@ fn a_view_a_trigger_or_a_rule_writes_for_is_refused() {
 
 #[test]
 fn a_view_over_a_table_others_inherit_from_is_refused() {
-    let translation = translate(&checked_moves_with(
-        "CREATE TABLE archived_resources () INHERITS (resources);",
-    ));
+    let translation = translate(&variant_schema("inherited"));
     assert_eq!(refusals(&translation), ["public.resource_moves app_user"]);
     assert!(
         refusal_messages(&translation)[0].contains("tables inherit from 'public.resources'"),
@@ -475,10 +531,7 @@ fn a_view_over_a_table_others_inherit_from_is_refused() {
 
 #[test]
 fn a_view_over_a_keyless_table_moves_nothing() {
-    let sql = moves("WITH (check_option = cascaded)", "parent_id > 0").replace(
-        "id INTEGER PRIMARY KEY,\n  parent_id INTEGER REFERENCES resources (id),",
-        "id INTEGER NOT NULL,\n  parent_id INTEGER,",
-    );
+    let sql = variant_schema("keyless");
     let translation = translate(&sql);
     assert!(
         every_judgement(&answer(&translation, ActionStatement::Update)).is_empty(),
@@ -488,10 +541,7 @@ fn a_view_over_a_keyless_table_moves_nothing() {
 
 #[test]
 fn a_view_condition_below_the_threshold_is_reported_and_moves_nothing() {
-    let translation = translate(&moves(
-        "WITH (check_option = cascaded)",
-        "CAST(parent_id AS TEXT) ~ '^1'",
-    ));
+    let translation = translate(&variant_schema("below_threshold"));
     let lost: Vec<(String, &[BelowThresholdCause])> = translation
         .notes()
         .iter()

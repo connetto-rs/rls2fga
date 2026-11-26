@@ -8,6 +8,8 @@
 //! the surface fails to build.
 
 use crate::support;
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+use crate::support::catalog::CatalogCase;
 
 use std::sync::Arc;
 
@@ -31,7 +33,7 @@ use rls2fga::generator::tuple_generator::format_tuples;
 use rls2fga::parser::sql_parser::{
     parse_schema, ColumnLike, DatabaseLike, ForeignKeyLike, ParserDB, PolicyLike, TableLike,
 };
-use rls2fga::translator::{Translation, TranslatorBuilder};
+use rls2fga::translator::{Translation, Translator, TranslatorBuilder};
 use rls2fga::types::RelationShapes;
 use rls2fga::types::{ConfidenceLevel, PolicyCommand, TranslationNote};
 
@@ -43,6 +45,55 @@ CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = auth_current_user_id());
 ";
+
+fn surface_translator(
+    deployment: rls2fga::parser::sql_parser::Deployment,
+    registry: FunctionRegistry,
+) -> Translator {
+    TranslatorBuilder::new(deployment)
+        .with_registry(registry)
+        .with_min_confidence(ConfidenceLevel::B)
+        .build()
+}
+
+fn edge_translator() -> Translator {
+    TranslatorBuilder::new(support::deployment::deployment([
+        support::deployment::caller("app.user_id"),
+    ]))
+    .build()
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
+    let mut registry = FunctionRegistry::new();
+    registry
+        .load_from_json(support::ACCESSOR_REGISTRY)
+        .expect("the registry parses");
+    let mut cases = vec![CatalogCase {
+        name: "generic_catalog/surface".into(),
+        schema: format!("{}{SCHEMA}", support::deployment::ROLES),
+        translator: surface_translator(support::deployment::caller_deployment(), registry),
+        session_time_zone: None,
+    }];
+    for (name, edge, roles) in [
+        ("parsed_edge", LinkEdge::Valid, ""),
+        ("rebuilt_edge", LinkEdge::Valid, support::deployment::ROLES),
+        (
+            "unique_target",
+            LinkEdge::NoTargetKey,
+            support::deployment::ROLES,
+        ),
+    ] {
+        cases.push(CatalogCase {
+            name: format!("generic_catalog/{name}"),
+            schema: format!("{roles}{}", edge_ddl(edge)),
+            translator: edge_translator(),
+            session_time_zone: None,
+        });
+    }
+    // Dangling keys, mismatched key widths and policies on absent tables are invalid DDL.
+    cases
+}
 
 /// What the generic pass produced, so the assertions can see it answered rather than
 /// compiled vacuously.
@@ -89,10 +140,7 @@ fn drive<DB: DatabaseLike>(db: &DB) -> Driven {
     let expr_pattern = classify_expr(&expr, db, &registry, "docs", PolicyCommand::Select).pattern;
 
     // The facade, then the plan built from answers somebody else classified.
-    let translator = TranslatorBuilder::new(deployment)
-        .with_registry(registry.clone())
-        .with_min_confidence(ConfidenceLevel::B)
-        .build();
+    let translator = surface_translator(deployment, registry.clone());
     assert_eq!(translator.classify(db).len(), classified.len());
     let (facade_classified, effective) = translator.classify_with_effective_registry(db);
     assert_eq!(facade_classified.len(), classified.len());
@@ -393,8 +441,7 @@ fn the_named_key(db: &ParserDB) -> &<ParserDB as DatabaseLike>::ForeignKey {
 
 /// The policy's USING classification under the caller the pattern names.
 fn classify_orders_read(db: &ParserDB) -> ClassifiedExpr {
-    let deployment = support::deployment::deployment([support::deployment::caller("app.user_id")]);
-    let translator = TranslatorBuilder::new(deployment).build();
+    let translator = edge_translator();
     let classified = translator.classify(db);
     assert_eq!(classified.len(), 1);
     classified[0]
@@ -435,15 +482,14 @@ fn assert_indirect_payload(classified: &ClassifiedExpr) {
     assert_eq!(indirect.memberships[0].user_column.as_str(), "member_id");
     assert_eq!(
         indirect.memberships[0].extra_predicates.sql(),
-        Some("role = 'read'".to_string())
+        Some("(\"role\" = CAST('read' AS TEXT))".to_string())
     );
     assert!(indirect.extra_predicates.is_empty());
 }
 
 /// The fail-closed answer each broken edge must earn, through both doors.
 fn assert_indirect_membership_refused(db: &ParserDB) {
-    let deployment = support::deployment::deployment([support::deployment::caller("app.user_id")]);
-    let translator = TranslatorBuilder::new(deployment).build();
+    let translator = edge_translator();
     let classified = translator.classify(db);
     assert_eq!(classified.len(), 1);
     let pattern = classified[0]
