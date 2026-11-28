@@ -1455,9 +1455,10 @@ pub(super) fn attribute_literal(expr: &Expr) -> Option<AttributeLiteral> {
 /// one `sql-values` does not compute or yields SQL `NULL`.
 ///
 /// A date or time result is not folded, since how it compares with a zoned column depends
-/// on the session's `TimeZone`, nor a `jsonb` one, which no attribute literal spells, and
-/// `char(n)` reads without the blank padding its cast to `text` drops. A last cast to
-/// `money` stays for the database, which reads it under `lc_monetary`.
+/// on the session's `TimeZone`, nor a `jsonb` or `interval` one, which no attribute literal
+/// spells, nor a `uuid` one, which [`cast_target`] never casts to, and `char(n)` reads
+/// without the blank padding its cast to `text` drops. A last cast to `money` stays for the
+/// database, which reads it under `lc_monetary`.
 fn folded_literal(expr: &Expr) -> Option<AttributeLiteral> {
     let mut targets = Vec::new();
     let peeled = peel_noting_casts(expr, |data_type| targets.push(data_type));
@@ -1500,7 +1501,9 @@ fn folded_literal(expr: &Expr) -> Option<AttributeLiteral> {
         | sql_values::postgres::CastValue::TimestampTz(_)
         | sql_values::postgres::CastValue::Time(_)
         | sql_values::postgres::CastValue::TimeTz(_)
-        | sql_values::postgres::CastValue::Jsonb(_) => None,
+        | sql_values::postgres::CastValue::Jsonb(_)
+        | sql_values::postgres::CastValue::Uuid(_)
+        | sql_values::postgres::CastValue::Interval(_) => None,
     }
 }
 

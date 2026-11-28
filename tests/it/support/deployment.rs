@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use rls2fga::parser::sql_parser::{
-    self, Deployment, JsonField, ParserDB, SessionSetting, SetPacking, SettingValue,
+    self, Deployment, JsonField, ParserDB, RowField, SessionSetting, SetPacking, SettingValue,
 };
 use rls2fga::translator::TranslatorBuilder;
 use sqlparser::ast::DataType;
@@ -148,6 +148,22 @@ pub(crate) fn delimited(separator: &str) -> SettingValue {
         element: DataType::Text,
         packing: SetPacking::Delimited(separator.to_string()),
     }
+}
+
+/// The setting `name` holding a set of rows, each holding a text field under each of
+/// `fields`.
+pub(crate) fn text_row_set(name: &str, fields: &[&str]) -> SessionSetting {
+    let fields = fields.iter().map(|field| RowField {
+        name: (*field).to_string(),
+        data_type: DataType::Text,
+    });
+    SessionSetting::value(
+        name,
+        SettingValue::RowSet {
+            fields: fields.collect(),
+        },
+    )
+    .expect("a custom setting name and distinct fields")
 }
 
 /// A set of text packed as a JSON array.
