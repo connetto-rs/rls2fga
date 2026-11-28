@@ -16,7 +16,7 @@ use rls2fga::types::{
 use sqlparser::ast::DataType;
 
 use crate::support::deployment::{
-    caller, delimited_set, deployment, principal, scalar, typed_caller, typed_scalar,
+    caller, delimited_set, deployment, principal, scalar, text_row_set, typed_caller, typed_scalar,
 };
 use crate::support::footgun::{db_of, relation_definition, relation_definitions};
 
@@ -1856,6 +1856,45 @@ fn request_values_the_gates_cannot_carry_are_refused() {
             other => panic!("`{using}` should be refused, got {other:?}"),
         }
     }
+}
+
+/// A grant arm comparing a row of its columns with each row of a set the request carries
+/// is refused naming the set, since a check carries no set of rows to compare them with.
+#[test]
+fn a_grant_arm_compared_with_a_set_of_rows_is_refused() {
+    let sql = "
+        CREATE ROLE authz_owner NOLOGIN BYPASSRLS;
+        CREATE SCHEMA authz;
+        GRANT USAGE ON SCHEMA authz TO authz_owner;
+        CREATE TABLE share_links (namespace_id TEXT NOT NULL, id TEXT PRIMARY KEY);
+        GRANT SELECT ON share_links TO authz_owner;
+        CREATE FUNCTION authz.presented_pairs() RETURNS SETOF TEXT
+        LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+          SELECT l.id FROM public.share_links l
+          WHERE (l.namespace_id, l.id) IN (SELECT * FROM
+            jsonb_to_recordset(NULLIF(current_setting('app.link_rows', true), '')::jsonb)
+            AS link(namespace_id text, id text))
+        $$;
+        ALTER FUNCTION authz.presented_pairs() OWNER TO authz_owner;
+        CREATE TABLE docs (id TEXT PRIMARY KEY, link_id TEXT NOT NULL REFERENCES share_links (id));
+        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY docs_by_link ON docs FOR SELECT
+          USING (link_id = ANY (ARRAY(SELECT authz.presented_pairs())));";
+    let translator = TranslatorBuilder::new(deployment([
+        caller("app.user_id"),
+        text_row_set("app.link_rows", &["namespace_id", "id"]),
+    ]))
+    .with_min_confidence(ConfidenceLevel::B)
+    .with_declared_helpers(["authz.presented_pairs"])
+    .build();
+    let refused = using_refusal(&translator, sql, "docs_by_link");
+    assert!(
+        refused.contains(
+            "declared helper 'authz.presented_pairs' compares columns namespace_id, id of \
+             'public.share_links' with each row of the set of rows 'app.link_rows'"
+        ),
+        "{refused}"
+    );
 }
 
 /// A helper reading rows with no identity, or a guarded table with none, loads no share

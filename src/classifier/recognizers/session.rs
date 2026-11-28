@@ -300,7 +300,10 @@ fn resolve_fallback_source(
         .filter(|source| source.is_scalar())?;
     let mut casts = outer.clone();
     casts.extend(value_casts.clone());
-    if casts.renaming(Some(&declared.canonical_type())).is_some() {
+    if casts
+        .renaming(declared.canonical_type().as_deref())
+        .is_some()
+    {
         return None;
     }
     Some(FallbackStep {
@@ -521,7 +524,7 @@ fn absence_test(expr: &Expr, registry: &FunctionRegistry) -> Option<ClassifiedEx
         _ => return None,
     };
     let (source, casts) = emptied_read_of(tested, registry, tells_presence)?;
-    if casts.renaming(Some(&source.canonical_type())).is_some() {
+    if casts.renaming(source.canonical_type().as_deref()).is_some() {
         return None;
     }
     Some(ClassifiedExpr {
@@ -578,7 +581,7 @@ fn absence_refusal(tested: &Expr, registry: &FunctionRegistry) -> Option<String>
             ))
         } else {
             casts
-                .renaming(Some(&source.canonical_type()))
+                .renaming(source.canonical_type().as_deref())
                 .map(|renamed| {
                     format!(
                         "Testing setting '{key}' for NULL through a cast to {renamed} raises \
@@ -687,7 +690,7 @@ pub(super) fn declared_scalar<'r>(
     registry: &'r FunctionRegistry,
 ) -> Option<(Cow<'r, DeclaredSource>, CastChain)> {
     declared_read(expr, registry)
-        .filter(|(source, casts)| casts.renaming(Some(&source.canonical_type())).is_none())
+        .filter(|(source, casts)| casts.renaming(source.canonical_type().as_deref()).is_none())
 }
 
 /// A source the caller's set comes from, named rather than resolved, so one reader
@@ -719,7 +722,7 @@ impl SetSource {
         unpacked
             && self
                 .casts
-                .renaming(Some(&declared.canonical_type()))
+                .renaming(declared.canonical_type().as_deref())
                 .is_none()
     }
 }
@@ -948,9 +951,11 @@ fn undeclared_set_reason(source: &SetSource, registry: &FunctionRegistry) -> Opt
         }
         Some(declared) if source.reads_as(declared) => return None,
         Some(declared) => format!(
-            "the deployment declares it as {} of {}",
+            "the deployment declares it as {}{}",
             declared.declared_as(),
-            declared.canonical_type()
+            declared
+                .canonical_type()
+                .map_or_else(String::new, |element| format!(" of {element}"))
         ),
     };
     Some(format!("{read} is {unpacking} and {declared}"))
@@ -992,7 +997,7 @@ fn lowered_read(expr: &Expr, registry: &FunctionRegistry) -> Option<(DeclaredSou
     let (casts, argument) = lowered_value(expr)?;
     let (source, inner) =
         bare_declared_read(argument, registry).or_else(|| nullif_read(argument, registry))?;
-    if inner.renaming(Some(&source.canonical_type())).is_some() {
+    if inner.renaming(source.canonical_type().as_deref()).is_some() {
         return None;
     }
     let lowered = registry
@@ -1249,7 +1254,7 @@ mod tests {
     use crate::classifier::function_registry::DeclaredSources;
     use crate::classifier::recognizers::is_current_user_expr;
     use crate::parser::expr::parse_expr_for_tests as parse_expr;
-    use crate::parser::sql_parser::{SessionSetting, SettingValue};
+    use crate::parser::sql_parser::{RowField, SessionSetting, SettingValue};
     use crate::test_support::{caller, delimited_set, deployment, json_field, registry, scalar};
     use sqlparser::ast::DataType;
 
@@ -1393,6 +1398,34 @@ mod tests {
             vec![
                 "current_setting('app.subjects') is expanded as a JSON array and the \
                  deployment declares it as a set joined by ',' of text"
+                    .to_string()
+            ]
+        );
+    }
+
+    /// A set of rows read as a set of values names no element the request sent, and the
+    /// diagnosis names the set of rows it is declared as.
+    #[test]
+    fn a_set_of_rows_is_no_set_of_values() {
+        let rows = SessionSetting::value(
+            "app.link_rows",
+            SettingValue::RowSet {
+                fields: vec![RowField {
+                    name: "id".to_string(),
+                    data_type: DataType::Text,
+                }],
+            },
+        )
+        .expect("a custom setting name and one field");
+        let registry = registry([rows]);
+        let split =
+            parse_expr("owner = ANY(string_to_array(current_setting('app.link_rows'), ','))");
+        assert!(recognize_session_attribute(&split, &registry).is_none());
+        assert_eq!(
+            undeclared_set_reads(&split, &registry),
+            vec![
+                "current_setting('app.link_rows') is split on ',' and the deployment declares \
+                 it as a set of rows"
                     .to_string()
             ]
         );

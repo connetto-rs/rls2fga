@@ -377,7 +377,7 @@ fn body_caller_read(expr: &Expr, sources: &DeclaredSources) -> Option<BodyCaller
         .filter(|source| !skips_empty || source.may_be_unset())?
         .canonical_type();
     Some(BodyCallerRead {
-        renaming: casts.renaming(Some(&declared)).map(str::to_string),
+        renaming: casts.renaming(declared.as_deref()).map(str::to_string),
         key,
     })
 }
@@ -601,7 +601,10 @@ pub(crate) fn body_setting_fallback(
                 .filter(|source| source.is_scalar())?;
             let mut casts = outer.clone();
             casts.extend(value_casts);
-            if casts.renaming(Some(&declared.canonical_type())).is_some() {
+            if casts
+                .renaming(declared.canonical_type().as_deref())
+                .is_some()
+            {
                 return None;
             }
             Some(SettingFallbackSource {

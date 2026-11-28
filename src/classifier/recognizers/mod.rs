@@ -1078,7 +1078,7 @@ fn caller_renaming_cast(
 ) -> Option<String> {
     let read = caller_read_of(expr, registry)?;
     let declared = caller_source(&read, registry)
-        .map(DeclaredSource::canonical_type)
+        .and_then(DeclaredSource::canonical_type)
         .or_else(|| accessor_return_type(read.root, registry).map(str::to_string));
     outer
         .renaming(declared.as_deref())

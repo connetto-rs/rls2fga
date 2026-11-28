@@ -161,7 +161,7 @@ fn request_read(node: &Expr, registry: &FunctionRegistry) -> Option<RequestRead>
         subject: format!("current_setting('{}')", source.setting_key()),
         declarable: Some(source.setting_key().to_string()),
         renaming: casts
-            .renaming(Some(&source.canonical_type()))
+            .renaming(source.canonical_type().as_deref())
             .map(str::to_string),
         casts,
     })

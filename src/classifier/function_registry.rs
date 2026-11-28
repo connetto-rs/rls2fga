@@ -131,13 +131,14 @@ impl DeclaredSource {
         }
     }
 
-    /// How a set's elements are packed, or `None` for a single value.
+    /// How a set's elements are packed, or `None` for a single value or a set of rows.
     pub(crate) fn packing(&self) -> Option<&SetPacking> {
         match &self.value {
             SettingValue::Set { packing, .. } => Some(packing),
-            SettingValue::Caller(_) | SettingValue::Principal { .. } | SettingValue::Scalar(_) => {
-                None
-            }
+            SettingValue::Caller(_)
+            | SettingValue::Principal { .. }
+            | SettingValue::Scalar(_)
+            | SettingValue::RowSet { .. } => None,
         }
     }
 
@@ -152,10 +153,10 @@ impl DeclaredSource {
 
     /// The type the value, or each element of a set, arrives canonical for, spelled as a
     /// cast names it. A cast to it renames nothing. A normalized value is the `text` its
-    /// function returns.
-    pub(crate) fn canonical_type(&self) -> String {
+    /// function returns, and a set of rows holds no one type, so it is `None`.
+    pub(crate) fn canonical_type(&self) -> Option<String> {
         if self.normalization.is_some() {
-            return "text".to_string();
+            return Some("text".to_string());
         }
         let data_type = match &self.value {
             SettingValue::Set { element, .. } => element,
@@ -165,8 +166,9 @@ impl DeclaredSource {
                 ..
             }
             | SettingValue::Scalar(data_type) => data_type,
+            SettingValue::RowSet { .. } => return None,
         };
-        cast_type_name(data_type)
+        Some(cast_type_name(data_type))
     }
 
     /// Whether a request may leave the setting unset, in which state `PostgreSQL` reads
@@ -189,6 +191,7 @@ impl DeclaredSource {
                 packing: SetPacking::JsonArray,
                 ..
             } => "a set packed as a JSON array".to_string(),
+            SettingValue::RowSet { .. } => "a set of rows".to_string(),
         }
     }
 }
@@ -864,7 +867,7 @@ impl FunctionRegistry {
             || read
                 .casts
                 .without_json_parse()
-                .renaming(whole.map(DeclaredSource::canonical_type).as_deref())
+                .renaming(whole.and_then(DeclaredSource::canonical_type).as_deref())
                 .is_some()
         {
             return None;
@@ -873,7 +876,10 @@ impl FunctionRegistry {
             None => None,
             Some((normalization, casts)) => {
                 let normalized = self.sources.normalized(whole?, normalization)?;
-                if casts.renaming(Some(&normalized.canonical_type())).is_some() {
+                if casts
+                    .renaming(normalized.canonical_type().as_deref())
+                    .is_some()
+                {
                     return None;
                 }
                 Some(normalization)
