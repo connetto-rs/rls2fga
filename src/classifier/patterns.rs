@@ -1627,8 +1627,8 @@ impl StoredClause {
 ///     with_check: None,
 ///     using_classification: None,
 ///     with_check_classification: None,
-///     using_filtered_at: None,
-///     with_check_filtered_at: None,
+///     using_dropped: Vec::new(),
+///     with_check_dropped: Vec::new(),
 /// };
 /// ```
 ///
@@ -1653,13 +1653,13 @@ pub struct ClassifiedPolicy {
     pub(crate) with_check: Option<StoredClause>,
     pub(crate) using_classification: Option<ClassifiedExpr>,
     pub(crate) with_check_classification: Option<ClassifiedExpr>,
-    /// Grade the `USING` classification held when `filter_policies_for_output` dropped it,
-    /// `None` when it survived or never existed. One field rather than a flag beside a
-    /// grade, so the two cannot disagree.
-    pub(crate) using_filtered_at: Option<ConfidenceLevel>,
-    /// Grade the `WITH CHECK` classification held when it was dropped. While this is set
-    /// the USING to WITH CHECK mirror must not be applied.
-    pub(crate) with_check_filtered_at: Option<ConfidenceLevel>,
+    /// What `filter_policies_for_output` dropped of the `USING` classification, the whole
+    /// clause or its weak arms, empty when nothing was dropped. The grade it was dropped at
+    /// is read off these, so the two cannot disagree.
+    pub(crate) using_dropped: Vec<ClassifiedExpr>,
+    /// What was dropped of the `WITH CHECK` classification. While this is non-empty the
+    /// USING to WITH CHECK mirror must not be applied.
+    pub(crate) with_check_dropped: Vec<ClassifiedExpr>,
     /// Targets the stored `USING` feeds, those a missing `WITH CHECK` leaves to it included.
     pub(crate) using_targets: Vec<PolicyTarget>,
     /// Targets the stored `WITH CHECK` feeds.
@@ -1696,8 +1696,8 @@ impl ClassifiedPolicy {
             with_check: StoredClause::of(analysis.clause(PolicyClause::WithCheck), table, db),
             using_classification: None,
             with_check_classification: None,
-            using_filtered_at: None,
-            with_check_filtered_at: None,
+            using_dropped: Vec::new(),
+            with_check_dropped: Vec::new(),
             using_targets: analysis.targets(PolicyClause::Using).collect(),
             with_check_targets: analysis.targets(PolicyClause::WithCheck).collect(),
             illegal_clause: analysis.invalid_clause(),
@@ -1779,12 +1779,12 @@ impl ClassifiedPolicy {
 
     /// Grade the `USING` classification held when the threshold dropped it.
     pub fn using_filtered_at(&self) -> Option<ConfidenceLevel> {
-        self.using_filtered_at
+        worst_confidence(&self.using_dropped)
     }
 
     /// Grade the `WITH CHECK` classification held when the threshold dropped it.
     pub fn with_check_filtered_at(&self) -> Option<ConfidenceLevel> {
-        self.with_check_filtered_at
+        worst_confidence(&self.with_check_dropped)
     }
 
     /// Iterate over all classified policy expressions (`USING` and `WITH CHECK`).
@@ -1822,7 +1822,7 @@ pub fn filter_policies_for_output(
 
             let (using_kept, using_dropped) =
                 apply_threshold(cp.using_classification.as_ref(), min_confidence, permissive);
-            filtered.using_filtered_at = worst_confidence(&using_dropped);
+            filtered.using_dropped = using_dropped;
             filtered.using_classification = using_kept;
 
             let (check_kept, check_dropped) = apply_threshold(
@@ -1830,13 +1830,13 @@ pub fn filter_policies_for_output(
                 min_confidence,
                 permissive,
             );
-            filtered.with_check_filtered_at = worst_confidence(&check_dropped);
+            filtered.with_check_dropped = check_dropped;
             filtered.with_check_classification = check_kept;
 
             if filtered.using_classification.is_some()
                 || filtered.with_check_classification.is_some()
-                || filtered.using_filtered_at.is_some()
-                || filtered.with_check_filtered_at.is_some()
+                || !filtered.using_dropped.is_empty()
+                || !filtered.with_check_dropped.is_empty()
                 || filtered.mode() == PolicyMode::Restrictive
                 || filtered.using_unreadable().is_some()
                 || filtered.with_check_unreadable().is_some()
@@ -1852,6 +1852,70 @@ pub fn filter_policies_for_output(
 /// Grade of the worst dropped expression, `None` when nothing dropped.
 fn worst_confidence(dropped: &[ClassifiedExpr]) -> Option<ConfidenceLevel> {
     dropped.iter().map(|expr| expr.confidence).min()
+}
+
+/// The reason of every part of `expr` nobody classified, in the order the clause writes
+/// them.
+pub(crate) fn refusals(expr: &ClassifiedExpr) -> Vec<&str> {
+    let mut reasons = Vec::new();
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        // Matched exhaustively so a new nesting variant fails to compile here rather than
+        // hide its refused parts. Children go on the stack last first, so they pop in order.
+        match &expr.pattern {
+            PatternClass::Unknown(UnclassifiedExpr { reason, .. }) => reasons.push(reason.as_str()),
+            PatternClass::P5ParentInheritance(ParentInheritance { inner_pattern, .. })
+            | PatternClass::P31ReferringRows(ReferringRows { inner_pattern, .. }) => {
+                pending.push(inner_pattern);
+            }
+            PatternClass::P7AbacAnd(AbacAnd {
+                relationship_part, ..
+            }) => pending.push(relationship_part),
+            PatternClass::ExpandedFunction(ExpandedFunction { inner, .. }) => pending.push(inner),
+            PatternClass::P8Composite(Composite { parts, .. }) => {
+                pending.extend(parts.iter().rev());
+            }
+            PatternClass::MembershipExclusion(MembershipExclusion { base, subtract }) => {
+                pending.extend(subtract.iter().rev().filter_map(|excluded| match excluded {
+                    ExcludedSet::Flag(flag) => Some(&**flag),
+                    ExcludedSet::Membership(_)
+                    | ExcludedSet::Helper(_)
+                    | ExcludedSet::Pairs(_)
+                    | ExcludedSet::Owner(_) => None,
+                }));
+                pending.extend(base.as_deref());
+            }
+            PatternClass::P1NumericThreshold(_)
+            | PatternClass::P2RoleNameInList(_)
+            | PatternClass::P3DirectOwnership(_)
+            | PatternClass::P4ExistsMembership(_)
+            | PatternClass::P6BooleanFlag(_)
+            | PatternClass::P9AttributeCondition(_)
+            | PatternClass::P10ConstantBool(_)
+            | PatternClass::P11ArrayMembership(_)
+            | PatternClass::P12JsonbFieldOwnership(_)
+            | PatternClass::P13UncorrelatedMembership(_)
+            | PatternClass::P14RowValueInCallerSet(_)
+            | PatternClass::P15RowValueEqualsCallerScalar(_)
+            | PatternClass::P16ConstantInCallerSet(_)
+            | PatternClass::P17CallerScalarEqualsConstant(_)
+            | PatternClass::P18MembershipInCallerSet(_)
+            | PatternClass::P19IndirectMembership(_)
+            | PatternClass::P20DeclaredHelper(_)
+            | PatternClass::P21CallerScalarUnequalsConstant(_)
+            | PatternClass::P22CallerScalarInConstantList(_)
+            | PatternClass::P23FallbackScalarEqualsConstant(_)
+            | PatternClass::P24FallbackScalarUnequalsConstant(_)
+            | PatternClass::P25FallbackScalarInConstantList(_)
+            | PatternClass::P26OwnerExpression(_)
+            | PatternClass::P27RequestValueInHelperSet(_)
+            | PatternClass::P28RequestValueAbsent(_)
+            | PatternClass::P29FlaggedRow(_)
+            | PatternClass::P30RowInHelperPairs(_)
+            | PatternClass::P32MembershipOnRequestValues(_) => {}
+        }
+    }
+    reasons
 }
 
 /// What survives the caller's bar, and the expressions that did not.
@@ -1940,6 +2004,62 @@ mod tests {
         let db = parse_schema(sql).expect("schema should parse");
         let policy = db.policies().next().expect("expected one policy");
         ClassifiedPolicy::from_policy(policy, &db).expect("the policy is in its database")
+    }
+
+    /// Every refused part is named, however deep a recognised pattern holds it.
+    #[test]
+    fn refusals_name_every_nested_refused_part_in_written_order() {
+        let refused = |reason: &str| ClassifiedExpr {
+            pattern: PatternClass::Unknown(UnclassifiedExpr {
+                sql_text: String::new(),
+                reason: reason.to_string(),
+            }),
+            confidence: ConfidenceLevel::D,
+        };
+        let graded = |pattern| ClassifiedExpr {
+            pattern,
+            confidence: ConfidenceLevel::D,
+        };
+        let table = || TableId::from_stored(None, "t".to_string());
+        let tree = graded(PatternClass::P8Composite(Composite {
+            op: BoolOp::And,
+            parts: vec![
+                graded(PatternClass::P7AbacAnd(AbacAnd {
+                    relationship_part: Box::new(refused("abac")),
+                    attribute_part: "status".to_string(),
+                })),
+                graded(PatternClass::ExpandedFunction(ExpandedFunction {
+                    function: "f".to_string(),
+                    reads_bypass_rls: false,
+                    presence_columns: Vec::new(),
+                    inner: Box::new(refused("body")),
+                })),
+                graded(PatternClass::P5ParentInheritance(ParentInheritance {
+                    parent_table: table(),
+                    fk_columns: Vec::new(),
+                    inner_pattern: Box::new(refused("parent")),
+                })),
+                graded(PatternClass::P31ReferringRows(ReferringRows {
+                    referring_table: table(),
+                    referring_columns: Vec::new(),
+                    inner_pattern: Box::new(refused("referring")),
+                })),
+                graded(PatternClass::MembershipExclusion(MembershipExclusion {
+                    base: Some(Box::new(refused("base"))),
+                    subtract: vec![
+                        ExcludedSet::Owner(DirectOwnership {
+                            column: ColumnName::from_stored("owner"),
+                        }),
+                        ExcludedSet::Flag(Box::new(refused("flag"))),
+                    ],
+                })),
+                graded(PatternClass::P10ConstantBool(ConstantBool { value: true })),
+            ],
+        }));
+        assert_eq!(
+            refusals(&tree),
+            ["abac", "body", "parent", "referring", "base", "flag"]
+        );
     }
 
     #[test]

@@ -1064,7 +1064,7 @@ fn confidence_filter_prevents_with_check_mirror_when_with_check_was_filtered() {
     let filtered = filter_policies_for_output(&[classified.clone()], ConfidenceLevel::A);
     let filtered_cp = filtered.first().expect("USING should survive at A");
     assert_eq!(
-        filtered_cp.with_check_filtered_at,
+        filtered_cp.with_check_filtered_at(),
         Some(ConfidenceLevel::B),
         "the filter records the grade the WITH CHECK was dropped at"
     );

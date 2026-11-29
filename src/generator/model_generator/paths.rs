@@ -113,16 +113,17 @@ impl<DB: DatabaseLike> PathBuild<'_, DB> {
             }
         }
         for cp in &planned.policies {
-            for (clause, confidence, targets) in clauses_lost_to_the_threshold(cp) {
-                mark_narrowed(plan, &targets);
+            for lost in clauses_lost_to_the_threshold(cp) {
+                mark_narrowed(plan, &lost.targets);
                 let note = TranslationNote::ClauseBelowThreshold {
                     table: path.view.clone(),
                     policy: cp.name().to_string(),
                     mode: cp.mode().to_string(),
-                    clause: clause.to_string(),
-                    confidence,
-                    commands: commands_fed_by(&targets),
-                    relations: narrowed_by(&targets).into_iter().collect(),
+                    clause: lost.clause.to_string(),
+                    confidence: lost.confidence,
+                    commands: commands_fed_by(&lost.targets),
+                    relations: narrowed_by(&lost.targets).into_iter().collect(),
+                    causes: lost.causes,
                 };
                 if !self.notes.contains(&note) {
                     self.notes.push(note);

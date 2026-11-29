@@ -1437,7 +1437,8 @@ pub(crate) fn build_plan_typing<DB: DatabaseLike>(
                 // PostgreSQL raises for a target whose reads loop for every acting role, so a
                 // clause lost there leaves nothing the model could have granted.
                 for cp in &table_policies {
-                    for (clause, confidence, mut targets) in clauses_lost_to_the_threshold(cp) {
+                    for lost in clauses_lost_to_the_threshold(cp) {
+                        let mut targets = lost.targets;
                         targets.retain(|target| recursive_everywhere.get(target) != Some(&true));
                         if targets.is_empty() {
                             continue;
@@ -1447,10 +1448,11 @@ pub(crate) fn build_plan_typing<DB: DatabaseLike>(
                             table: source_table.clone(),
                             policy: cp.name().to_string(),
                             mode: cp.mode().to_string(),
-                            clause: clause.to_string(),
-                            confidence,
+                            clause: lost.clause.to_string(),
+                            confidence: lost.confidence,
                             commands: commands_fed_by(&targets),
                             relations: narrowed_by(&targets).into_iter().collect(),
+                            causes: lost.causes,
                         };
                         if !notes.contains(&note) {
                             notes.push(note);

@@ -4,7 +4,7 @@
 //! What the report says, and which denial it attributes to whom.
 
 use rls2fga::types::ConfidenceLevel;
-use rls2fga::types::{NoteSeverity, TranslationNote};
+use rls2fga::types::{BelowThresholdCause, NoteSeverity, TranslationNote};
 
 use crate::support::footgun::{
     db_of, relation_definition, relation_denies, translation, translator, type_names,
@@ -717,6 +717,7 @@ CREATE POLICY docs_opaque ON docs FOR SELECT USING (opaque_gate(id));
         confidence,
         commands,
         relations,
+        causes,
     } = dropped[0]
     else {
         unreachable!("filtered above")
@@ -739,10 +740,66 @@ CREATE POLICY docs_opaque ON docs FOR SELECT USING (opaque_gate(id));
     );
     assert_eq!(commands, &["SELECT".to_string()]);
     assert_eq!(relations, &["can_select".to_string()]);
+    let [BelowThresholdCause::Refused(reason)] = causes.as_slice() else {
+        panic!("the plpgsql call is the one refused part: {causes:?}");
+    };
+    assert!(reason.contains("opaque_gate"), "{reason}");
+    assert!(
+        dropped[0]
+            .to_string()
+            .ends_with(&format!(". Refused: {reason}")),
+        "the sentence names the refusal: {}",
+        dropped[0]
+    );
     assert_eq!(
         dropped[0].severity(),
         NoteSeverity::BelowThreshold,
         "the caller's own threshold is not an unhandled expression"
+    );
+}
+
+/// A dropped clause names each refusal once, however many arms repeat it, and the pattern
+/// of an arm nothing refused.
+#[test]
+fn a_dropped_clause_names_each_refusal_once_and_low_graded_arms() {
+    let db = db_of(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID, owner_id TEXT, status TEXT);
+CREATE FUNCTION opaque_gate(UUID) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_mixed ON docs FOR SELECT USING (
+  opaque_gate(id)
+  OR opaque_gate(parent_id)
+  OR (owner_id = current_setting('app.user_id', true) AND status = 'published'));
+",
+    );
+    let outputs = translator(ConfidenceLevel::A)
+        .translate(&db)
+        .expect("translation should plan")
+        .outputs_accepting_gaps();
+
+    let causes: Vec<&BelowThresholdCause> = outputs
+        .notes()
+        .iter()
+        .filter_map(|note| match note {
+            TranslationNote::ClauseBelowThreshold { causes, .. } => Some(causes),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let [BelowThresholdCause::Refused(reason), BelowThresholdCause::Graded {
+        pattern,
+        confidence,
+    }] = causes.as_slice()
+    else {
+        panic!("one refused part and one low arm: {causes:?}");
+    };
+    assert!(reason.contains("opaque_gate"), "{reason}");
+    assert_eq!(
+        (pattern.as_str(), *confidence),
+        (
+            "P8 (And of 2 parts, graded B by P9 (status = 'published'))",
+            ConfidenceLevel::B
+        )
     );
 }
 

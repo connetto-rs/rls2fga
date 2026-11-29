@@ -184,6 +184,34 @@ fn unescape_part(s: &str) -> Result<String, TableIdParseError> {
     }
 }
 
+/// Why a clause graded below the caller's threshold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BelowThresholdCause {
+    /// A part of the clause nobody classified, with the classifier's reason.
+    Refused(String),
+    /// A dropped arm whose parts were all recognised, one of them at a grade below the
+    /// threshold.
+    Graded {
+        /// The arm's pattern, rendered as the report renders it.
+        pattern: String,
+        /// Grade the arm held.
+        confidence: ConfidenceLevel,
+    },
+}
+
+impl fmt::Display for BelowThresholdCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(reason) => write!(f, "Refused: {reason}"),
+            Self::Graded {
+                pattern,
+                confidence,
+            } => write!(f, "Graded {confidence} as {pattern}"),
+        }
+    }
+}
+
 /// How a note bears on what the model says compared with the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -346,6 +374,9 @@ pub enum TranslationNote {
         commands: Vec<String>,
         /// Action relations it directly diverged from the database.
         relations: Vec<RelationName>,
+        /// Why the clause graded below the threshold, one cause per refused part, or per
+        /// dropped arm holding no refused part.
+        causes: Vec<BelowThresholdCause>,
     },
     /// A policy names a command without the clause that command needs.
     PolicyClauseAbsent {
@@ -859,13 +890,19 @@ impl fmt::Display for TranslationNote {
                 confidence,
                 commands,
                 relations,
+                causes,
             } => write!(
                 f,
                 "The {clause} clause of {mode} policy '{policy}' on '{table}' classified at \
                  confidence {confidence}, below the threshold, so the model no longer answers \
-                 as the database does for {} through {}",
+                 as the database does for {} through {}{}",
                 commands.join(", "),
-                relations.join(", ")
+                relations.join(", "),
+                causes
+                    .iter()
+                    .map(|cause| format!(". {cause}"))
+                    .collect::<Vec<_>>()
+                    .concat()
             ),
             Self::PolicyClauseAbsent {
                 policy,

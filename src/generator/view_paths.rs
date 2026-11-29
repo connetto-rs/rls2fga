@@ -150,8 +150,8 @@ impl OwnerRightsView {
                 with_check_classification: Some(classify(&check)),
                 using: Some(StoredClause::Read(using.clone())),
                 with_check: Some(StoredClause::Read(check.clone())),
-                using_filtered_at: None,
-                with_check_filtered_at: None,
+                using_dropped: Vec::new(),
+                with_check_dropped: Vec::new(),
                 using_targets: vec![
                     PolicyTarget::Select,
                     PolicyTarget::UpdateUsing,

@@ -6,6 +6,9 @@
 //! collect, and fills what no policy covered with a denial.
 
 use super::*;
+use crate::classifier::patterns::refusals;
+use crate::output::report::format_pattern;
+use crate::types::BelowThresholdCause;
 use sql_traits::structs::{GatedCommand, PolicyClause, PolicyTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -49,21 +52,67 @@ pub(crate) fn with_check_targets(cp: &ClassifiedPolicy) -> impl Iterator<Item = 
         .map(ActionTarget::from)
 }
 
-/// Each clause the threshold dropped, the grade it held, and the targets it fed.
+/// A clause the threshold dropped.
+pub(crate) struct LostClause {
+    /// `USING` or `WITH CHECK`.
+    pub(crate) clause: &'static str,
+    /// Grade it held.
+    pub(crate) confidence: ConfidenceLevel,
+    /// Why it held that grade.
+    pub(crate) causes: Vec<BelowThresholdCause>,
+    /// Targets it fed.
+    pub(crate) targets: Vec<ActionTarget>,
+}
+
+/// Each clause the threshold dropped, the grade it held and why, and the targets it fed.
 ///
 /// The single source for both halves of the disclosure: what the note says and what
 /// the scar marks are the same targets, read once.
-pub(crate) fn clauses_lost_to_the_threshold(
-    cp: &ClassifiedPolicy,
-) -> Vec<(&'static str, ConfidenceLevel, Vec<ActionTarget>)> {
+pub(crate) fn clauses_lost_to_the_threshold(cp: &ClassifiedPolicy) -> Vec<LostClause> {
     let mut lost = Vec::new();
-    if let Some(confidence) = cp.using_filtered_at {
-        lost.push(("USING", confidence, using_targets(cp).collect()));
+    if let Some(confidence) = cp.using_filtered_at() {
+        lost.push(LostClause {
+            clause: "USING",
+            confidence,
+            causes: causes_of(&cp.using_dropped),
+            targets: using_targets(cp).collect(),
+        });
     }
-    if let Some(confidence) = cp.with_check_filtered_at {
-        lost.push(("WITH CHECK", confidence, with_check_targets(cp).collect()));
+    if let Some(confidence) = cp.with_check_filtered_at() {
+        lost.push(LostClause {
+            clause: "WITH CHECK",
+            confidence,
+            causes: causes_of(&cp.with_check_dropped),
+            targets: with_check_targets(cp).collect(),
+        });
     }
     lost
+}
+
+/// The reason of every part of the dropped arms nobody classified, and the pattern of each
+/// arm holding no such part, each named once.
+fn causes_of(dropped: &[ClassifiedExpr]) -> Vec<BelowThresholdCause> {
+    let mut causes = Vec::new();
+    for arm in dropped {
+        let refused = refusals(arm);
+        let arm_causes: Vec<BelowThresholdCause> = if refused.is_empty() {
+            vec![BelowThresholdCause::Graded {
+                pattern: format_pattern(&arm.pattern),
+                confidence: arm.confidence,
+            }]
+        } else {
+            refused
+                .into_iter()
+                .map(|reason| BelowThresholdCause::Refused(reason.to_string()))
+                .collect()
+        };
+        for cause in arm_causes {
+            if !causes.contains(&cause) {
+                causes.push(cause);
+            }
+        }
+    }
+    causes
 }
 
 /// Each clause whose literal the catalog cannot read, why, and the targets it feeds.
@@ -163,7 +212,7 @@ where
     let restrictive = cp.mode() == PolicyMode::Restrictive;
 
     let dropped_using = (restrictive
-        && (cp.using_filtered_at.is_some() || cp.using_unreadable().is_some()))
+        && (!cp.using_dropped.is_empty() || cp.using_unreadable().is_some()))
     .then(dropped_restrictive_expr);
     if let Some(using) = cp.using_classification.as_ref().or(dropped_using.as_ref()) {
         for target in using_targets(cp) {
@@ -173,7 +222,7 @@ where
 
     // A stored check, filtered or unreadable included, is never answered by the `USING`.
     let dropped_with_check = (restrictive
-        && (cp.with_check_filtered_at.is_some() || cp.with_check_unreadable().is_some()))
+        && (!cp.with_check_dropped.is_empty() || cp.with_check_unreadable().is_some()))
     .then(dropped_restrictive_expr);
     if let Some(with_check) = cp
         .with_check_classification
