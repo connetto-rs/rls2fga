@@ -2,11 +2,12 @@
 //! carries, every comparison holding on the arm's one row.
 
 use rls2fga::classifier::patterns::{PatternClass, UnclassifiedExpr};
+use rls2fga::parser::sql_parser::SessionSetting;
 use rls2fga::translator::{Translator, TranslatorBuilder};
 use rls2fga::types::{CallerGate, ConfidenceLevel, RequestComparison, RowDecision};
 use sqlparser::ast::DataType;
 
-use crate::support::deployment::{deployment, typed_caller, typed_scalar};
+use crate::support::deployment::{deployment, principal, typed_caller, typed_scalar};
 use crate::support::footgun::db_of;
 
 pub(crate) const INSTALLATION_PAIRS: &str = "
@@ -58,10 +59,16 @@ const PAIR_HELPERS: &[&str] = &["authz.capped_kinds", "authz.blocking_organizati
 
 /// The caller as text, and the installation the request acts through as two scalars.
 fn pair_translator() -> Translator {
+    installation_pair_translator(typed_scalar("app.installation_id", DataType::Text))
+}
+
+/// The caller as text, and the installation the request acts through as its namespace and
+/// `installation`, the installation's identity within it.
+fn installation_pair_translator(installation: SessionSetting) -> Translator {
     TranslatorBuilder::new(deployment([
         typed_caller("app.user_id", DataType::Text),
         typed_scalar("app.installation_namespace_id", DataType::Text),
-        typed_scalar("app.installation_id", DataType::Text),
+        installation,
     ]))
     .with_min_confidence(ConfidenceLevel::B)
     .with_declared_helpers(PAIR_HELPERS.iter().copied())
@@ -233,6 +240,31 @@ fn two_comparisons_of_one_column_carry_it_twice() {
     );
 }
 
+/// A principal compared beside another value the request carries reads as the scalar it
+/// is, every value matched on the arm's one row, so declaring the installation a principal
+/// adds only the type its checks name it as.
+#[test]
+fn a_principal_beside_a_request_value_reads_as_its_scalar() {
+    let model = |installation| {
+        installation_pair_translator(installation)
+            .translate(&db_of(INSTALLATION_PAIRS))
+            .expect("the schema should plan")
+            .outputs()
+            .expect("every clause should translate")
+            .model()
+            .clone()
+    };
+    let scalar = model(typed_scalar("app.installation_id", DataType::Text));
+    let principal = model(principal(
+        "app.installation_id",
+        "installation",
+        DataType::Text,
+    ));
+    let principal_type = "type installation\n  relations\n    define actor: [user]\n\n";
+    assert!(principal.contains(principal_type), "{principal}");
+    assert_eq!(principal.replacen(principal_type, "", 1), scalar);
+}
+
 /// A tuple names one subject, so an arm comparing the caller beside a value the request
 /// carries is refused rather than read as comparing either alone.
 #[test]
@@ -251,8 +283,8 @@ fn the_caller_beside_a_request_value_is_refused() {
         .expect("unblocked USING should classify")
         .clone();
     let reason = "declared helper 'authz.blocking_organizations' compares column 'principal_id' \
-                  of 'public.organization_blocks' with the caller or a principal the request \
-                  acts for beside another comparison with the request";
+                  of 'public.organization_blocks' with the caller beside another comparison \
+                  with the request";
     match using.pattern {
         PatternClass::Unknown(UnclassifiedExpr {
             reason: refused, ..
