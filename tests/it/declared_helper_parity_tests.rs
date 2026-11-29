@@ -24,8 +24,9 @@ use crate::labelled_helper_tests::SHARES;
 use crate::request_principal_tests::{principal_blocks, CALLER_OR_INSTALLATION};
 use crate::request_value_list_tests::INSTALLATION_PAIRS;
 use crate::row_cap_tests::{
-    blocked_caps, nested_caps, pair_walk, scoped_nested_caps, ADMINISTERED_TEAMS, FOUNDED_PAIRS,
-    INSTALLATION_CAPS, PAIR_WALK, PERSONAL_RESOURCES, POLICY_CAPS,
+    blocked_administered_teams, blocked_caps, nested_caps, pair_walk, scoped_nested_caps,
+    ADMINISTERED_TEAMS, FOUNDED_PAIRS, INSTALLATION_CAPS, PAIR_WALK, PERSONAL_RESOURCES,
+    POLICY_CAPS,
 };
 use crate::support;
 use crate::support::parity::{
@@ -3931,6 +3932,102 @@ async fn a_joined_arm_returning_pairs_agrees_with_postgres() {
             }
         }
         assert_agrees(&case, &run);
+    }
+}
+
+/// `OPERATOR`, active in organizations A and B, administers team 1 of A and team 2 of B,
+/// and A blocks it. `MEMBER`, active in A and deactivated in B, administers both teams,
+/// and nothing blocks it. The arm joins the memberships where `joined`.
+fn blocked_administered_teams_case(joined: bool, loading_from_rows: bool) -> ParityCase {
+    let team = |local: u8| format!("00000000-0000-0000-0000-0000000000e{local}");
+    let mut case = ParityCase::reading(
+        &format!(
+            "declared-helper-blocked-administered-teams{}{}",
+            if joined { "-joined" } else { "" },
+            if loading_from_rows { "-rows" } else { "" }
+        ),
+        &blocked_administered_teams(joined),
+        &[
+            &format!(
+                "INSERT INTO organizations VALUES ('{a}', '{a}'), ('{b}', '{a}');
+                 INSERT INTO memberships VALUES
+                   ('{a}', '{a}', '{users}', '{OPERATOR}', 'active'),
+                   ('{b}', '{a}', '{users}', '{OPERATOR}', 'active'),
+                   ('{a}', '{a}', '{users}', '{MEMBER}', 'active'),
+                   ('{b}', '{a}', '{users}', '{MEMBER}', 'deactivated');
+                 INSERT INTO organization_blocks VALUES ('{a}', '{a}', '{OPERATOR}');
+                 INSERT INTO teams VALUES
+                   ('{b}', '{team1}', '{a}', '{a}'), ('{b}', '{team2}', '{b}', '{a}');
+                 INSERT INTO team_members VALUES
+                   ('{b}', '{team1}', '{a}', '{a}', '{users}', '{OPERATOR}', 'admin'),
+                   ('{b}', '{team2}', '{b}', '{a}', '{users}', '{OPERATOR}', 'admin'),
+                   ('{b}', '{team1}', '{a}', '{a}', '{users}', '{MEMBER}', 'admin'),
+                   ('{b}', '{team2}', '{b}', '{a}', '{users}', '{MEMBER}', 'admin');
+                 INSERT INTO team_notes VALUES
+                   ('{note1}', '{b}', '{team1}'),
+                   ('{note2}', '{b}', '{team2}')",
+                a = FOUNDED_NAMESPACE,
+                b = OTHER_NAMESPACE,
+                users = ADMINISTERED_USER_NAMESPACE,
+                team1 = team(1),
+                team2 = team(2),
+                note1 = team_admin_note(1),
+                note2 = team_admin_note(2),
+            ),
+            "CREATE ROLE app_reader LOGIN;
+             GRANT SELECT ON team_notes TO app_reader;
+             GRANT USAGE ON SCHEMA authz TO app_reader;
+             REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM PUBLIC;
+             GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app_reader",
+        ],
+        vec![
+            calling("operator", OPERATOR, None),
+            calling("member", MEMBER, None),
+            Principal::as_role("anonymous", "app_reader"),
+        ],
+    )
+    .with_settings([support::deployment::typed_caller(
+        "app.user_id",
+        DataType::Uuid,
+    )])
+    .with_registry(
+        r#"{
+            "authz.administered_teams": { "kind": "declared_helper" },
+            "authz.blocking_organizations": { "kind": "declared_helper" }
+        }"#,
+    );
+    case.loading_from_rows = loading_from_rows;
+    case
+}
+
+/// An admin blocked by a team's organization reads none of its notes, while the joined
+/// membership, where the arm joins it, still has to be active.
+#[tokio::test]
+#[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
+async fn an_arm_returning_pairs_outside_a_set_on_other_columns_agrees_with_postgres() {
+    let cluster = Cluster::start().await;
+    for joined in [false, true] {
+        for loading_from_rows in [false, true] {
+            let case = blocked_administered_teams_case(joined, loading_from_rows);
+            let run = support::parity::run_before(&cluster, &case, Duration::from_secs(180)).await;
+            for (subject, visible) in [
+                ("operator", [false, true]),
+                ("member", [true, !joined]),
+                ("anonymous", [false, false]),
+            ] {
+                for (local, allowed) in (1..=2).zip(visible) {
+                    assert_postgres(
+                        &case,
+                        &run,
+                        subject,
+                        &format!("team_notes:{}", team_admin_note(local)),
+                        ActionStatement::Select,
+                        allowed,
+                    );
+                }
+            }
+            assert_agrees(&case, &run);
+        }
     }
 }
 
