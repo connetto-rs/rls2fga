@@ -199,7 +199,8 @@ fn membership<DB: DatabaseLike>(
         .map(|lookup| {
             let (gates, kept): (Vec<&Expr>, Vec<&Expr>) = lookup
                 .filter
-                .map_or_default(|filter| split(filter, BinaryOperator::And))
+                .map(|filter| split(filter, BinaryOperator::And))
+                .unwrap_or_default()
                 .into_iter()
                 .partition(|conjunct| !lookup.reads_row(conjunct, db));
             let mut select = lookup.select.clone();
