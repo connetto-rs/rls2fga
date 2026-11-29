@@ -204,19 +204,19 @@ pub(crate) enum HelperRefusal {
         /// The principal's type, as the deployment declares it.
         kind: String,
     },
-    /// An arm compares the caller or another principal the request acts for beside another
-    /// comparison with the request, which the tuple naming that subject cannot state.
+    /// An arm compares the caller beside another comparison with the request, which the
+    /// tuple naming the caller cannot state.
     #[error(
         "declared helper '{function}' compares column '{column}' of '{table}' with the \
-         caller or a principal the request acts for beside another comparison with the \
-         request, which no tuple naming that subject also states"
+         caller beside another comparison with the request, which no tuple naming the \
+         caller also states"
     )]
-    SubjectBesideRequestValues {
+    CallerBesideRequestValues {
         /// The helper.
         function: String,
         /// The grant table.
         table: String,
-        /// The column compared with the caller or the principal.
+        /// The column compared with the caller.
         column: String,
     },
     /// An arm compares a row of its columns with each row of a set the request carries,
@@ -2387,8 +2387,10 @@ fn helper_grant<DB: DatabaseLike>(
 /// meets, a caller or another principal the request acts for compared alone, or values
 /// and sets the request carries, any number of them.
 ///
-/// A tuple names one subject, so the caller or a principal compared beside another
-/// comparison is refused, and so is a set of rows, which no check carries.
+/// A principal compared beside another comparison is the value the request carries for
+/// it, matched on the arm's one row with the others. A tuple names one subject, so the
+/// caller compared beside another comparison is refused, and so is a set of rows, which
+/// no check carries.
 fn request_grantee<DB: DatabaseLike>(
     function: &str,
     table: &DB::Table,
@@ -2427,9 +2429,11 @@ fn request_grantee<DB: DatabaseLike>(
                 value @ SettingValue::Set { .. } => {
                     DeclaredSource::whole(compared.setting(), value.clone())
                 }
-                SettingValue::Scalar(_) => compared_scalar(function, compared, registry)?,
-                SettingValue::Principal { .. } | SettingValue::Caller(_) => {
-                    return Err(HelperRefusal::SubjectBesideRequestValues {
+                SettingValue::Scalar(_) | SettingValue::Principal { .. } => {
+                    compared_scalar(function, compared, registry)?
+                }
+                SettingValue::Caller(_) => {
+                    return Err(HelperRefusal::CallerBesideRequestValues {
                         function: function.to_string(),
                         table: table_identity(table).to_string(),
                         column: sole_column(function, table, compared)?
