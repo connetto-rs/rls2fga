@@ -471,28 +471,91 @@ fn a_membership_kept_outside_a_declared_helper_set_reads_as_a_request_value_memb
     }
 }
 
+/// The relation definitions of the installation share type in the model `sql` translates
+/// to under the blocks helpers.
+fn share_definitions(sql: &str) -> Vec<String> {
+    let model = blocks_translator(installation_pair())
+        .translate(&db(sql))
+        .expect("translation should plan")
+        .outputs_accepting_gaps()
+        .model();
+    let (_, share) = model
+        .split_once("type app_installations_share\n")
+        .expect("the model declares the share type");
+    share
+        .lines()
+        .take_while(|line| !line.starts_with("type "))
+        .filter(|line| line.trim().starts_with("define "))
+        .map(str::to_string)
+        .collect()
+}
+
 /// The share gate admits only the rows outside each helper's set, read through the
 /// columns the exclusion compares.
 #[test]
 fn a_membership_kept_outside_both_sets_subtracts_each_from_its_shares() {
-    let sql = owned_outside(&format!("{OUTSIDE_NAMESPACES} AND {OUTSIDE_INSTALLATIONS}"));
-    let outputs = blocks_translator(installation_pair())
-        .translate(&db(&sql))
-        .expect("translation should plan")
-        .outputs_accepting_gaps();
-    let model = outputs.model();
-    let (_, share) = model
-        .split_once("type app_installations_share\n")
-        .expect("the model declares the share type");
-    let gated = share
-        .lines()
-        .take_while(|line| !line.starts_with("type "))
-        .find(|line| line.contains(" but not "))
-        .unwrap_or_else(|| panic!("no share gate subtracts a set\n{model}"));
+    let definitions = share_definitions(&owned_outside(&format!(
+        "{OUTSIDE_NAMESPACES} AND {OUTSIDE_INSTALLATIONS}"
+    )));
     assert!(
-        gated.contains("blocked_namespaces from") && gated.contains("blocked_installations from"),
-        "{model}"
+        definitions.iter().any(|line| line.contains(" but not ")
+            && line.contains("blocked_namespaces from")
+            && line.contains("blocked_installations from")),
+        "{definitions:#?}"
     );
+}
+
+/// `NOT (x IN (<no row>))` holds for every row, so a set whose call returns no row, here a
+/// reason the `CHECK` never admits, takes nothing away from the shares.
+#[test]
+fn a_membership_kept_outside_sets_returning_no_row_keeps_every_share() {
+    let reasoned = owned_outside(&format!(
+        "{} AND {}",
+        OUTSIDE_NAMESPACES.replace("blocked_namespaces()", "blocked_namespaces('ban')"),
+        OUTSIDE_INSTALLATIONS.replace("blocked_installations()", "blocked_installations('ban')"),
+    ))
+    .replace(
+        "namespace_id UUID PRIMARY KEY REFERENCES namespaces (id));",
+        "namespace_id UUID PRIMARY KEY REFERENCES namespaces (id),\n  \
+         reason TEXT NOT NULL CHECK (reason IN ('spam')));",
+    )
+    .replace(
+        "  PRIMARY KEY (namespace_id, id),\n  FOREIGN KEY (namespace_id, id) REFERENCES",
+        "  reason TEXT NOT NULL CHECK (reason IN ('spam')),\n  PRIMARY KEY (namespace_id, id),\n  \
+         FOREIGN KEY (namespace_id, id) REFERENCES",
+    )
+    .replace(
+        "blocked_namespaces() RETURNS",
+        "blocked_namespaces(r TEXT) RETURNS",
+    )
+    .replace(
+        "blocked_installations() RETURNS",
+        "blocked_installations(r TEXT) RETURNS",
+    )
+    .replace(
+        "public.namespace_blocks b\n",
+        "public.namespace_blocks b WHERE b.reason = r\n",
+    )
+    .replace(
+        "public.installation_blocks b\n",
+        "public.installation_blocks b WHERE b.reason = r\n",
+    )
+    .replace(
+        "FUNCTION authz.blocked_namespaces() OWNER",
+        "FUNCTION authz.blocked_namespaces(TEXT) OWNER",
+    )
+    .replace(
+        "FUNCTION authz.blocked_installations() OWNER",
+        "FUNCTION authz.blocked_installations(TEXT) OWNER",
+    );
+    let unexcluded = blocked_schema(
+        &owned_namespace(),
+        "pg_catalog, pg_temp",
+        "namespace_id = (SELECT authz.caller_namespace())",
+    );
+    let definitions = share_definitions(&unexcluded);
+    assert_ne!(definitions, Vec::<String>::new());
+    assert_eq!(share_definitions(&reasoned), definitions);
 }
 
 /// The report names each set the membership row stays outside.
@@ -501,7 +564,9 @@ fn the_report_names_the_set_a_request_value_membership_stays_outside() {
     let sql = blocked_schema(
         "SELECT NULL::uuid",
         "pg_catalog, pg_temp",
-        &format!("namespace_id IN ({INSTALLATIONS} AND {OUTSIDE_NAMESPACES})"),
+        &format!(
+            "namespace_id IN ({INSTALLATIONS} AND {OUTSIDE_NAMESPACES} AND {OUTSIDE_INSTALLATIONS})"
+        ),
     );
     let report = blocks_translator(installation_pair())
         .translate(&db(&sql))
@@ -511,7 +576,8 @@ fn the_report_names_the_set_a_request_value_membership_stays_outside() {
     assert!(
         report.contains(
             "app_installations on request values in namespace_id, id but not namespace_id in \
-             authz.blocked_namespaces())"
+             authz.blocked_namespaces() but not (namespace_id, id) in \
+             authz.blocked_installations())"
         ),
         "{report}"
     );
