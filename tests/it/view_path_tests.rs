@@ -514,3 +514,86 @@ fn a_view_condition_below_the_threshold_is_reported_and_moves_nothing() {
         ActionAnswer::Denied
     );
 }
+
+/// Documents edited through a view its owner writes for the acting role, the view's
+/// condition `WHERE` calling a declared helper whose parameter declares an enum.
+fn doc_edits(condition: &str) -> String {
+    format!(
+        "CREATE TYPE doc_role AS ENUM ('read', 'write', 'admin');
+         CREATE ROLE authz_writer NOLOGIN BYPASSRLS;
+         CREATE TABLE docs (id TEXT PRIMARY KEY, title TEXT);
+         CREATE TABLE doc_grants (doc_id TEXT NOT NULL REFERENCES docs (id),
+           principal_id TEXT NOT NULL, role doc_role NOT NULL, PRIMARY KEY (doc_id, principal_id));
+         CREATE SCHEMA authz;
+         CREATE FUNCTION authz.docs_with(min_role public.doc_role) RETURNS SETOF TEXT
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+           SELECT g.doc_id FROM public.doc_grants g
+           WHERE g.principal_id = current_setting('app.user_id', true) AND g.role = min_role
+         $$;
+         ALTER FUNCTION authz.docs_with(public.doc_role) OWNER TO authz_writer;
+         GRANT USAGE ON SCHEMA authz TO authz_writer;
+         GRANT SELECT ON doc_grants TO authz_writer;
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         REVOKE ALL ON docs FROM app_user;
+         GRANT SELECT, UPDATE (title) ON docs TO authz_writer;
+         CREATE VIEW doc_edits WITH (check_option = cascaded) AS
+           SELECT id, title FROM docs WHERE {condition};
+         ALTER VIEW doc_edits OWNER TO authz_writer;
+         REVOKE ALL ON doc_edits FROM app_user;
+         GRANT SELECT, UPDATE (title) ON doc_edits TO app_user;"
+    )
+}
+
+/// `PostgreSQL` stores a literal a view passes to a helper cast to its parameter's type,
+/// as it does in a policy, so the cast spelling grades as the bare one.
+#[test]
+fn a_view_condition_passing_a_helper_a_cast_literal_reads_as_the_bare_literal() {
+    let translate = |condition: &str| {
+        TranslatorBuilder::new(caller_deployment_acting_as(&["app_user"], []))
+            .with_min_confidence(ConfidenceLevel::A)
+            .with_declared_helpers(["authz.docs_with"])
+            .build()
+            .translate(&db(&doc_edits(condition)))
+            .expect("translation should plan")
+    };
+    for (bare, cast) in [
+        (
+            "id = ANY (ARRAY(SELECT authz.docs_with('write')))",
+            "id = ANY (ARRAY(SELECT authz.docs_with('write'::doc_role)))",
+        ),
+        (
+            "id IN (SELECT authz.docs_with('write'))",
+            "id IN (SELECT authz.docs_with(CAST('write' AS public.doc_role)))",
+        ),
+    ] {
+        let expected = translate(bare);
+        assert!(
+            !expected
+                .notes()
+                .iter()
+                .any(|note| matches!(note, TranslationNote::ClauseBelowThreshold { .. })),
+            "`{bare}`: {:?}",
+            expected.notes()
+        );
+        let update = expected
+            .action_relations()
+            .iter()
+            .find(|entry| entry.type_name == *"docs" && entry.statement == ActionStatement::Update)
+            .map(|entry| &entry.answer);
+        assert!(
+            matches!(update, Some(ActionAnswer::ByColumn(columns)) if columns.gate.ends_with(":doc_edits")),
+            "`{bare}` edits through the view, got {update:?}"
+        );
+        let read = translate(cast);
+        assert_eq!(
+            read.notes(),
+            expected.notes(),
+            "`{cast}` must read as `{bare}`"
+        );
+        assert_eq!(
+            read.outputs_accepting_gaps().model(),
+            expected.outputs_accepting_gaps().model(),
+            "`{cast}` must read as `{bare}`"
+        );
+    }
+}
