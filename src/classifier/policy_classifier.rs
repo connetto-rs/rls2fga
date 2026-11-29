@@ -14,7 +14,7 @@ use sqlparser::ast::{BinaryOperator, Expr, InTarget, UnaryOperator, Value};
 use crate::classifier::expansion::{self, ExpansionState};
 use crate::classifier::function_registry::FunctionRegistry;
 use crate::classifier::patterns::*;
-use crate::classifier::recognizers;
+use crate::classifier::recognizers::{self, HelperSets};
 use crate::classifier::role_keywords::prepare_clause;
 use crate::parser::function_analyzer::FunctionSemantic;
 use crate::parser::sql_parser::{DatabaseLike, Deployment};
@@ -43,10 +43,16 @@ pub fn classify_policies_with_effective_registry<DB: DatabaseLike>(
 ) -> (Vec<ClassifiedPolicy>, FunctionRegistry) {
     let mut effective_registry = registry.clone();
     effective_registry.enrich_from_schema(db, deployment);
+    // A helper's set depends on no acting role, so every role's pass reads one answer.
+    let helper_sets = HelperSets::new(db, Some(deployment));
     let mut classified = Vec::new();
     for role in deployment.acting_roles() {
         effective_registry.set_acting_role(Some(role));
-        classified.extend(classify_policies_with_registry(db, &effective_registry));
+        classified.extend(classify_policies_with_registry(
+            db,
+            &effective_registry,
+            &helper_sets,
+        ));
     }
     effective_registry.set_acting_role(None);
     (classified, effective_registry)
@@ -54,9 +60,10 @@ pub fn classify_policies_with_effective_registry<DB: DatabaseLike>(
 
 /// Classify all policies for the acting role `registry` names, using the provided
 /// (already prepared) function registry.
-fn classify_policies_with_registry<DB: DatabaseLike>(
-    db: &DB,
+fn classify_policies_with_registry<'db, DB: DatabaseLike>(
+    db: &'db DB,
     registry: &FunctionRegistry,
+    helper_sets: &HelperSets<'db, DB>,
 ) -> Vec<ClassifiedPolicy> {
     db.policies()
         // A policy iterated out of `db` is in `db`, so its analysis never fails.
@@ -71,6 +78,7 @@ fn classify_policies_with_registry<DB: DatabaseLike>(
                     &classified.table,
                     classified.command,
                     Some(classified.mode),
+                    helper_sets,
                 )
             };
 
@@ -209,27 +217,29 @@ pub fn classify_expr<DB: DatabaseLike>(
     table: &str,
     command: PolicyCommand,
 ) -> ClassifiedExpr {
-    classify_clause(expr, db, registry, table, command, None)
+    let helper_sets = HelperSets::new(db, registry.deployment());
+    classify_clause(expr, db, registry, table, command, None, &helper_sets)
 }
 
 /// Classify a clause, allowing a negative-only exclusion only in a restrictive policy.
 ///
 /// The clause's role keywords are read as the role names the deployment gives them
 /// first, so no recognizer meets a keyword.
-fn classify_clause<DB: DatabaseLike>(
+fn classify_clause<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
     command: PolicyCommand,
     mode: Option<PolicyMode>,
+    helper_sets: &HelperSets<'db, DB>,
 ) -> ClassifiedExpr {
     let expr = match prepare_clause(expr, registry) {
         Ok(lowered) => lowered,
         Err(refused) => return unknown_d(expr, refused.to_string()),
     };
     let expr = expr.as_ref();
-    let state = ExpansionState::new();
+    let state = ExpansionState::new(helper_sets);
     if mode != Some(PolicyMode::Restrictive) {
         return classify_expr_depth(expr, db, registry, table, command, 0, &state);
     }
@@ -273,13 +283,13 @@ fn apply_guarded_column_check<DB: DatabaseLike>(
 /// [`classify_expr`] carrying the caller's expansion state, which a recognizer
 /// re-entering classification must pass on: a fresh state there would let a
 /// mutual function recursion escape the cycle cut.
-pub(crate) fn classify_expr_in_state<DB: DatabaseLike>(
+pub(crate) fn classify_expr_in_state<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
     command: PolicyCommand,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> ClassifiedExpr {
     match prepare_clause(expr, registry) {
         Ok(lowered) => classify_expr_depth(&lowered, db, registry, table, command, 0, state),
@@ -287,14 +297,14 @@ pub(crate) fn classify_expr_in_state<DB: DatabaseLike>(
     }
 }
 
-pub(crate) fn classify_expr_depth<DB: DatabaseLike>(
+pub(crate) fn classify_expr_depth<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
     command: PolicyCommand,
     depth: u32,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> ClassifiedExpr {
     if depth > MAX_CLASSIFY_DEPTH {
         return unknown_d(
@@ -861,12 +871,12 @@ pub(crate) fn flagged_row_classified<DB: DatabaseLike>(
 /// `D` where they cannot translate, `None` where `expr` tests none.
 ///
 /// Checked here, since the flags of a union never pass [`classify_expr_depth`] one by one.
-fn classify_parent_flag<DB: DatabaseLike>(
+fn classify_parent_flag<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<ClassifiedExpr> {
     let flagged =
         crate::classifier::exclusion::classify_parent_flag(expr, db, registry, table, state)?;
@@ -881,14 +891,14 @@ fn classify_parent_flag<DB: DatabaseLike>(
     })
 }
 
-fn classify_expr_inner<DB: DatabaseLike>(
+fn classify_expr_inner<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
     command: PolicyCommand,
     depth: u32,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> ClassifiedExpr {
     // Gap 7: Row-value comparison decomposition.
     if let Expr::BinaryOp {
@@ -1258,14 +1268,14 @@ fn classify_expr_inner<DB: DatabaseLike>(
 /// membership in the rows the lookup selects, or why it is not.
 ///
 /// `None` where `expr` compares no lookup.
-fn classify_compared_lookup<DB: DatabaseLike>(
+fn classify_compared_lookup<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
     command: PolicyCommand,
     depth: u32,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<ClassifiedExpr> {
     if let Some(lookup) = recognizers::single_row_lookup(expr, db, None) {
         return Some(match lookup {
@@ -1335,16 +1345,16 @@ fn classify_compared_lookup<DB: DatabaseLike>(
     clippy::too_many_arguments,
     reason = "db, registry, table and state are four separate borrows the recursion threads through"
 )]
-fn classify_expansion<DB: DatabaseLike>(
+fn classify_expansion<'db, DB: DatabaseLike>(
     expr: &Expr,
     expansion: expansion::Expansion,
     placed: impl FnOnce(Expr) -> Result<Expr, String>,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
     command: PolicyCommand,
     depth: u32,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> ClassifiedExpr {
     match expansion {
         expansion::Expansion::Refused { reason } => unknown_d(expr, reason),
@@ -1405,14 +1415,14 @@ fn classify_expansion<DB: DatabaseLike>(
 ///
 /// Read only after the refusal, so every conjunct a membership already carries as a
 /// residual keeps that reading.
-fn recognize_leaf_or_gated<DB: DatabaseLike>(
+fn recognize_leaf_or_gated<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
     command: PolicyCommand,
     depth: u32,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<ClassifiedExpr> {
     let leaf = recognize_leaf(expr, db, registry, table, command, state);
     if leaf
@@ -1431,13 +1441,13 @@ fn recognize_leaf_or_gated<DB: DatabaseLike>(
 /// refusal where one names why it cannot translate, `None` where none matches.
 ///
 /// Kept out of `classify_expr_inner`, whose frame every nesting level repeats.
-fn recognize_leaf<DB: DatabaseLike>(
+fn recognize_leaf<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
     command: PolicyCommand,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<ClassifiedExpr> {
     // Try P1: numeric threshold
     if let Some(classified) = recognizers::recognize_p1(expr, db, registry, command) {
@@ -1472,13 +1482,17 @@ fn recognize_leaf<DB: DatabaseLike>(
 
     // Try P20: a column compared with the set a declared definer helper returns. Before
     // the membership recognizers, whose `IN` and `= ANY` spellings it shares.
-    if let Some(classified) = recognizers::recognize_declared_helper(expr, db, registry, table) {
+    let helper_sets = state.helper_sets();
+    if let Some(classified) =
+        recognizers::recognize_declared_helper(expr, db, registry, table, helper_sets)
+    {
         return Some(classified);
     }
 
     // Try P30: the row's columns naming a pair a declared definer helper returns, which
     // shares the same spellings with a row in place of the column.
-    if let Some(classified) = recognizers::recognize_row_in_helper_pairs(expr, db, registry, table)
+    if let Some(classified) =
+        recognizers::recognize_row_in_helper_pairs(expr, db, registry, table, helper_sets)
     {
         return Some(classified);
     }

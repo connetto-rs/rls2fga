@@ -18,7 +18,7 @@ use sqlparser::ast::{
 };
 
 use crate::classifier::function_registry::FunctionRegistry;
-use crate::classifier::recognizers::{sole_projection, united_selects, unparenthesize};
+use crate::classifier::recognizers::{sole_projection, united_selects, unparenthesize, HelperSets};
 use crate::parser::function_analyzer::{
     body_reads_effective_user, body_returned_value, body_single_projection, returned_value_type,
 };
@@ -34,40 +34,43 @@ use crate::types::{ColumnName, TableId};
 /// growing geometrically under the depth limit alone.
 const EXPANSION_BUDGET: u32 = 32;
 
-/// What one classification has already expanded.
+/// What one classification has already expanded, beside the helper sets the
+/// classification run shares.
 ///
 /// The stack cuts call cycles by name, and it must survive the recognizer
 /// re-entries into classification, so it rides beside the depth counter rather
 /// than resetting with it.
-pub struct ExpansionState {
+pub struct ExpansionState<'run, 'db, DB: DatabaseLike> {
     in_flight: RefCell<Vec<String>>,
     /// Tables whose readability a walk of their policies is deciding, which a residual
     /// inside that walk cannot lean on.
     readability_in_flight: RefCell<Vec<TableId>>,
     budget: Cell<u32>,
     owner_reads: Cell<u32>,
+    /// The sets of the declared helpers the run has answered, which every clause of the
+    /// run reads.
+    helper_sets: &'run HelperSets<'db, DB>,
 }
 
-impl ExpansionState {
-    /// A fresh state, which is what one whole clause classification carries.
+impl<'run, 'db, DB: DatabaseLike> ExpansionState<'run, 'db, DB> {
+    /// A fresh state, which is what one whole clause classification carries, reading
+    /// helper sets from `helper_sets`.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(helper_sets: &'run HelperSets<'db, DB>) -> Self {
         Self {
             in_flight: RefCell::new(Vec::new()),
             readability_in_flight: RefCell::new(Vec::new()),
             budget: Cell::new(EXPANSION_BUDGET),
             owner_reads: Cell::new(0),
+            helper_sets,
         }
     }
-}
 
-impl Default for ExpansionState {
-    fn default() -> Self {
-        Self::new()
+    /// The sets of the declared helpers the run has answered.
+    pub(crate) fn helper_sets(&self) -> &'run HelperSets<'db, DB> {
+        self.helper_sets
     }
-}
 
-impl ExpansionState {
     fn expanding(&self, name: &str) -> bool {
         self.in_flight.borrow().iter().any(|held| held == name)
     }
@@ -174,7 +177,7 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
     db: &DB,
     registry: &FunctionRegistry,
     table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, '_, DB>,
     position: CallPosition,
 ) -> Option<Expansion> {
     let func = called_function(expr)?;

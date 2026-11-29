@@ -57,12 +57,12 @@ pub(crate) struct MembershipScope<'a> {
 /// each relation to the identity the catalog carries, so no `search_path` decides it. A
 /// request-gated table reads alike only because the gate decides it, and the caller the
 /// gate excludes sees it empty, so the residual must hold for no row then.
-pub(crate) fn residual_relations<DB: DatabaseLike>(
+pub(crate) fn residual_relations<'db, DB: DatabaseLike>(
     conjunct: &mut Expr,
-    db: Option<&DB>,
+    db: Option<&'db DB>,
     registry: &FunctionRegistry,
     scope: &MembershipScope<'_>,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<Vec<TableId>> {
     let mut names = RelationNames::default();
     if Visit::visit(&*conjunct, &mut names).is_break() {

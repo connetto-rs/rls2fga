@@ -593,7 +593,14 @@ fn recognize_p4_exists_supports_extra_predicates_and_negation() {
                WHERE doc_members.doc_id = docs.id
              )",
     );
-    assert!(recognize_p4(&negated, &db, &registry, "docs", &ExpansionState::new()).is_none());
+    assert!(recognize_p4(
+        &negated,
+        &db,
+        &registry,
+        "docs",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+    )
+    .is_none());
 
     let exists_expr = parse_expr(
         "EXISTS (
@@ -604,8 +611,14 @@ fn recognize_p4_exists_supports_extra_predicates_and_negation() {
                  AND doc_members.role = 'admin'
              )",
     );
-    let classified = recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new())
-        .expect("expected P4 match");
+    let classified = recognize_p4(
+        &exists_expr,
+        &db,
+        &registry,
+        "docs",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
+    )
+    .expect("expected P4 match");
     assert!(matches!(
         &classified.pattern,
         PatternClass::P4ExistsMembership(ExistsMembership {
@@ -642,7 +655,14 @@ fn recognize_p4_exists_refuses_a_subquery_reading_the_guarded_table() {
     );
 
     assert!(
-        recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new()).is_none(),
+        recognize_p4(
+            &exists_expr,
+            &db,
+            &registry,
+            "docs",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "a subquery scanning 'docs' cannot name the guarded row"
     );
 }
@@ -662,8 +682,14 @@ fn recognize_p4_with_alias_and_the_caller_strips_correlated_predicates() {
              )",
     );
 
-    let classified = recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new())
-        .expect("expected P4 match");
+    let classified = recognize_p4(
+        &exists_expr,
+        &db,
+        &registry,
+        "docs",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
+    )
+    .expect("expected P4 match");
     assert!(matches!(
         &classified.pattern,
         PatternClass::P4ExistsMembership(ExistsMembership {
@@ -697,7 +723,14 @@ fn recognize_p4_fails_closed_for_outer_table_is_false_extra_predicate() {
     );
 
     assert!(
-        recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new()).is_none(),
+        recognize_p4(
+            &exists_expr,
+            &db,
+            &registry,
+            "docs",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "outer-table IS FALSE predicate should fail closed for P4"
     );
 }
@@ -725,7 +758,14 @@ fn recognize_p4_fails_closed_for_outer_table_boolean_is_wrappers() {
         ));
 
         assert!(
-            recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new()).is_none(),
+            recognize_p4(
+                &exists_expr,
+                &db,
+                &registry,
+                "docs",
+                &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+            )
+            .is_none(),
             "outer-table predicate `{clause}` should fail closed for P4"
         );
     }
@@ -753,7 +793,14 @@ fn recognize_p4_fails_closed_for_outer_table_distinct_predicates() {
         ));
 
         assert!(
-            recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new()).is_none(),
+            recognize_p4(
+                &exists_expr,
+                &db,
+                &registry,
+                "docs",
+                &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+            )
+            .is_none(),
             "outer-table DISTINCT predicate `{clause}` should fail closed for P4"
         );
     }
@@ -774,8 +821,14 @@ fn recognize_p4_supports_function_wrapped_membership_predicates_without_alias_le
              )",
     );
 
-    let classified = recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new())
-        .expect("expected P4 match");
+    let classified = recognize_p4(
+        &exists_expr,
+        &db,
+        &registry,
+        "docs",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
+    )
+    .expect("expected P4 match");
     assert!(matches!(
         &classified.pattern,
         PatternClass::P4ExistsMembership(ExistsMembership { extra_predicates, .. })
@@ -806,7 +859,14 @@ fn recognize_p4_fails_closed_for_function_wrapped_outer_table_predicate() {
     );
 
     assert!(
-        recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new()).is_none(),
+        recognize_p4(
+            &exists_expr,
+            &db,
+            &registry,
+            "docs",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "function-wrapped outer-table predicate should fail closed for P4"
     );
 }
@@ -828,7 +888,14 @@ fn recognize_p4_fails_closed_for_joined_source_unqualified_extra_predicate() {
     );
 
     assert!(
-        recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new()).is_none(),
+        recognize_p4(
+            &exists_expr,
+            &db,
+            &registry,
+            "docs",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "joined-source unqualified extra predicate should fail closed for P4"
     );
 }
@@ -850,7 +917,14 @@ fn recognize_p4_fails_closed_for_derived_join_unqualified_extra_predicate() {
     );
 
     assert!(
-        recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new()).is_none(),
+        recognize_p4(
+            &exists_expr,
+            &db,
+            &registry,
+            "docs",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "derived joined-source unqualified extra predicate should fail closed for P4"
     );
 }
@@ -880,7 +954,14 @@ ALTER TABLE roles ENABLE ROW LEVEL SECURITY;
     );
 
     assert!(
-        recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new()).is_none(),
+        recognize_p4(
+            &exists_expr,
+            &db,
+            &registry,
+            "docs",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "an extra predicate whose subquery reads a third table fails closed for P4"
     );
 }
@@ -909,7 +990,14 @@ ALTER TABLE roles ENABLE ROW LEVEL SECURITY;
     );
 
     assert!(
-        recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new()).is_none(),
+        recognize_p4(
+            &exists_expr,
+            &db,
+            &registry,
+            "docs",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "an uncorrelated membership whose extra predicate reads a third table fails closed"
     );
 }
@@ -944,7 +1032,7 @@ ALTER TABLE roles ENABLE ROW LEVEL SECURITY;
             &registry,
             "docs",
             PolicyCommand::Select,
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
         )
         .is_none(),
         "the IN spelling of a third-table-subquery extra predicate fails closed"
@@ -979,7 +1067,7 @@ CREATE TABLE roles(name TEXT);
         &registry,
         "docs",
         PolicyCommand::Select,
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
     )
     .expect("a third table the database filters nothing on is translatable");
     let PatternClass::P4ExistsMembership(membership) = &classified.pattern else {
@@ -1024,8 +1112,14 @@ CREATE TABLE s2(tenant_id INT NOT NULL, paper_id INT NOT NULL, viewer TEXT NOT N
              )",
     );
 
-    let classified = recognize_p4(&exists_expr, &db, &registry, "p2", &ExpansionState::new())
-        .expect("a two-column composite-key join is the one-column shape scoped by tenant");
+    let classified = recognize_p4(
+        &exists_expr,
+        &db,
+        &registry,
+        "p2",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
+    )
+    .expect("a two-column composite-key join is the one-column shape scoped by tenant");
     let PatternClass::P4ExistsMembership(membership) = &classified.pattern else {
         panic!("expected P4ExistsMembership, got {:?}", classified.pattern);
     };
@@ -1072,8 +1166,14 @@ CREATE TABLE s3(region_id INT NOT NULL, tenant_id INT NOT NULL, paper_id INT NOT
              )",
     );
 
-    let classified = recognize_p4(&exists_expr, &db, &registry, "p3", &ExpansionState::new())
-        .expect("a three-column composite-key join is the same shape again");
+    let classified = recognize_p4(
+        &exists_expr,
+        &db,
+        &registry,
+        "p3",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
+    )
+    .expect("a three-column composite-key join is the same shape again");
     let PatternClass::P4ExistsMembership(membership) = &classified.pattern else {
         panic!("expected P4ExistsMembership, got {:?}", classified.pattern);
     };
@@ -1129,8 +1229,14 @@ CREATE TABLE project_members(tenant_id INT NOT NULL, project_id INT NOT NULL,
              )",
     );
 
-    let classified = recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new())
-        .expect("a composite-FK-backed join is the single-column FK shape widened");
+    let classified = recognize_p4(
+        &exists_expr,
+        &db,
+        &registry,
+        "docs",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
+    )
+    .expect("a composite-FK-backed join is the single-column FK shape widened");
     assert_eq!(classified.confidence, ConfidenceLevel::A);
 }
 
@@ -1160,7 +1266,14 @@ CREATE TABLE s4(tenant_id INT NOT NULL, paper_id INT NOT NULL, viewer TEXT NOT N
     );
 
     assert!(
-        recognize_p4(&exists_expr, &db, &registry, "p4", &ExpansionState::new()).is_none(),
+        recognize_p4(
+            &exists_expr,
+            &db,
+            &registry,
+            "p4",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "two pairs cannot stand in for a three-column key"
     );
 }
@@ -1190,7 +1303,14 @@ CREATE TABLE s5(a INT NOT NULL, b INT NOT NULL, viewer TEXT NOT NULL,
     );
 
     assert!(
-        recognize_p4(&exists_expr, &db, &registry, "p5", &ExpansionState::new()).is_none(),
+        recognize_p4(
+            &exists_expr,
+            &db,
+            &registry,
+            "p5",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "a duplicate outer column fails closed"
     );
 }
@@ -1224,7 +1344,14 @@ CREATE TABLE grants_two(a INT NOT NULL, b INT NOT NULL, user_id TEXT NOT NULL,
     );
 
     assert!(
-        recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new()).is_none(),
+        recognize_p4(
+            &exists_expr,
+            &db,
+            &registry,
+            "docs",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "two covering foreign keys leave the parent ambiguous"
     );
 }
@@ -1259,7 +1386,7 @@ CREATE TABLE s6(tenant_id INT NOT NULL, paper_id INT NOT NULL, viewer TEXT NOT N
         &db,
         &registry,
         "p6",
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
     )
     .expect("an unkeyed pairing carries a reason");
     assert!(
@@ -1292,8 +1419,14 @@ CREATE TABLE s7(tenant_id INT NOT NULL, paper_id INT NOT NULL, viewer TEXT NOT N
                  AND s.viewer = current_setting('app.user_id')
              )",
     );
-    let expected = recognize_p4(&exists_expr, &db, &registry, "p7", &ExpansionState::new())
-        .expect("the EXISTS spelling pairs onto the composite key");
+    let expected = recognize_p4(
+        &exists_expr,
+        &db,
+        &registry,
+        "p7",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
+    )
+    .expect("the EXISTS spelling pairs onto the composite key");
 
     for spelling in [
         "(tenant_id, id) IN (
@@ -1312,7 +1445,7 @@ CREATE TABLE s7(tenant_id INT NOT NULL, paper_id INT NOT NULL, viewer TEXT NOT N
             &registry,
             "p7",
             PolicyCommand::Select,
-            &ExpansionState::new(),
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
         );
         assert_eq!(
             classified.as_ref(),
@@ -1343,9 +1476,14 @@ CREATE TABLE s6(tenant_id INT NOT NULL, paper_id INT NOT NULL, viewer TEXT NOT N
                FROM s6 s
              )",
     );
-    let reason =
-        diagnose_p4_membership_ambiguity(&unkeyed, &db, &registry, "p6", &ExpansionState::new())
-            .expect("an unkeyed pairing carries a reason");
+    let reason = diagnose_p4_membership_ambiguity(
+        &unkeyed,
+        &db,
+        &registry,
+        "p6",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
+    )
+    .expect("an unkeyed pairing carries a reason");
     assert!(
         reason.contains("neither a declared foreign key") && reason.contains("s6"),
         "the reason is the EXISTS spelling's, got: {reason}"
@@ -1364,7 +1502,7 @@ CREATE TABLE s6(tenant_id INT NOT NULL, paper_id INT NOT NULL, viewer TEXT NOT N
             &registry,
             "p6",
             PolicyCommand::Select,
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
         )
         .is_none(),
         "a row shorter than the projection pairs no column with the third"
@@ -1394,7 +1532,14 @@ ALTER TABLE doc_members ENABLE ROW LEVEL SECURITY;
     );
 
     assert!(
-        recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new()).is_none(),
+        recognize_p4(
+            &exists_expr,
+            &db,
+            &registry,
+            "docs",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "a residual the row does not decide over a guarded relation cannot be precomputed"
     );
 }
@@ -1427,12 +1572,14 @@ fn papers_membership(residual: &str) -> Expr {
 }
 
 fn papers_refuses(extra: &str, residual: &str) -> bool {
+    let db = papers_schema(extra);
+    let registry = caller_registry();
     recognize_p4(
         &papers_membership(residual),
-        &papers_schema(extra),
-        &caller_registry(),
+        &db,
+        &registry,
         "papers",
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
     )
     .is_none()
 }
@@ -1443,7 +1590,7 @@ fn papers_refuses_on(db: &ParserDB, residual: &str) -> bool {
         db,
         &caller_registry(),
         "papers",
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(db, caller_registry().deployment())),
     )
     .is_none()
 }
@@ -1463,8 +1610,14 @@ fn average_weight_membership() -> Expr {
 
 fn recognized_residual_sql(db: &ParserDB, expr: &Expr) -> String {
     let registry = caller_registry();
-    let classified = recognize_p4(expr, db, &registry, "papers", &ExpansionState::new())
-        .expect("a residual over relations the database filters nothing on is translatable");
+    let classified = recognize_p4(
+        expr,
+        db,
+        &registry,
+        "papers",
+        &ExpansionState::new(&HelperSets::new(db, registry.deployment())),
+    )
+    .expect("a residual over relations the database filters nothing on is translatable");
     assert_eq!(
         classified.confidence,
         ConfidenceLevel::A,
@@ -1504,7 +1657,7 @@ fn a_residual_over_a_row_secured_relation_is_refused() {
             &db,
             &registry,
             "papers",
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
         )
         .is_none(),
         "a relation with row security on answers differently per caller"
@@ -1590,7 +1743,7 @@ fn gated_recognizes(residual: &str) -> String {
         &db,
         &gated_registry(),
         "papers",
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, gated_registry().deployment())),
     )
     .expect("a residual the gate decides over a request-gated table is translatable");
     assert_eq!(
@@ -1611,12 +1764,14 @@ fn gated_recognizes(residual: &str) -> String {
 }
 
 fn gated_refuses(residual: &str) -> bool {
+    let db = papers_schema(GATED_SHARES);
+    let registry = gated_registry();
     recognize_p4(
         &gated_residual(residual),
-        &papers_schema(GATED_SHARES),
-        &gated_registry(),
+        &db,
+        &registry,
         "papers",
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
     )
     .is_none()
 }
@@ -1782,7 +1937,7 @@ CREATE POLICY shares_owner ON paper_shares AS RESTRICTIVE FOR SELECT \
             &db,
             &gated_registry(),
             "papers",
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, gated_registry().deployment()))
         )
         .is_none(),
         "a row-column gate reads the caller's rows, so the residual is not caller-independent"
@@ -1900,7 +2055,7 @@ CREATE TABLE tiers({column});
                 &db,
                 &registry,
                 "papers",
-                &ExpansionState::new()
+                &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
             )
             .is_none(),
             "{column} is not answered alike for every caller"
@@ -1979,7 +2134,7 @@ CREATE TABLE tiers(cutoff INT);
             &db,
             &registry,
             "papers",
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
         )
         .is_none(),
         "the generated query gives the scan no alias, whatever the alias contains"
@@ -2026,7 +2181,7 @@ CREATE TABLE tiers(cutoff INT, category TEXT);
             &db,
             &registry,
             r#""papers.v1""#,
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
         )
         .is_none(),
         "the generated query scans the membership table alone, whatever the name contains"
@@ -2158,8 +2313,14 @@ fn recognize_p4_allows_single_source_unqualified_extra_predicate() {
              )",
     );
 
-    let classified = recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new())
-        .expect("expected P4 match");
+    let classified = recognize_p4(
+        &exists_expr,
+        &db,
+        &registry,
+        "docs",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
+    )
+    .expect("expected P4 match");
     assert!(matches!(
         &classified.pattern,
         PatternClass::P4ExistsMembership(ExistsMembership { extra_predicates, .. })
@@ -2187,7 +2348,7 @@ fn recognize_p4_in_subquery_handles_negation_and_projection_alias() {
         &registry,
         "docs",
         PolicyCommand::Select,
-        &ExpansionState::new()
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
     )
     .is_none());
 
@@ -2204,7 +2365,7 @@ fn recognize_p4_in_subquery_handles_negation_and_projection_alias() {
         &registry,
         "docs",
         PolicyCommand::Select,
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
     )
     .expect("expected match");
     assert!(matches!(
@@ -2252,7 +2413,7 @@ fn recognize_p4_in_subquery_refuses_the_clickhouse_global_modifier() {
             &registry,
             "docs",
             PolicyCommand::Select,
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
         )
         .is_none(),
         "a ClickHouse GLOBAL IN is not PostgreSQL's membership subquery"
@@ -2280,7 +2441,7 @@ fn recognize_p4_in_subquery_refuses_a_subquery_reading_the_guarded_table() {
             &registry,
             "docs",
             PolicyCommand::Select,
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
         )
         .is_none(),
         "a subquery scanning 'docs' cannot name the guarded row"
@@ -2315,7 +2476,7 @@ fn recognize_p4_in_subquery_fails_closed_for_non_membership_distinct_predicates(
                 &registry,
                 "docs",
                 PolicyCommand::Select,
-                &ExpansionState::new()
+                &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
             )
             .is_none(),
             "non-membership DISTINCT predicate `{clause}` should fail closed for P4 IN-subquery"
@@ -2345,7 +2506,7 @@ fn recognize_p4_in_subquery_fails_closed_for_function_wrapped_non_membership_ref
             &registry,
             "docs",
             PolicyCommand::Select,
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
         )
         .is_none(),
         "function-wrapped non-membership reference should fail closed for P4 IN-subquery"
@@ -2375,15 +2536,21 @@ fn recognize_p4_paths_remain_parity_aligned_for_membership_shape() {
              )",
     );
 
-    let exists = recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new())
-        .expect("expected EXISTS match");
+    let exists = recognize_p4(
+        &exists_expr,
+        &db,
+        &registry,
+        "docs",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
+    )
+    .expect("expected EXISTS match");
     let in_sub = recognize_p4_in_subquery(
         &in_subquery,
         &db,
         &registry,
         "docs",
         PolicyCommand::Select,
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
     )
     .expect("expected IN-subquery match");
 
@@ -2445,7 +2612,14 @@ CREATE TABLE memberships(doc_id UUID, user_id UUID);
     );
 
     assert!(
-        recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new()).is_none(),
+        recognize_p4(
+            &exists_expr,
+            &db,
+            &registry,
+            "docs",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "ambiguous EXISTS sources should fail closed"
     );
     assert!(
@@ -2455,7 +2629,7 @@ CREATE TABLE memberships(doc_id UUID, user_id UUID);
             &registry,
             "docs",
             PolicyCommand::Select,
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
         )
         .is_none(),
         "ambiguous IN-subquery sources should fail closed"
@@ -2884,7 +3058,14 @@ CREATE TABLE odd_members(alpha text, beta text);
                WHERE odd_members.alpha = 'x'
              )",
     );
-    assert!(recognize_p4(&exists_expr, &db, &registry, "docs", &ExpansionState::new()).is_none());
+    assert!(recognize_p4(
+        &exists_expr,
+        &db,
+        &registry,
+        "docs",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+    )
+    .is_none());
 
     let in_subquery_expr = parse_expr(
         "id IN (
@@ -2899,7 +3080,7 @@ CREATE TABLE odd_members(alpha text, beta text);
         &registry,
         "docs",
         PolicyCommand::Select,
-        &ExpansionState::new()
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
     )
     .is_none());
 }
@@ -2929,7 +3110,7 @@ CREATE TABLE doc_members(doc_id UUID NOT NULL, user_id UUID NOT NULL);
         &db,
         &registry,
         "docs",
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
     )
     .expect("an uncorrelated membership check translates through a holder");
     assert!(
@@ -2959,7 +3140,7 @@ fn recognize_p4_and_in_subquery_fail_for_unknown_or_unsupported_subqueries() {
         &db,
         &registry,
         "docs",
-        &ExpansionState::new()
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
     )
     .is_none());
 
@@ -2976,7 +3157,7 @@ fn recognize_p4_and_in_subquery_fail_for_unknown_or_unsupported_subqueries() {
         &registry,
         "docs",
         PolicyCommand::Select,
-        &ExpansionState::new()
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
     )
     .is_none());
 }
@@ -2994,7 +3175,7 @@ fn recognize_p4_paths_fail_closed_for_values_subqueries() {
         &db,
         &registry,
         "docs",
-        &ExpansionState::new()
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
     )
     .is_none());
     assert!(recognize_p4_in_subquery(
@@ -3003,7 +3184,7 @@ fn recognize_p4_paths_fail_closed_for_values_subqueries() {
         &registry,
         "docs",
         PolicyCommand::Select,
-        &ExpansionState::new()
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
     )
     .is_none());
 }
@@ -3028,7 +3209,7 @@ fn recognize_p4_multi_from_requires_user_predicate() {
             &db,
             &registry,
             "docs",
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
         )
         .is_none(),
         "EXISTS with no user predicate is an 'exists any row' false positive"
@@ -3044,7 +3225,7 @@ fn recognize_p4_multi_from_requires_user_predicate() {
              )",
     );
     assert!(matches!(
-        recognize_p4_in_subquery(&in_with_user, &db, &registry, "docs", PolicyCommand::Select, &ExpansionState::new()),
+        recognize_p4_in_subquery(&in_with_user, &db, &registry, "docs", PolicyCommand::Select, &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))),
         Some(ClassifiedExpr {
             pattern: PatternClass::P4ExistsMembership(ExistsMembership { ref join_table, .. }),
             ..
@@ -3216,7 +3397,7 @@ CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(proj
         &registry,
         "tasks",
         PolicyCommand::Select,
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
     )
     .expect("expected P5 classification");
     assert!(matches!(
@@ -3267,7 +3448,7 @@ CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(proj
             &registry,
             "tasks",
             PolicyCommand::Select,
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
         )
         .is_none(),
         "the join drops a project with no tags, so the parent's rule is not the whole rule"
@@ -3367,7 +3548,7 @@ CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id))
         &registry,
         "tasks",
         PolicyCommand::Select,
-        &ExpansionState::new()
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
     )
     .is_none());
 }
@@ -3602,8 +3783,13 @@ fn diagnose_p4_membership_ambiguity_in_subquery_form() {
     let db = db_with_docs_and_members();
     let registry = registry_with_role_level();
     let expr = parse_expr("id IN (SELECT doc_id FROM doc_members WHERE user_id = current_user)");
-    let result =
-        diagnose_p4_membership_ambiguity(&expr, &db, &registry, "docs", &ExpansionState::new());
+    let result = diagnose_p4_membership_ambiguity(
+        &expr,
+        &db,
+        &registry,
+        "docs",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
+    );
     assert!(
         result.is_none(),
         "a single membership source is unambiguous"
@@ -3625,7 +3811,7 @@ CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID);",
         &FunctionRegistry::new(),
         "tasks",
         PolicyCommand::Select,
-        &ExpansionState::new()
+        &ExpansionState::new(&HelperSets::new(&db, None))
     )
     .is_none());
 }
@@ -3954,8 +4140,13 @@ CREATE TABLE doc_editors(doc_id UUID, user_id UUID);
                   AND de.doc_id = docs.id
             )",
     );
-    let result =
-        diagnose_p4_membership_ambiguity(&expr, &db, &registry, "docs", &ExpansionState::new());
+    let result = diagnose_p4_membership_ambiguity(
+        &expr,
+        &db,
+        &registry,
+        "docs",
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
+    );
     // Either "multiple candidate" or "could not infer" is a diagnostic.
     assert!(
         result.is_some(),
@@ -3973,7 +4164,7 @@ fn diagnose_p4_membership_ambiguity_returns_none_for_non_exists_non_insubquery()
         &db,
         &registry,
         "docs",
-        &ExpansionState::new()
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
     )
     .is_none());
 }
@@ -3999,7 +4190,7 @@ CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id))
             &FunctionRegistry::new(),
             "tasks",
             PolicyCommand::Select,
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, None))
         )
         .is_none(),
         "negated EXISTS should return None"
@@ -4023,7 +4214,7 @@ CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID);
             &FunctionRegistry::new(),
             "tasks",
             PolicyCommand::Select,
-            &ExpansionState::new()
+            &ExpansionState::new(&HelperSets::new(&db, None))
         )
         .is_none(),
         "non-Select body should return None"
@@ -4054,7 +4245,7 @@ CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id),
         &FunctionRegistry::new(),
         "tasks",
         PolicyCommand::Select,
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, None)),
     );
     let result = result.expect("a correlation beyond the key should produce a diagnostic");
     assert!(
@@ -4107,7 +4298,7 @@ ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
         &FunctionRegistry::new(),
         "tasks",
         PolicyCommand::Select,
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, None)),
     );
     let Some(classified) = result else {
         panic!("a bare correlation delegates to the parent's own rule");
@@ -4152,7 +4343,7 @@ CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id))
             &FunctionRegistry::new(),
             "tasks",
             PolicyCommand::Select,
-            &ExpansionState::new(),
+            &ExpansionState::new(&HelperSets::new(&db, None)),
         )
         .is_none(),
         "an unrestricted parent has no gate to delegate to"
@@ -4185,7 +4376,7 @@ ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
                 &FunctionRegistry::new(),
                 "tasks",
                 PolicyCommand::Select,
-                &ExpansionState::new(),
+                &ExpansionState::new(&HelperSets::new(&db, None)),
             )
             .map(|classified| classified.pattern),
             Some(PatternClass::P5ParentInheritance(ParentInheritance { ref parent_table, .. }))
@@ -4223,7 +4414,7 @@ fn inherited_through_in_subquery(
         &FunctionRegistry::new(),
         table,
         PolicyCommand::Select,
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, None)),
     )?;
     let PatternClass::P5ParentInheritance(inheritance) = classified.pattern else {
         return None;
@@ -4387,7 +4578,7 @@ fn a_row_value_extending_the_referenced_key_inherits_where_a_foreign_key_binds_i
             &FunctionRegistry::new(),
             "grants",
             PolicyCommand::Select,
-            &ExpansionState::new(),
+            &ExpansionState::new(&HelperSets::new(&db, None)),
         )
         .map(|classified| classified.pattern),
         Some(PatternClass::P5ParentInheritance(ParentInheritance { ref fk_columns, .. }))
@@ -4416,7 +4607,7 @@ fn a_row_value_extending_the_referenced_key_without_a_binding_foreign_key_does_n
             &FunctionRegistry::new(),
             table,
             PolicyCommand::Select,
-            &ExpansionState::new(),
+            &ExpansionState::new(&HelperSets::new(&db, None)),
         )
         .unwrap_or_default();
         assert!(
@@ -4452,7 +4643,7 @@ CREATE TABLE doc_members (doc_id UUID, doc_ids UUID[], listed doc_list, user_id 
             &registry,
             "docs",
             PolicyCommand::Select,
-            &ExpansionState::new(),
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
         )
     };
     assert!(
@@ -4470,7 +4661,7 @@ CREATE TABLE doc_members (doc_id UUID, doc_ids UUID[], listed doc_list, user_id 
             &db,
             &registry,
             "docs",
-            &ExpansionState::new(),
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
         )
         .unwrap_or_default();
         assert!(reason.contains("elements"), "`{clause}`: {reason}");
@@ -4504,7 +4695,7 @@ CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID);
             &FunctionRegistry::new(),
             "tasks",
             PolicyCommand::Select,
-            &ExpansionState::new(),
+            &ExpansionState::new(&HelperSets::new(&db, None)),
         )
         .is_none(),
         "a rule of its own competes with a membership lookup, so the key still decides"
@@ -4532,7 +4723,7 @@ fn referring_rows(clause: &str) -> Option<ClassifiedExpr> {
         &FunctionRegistry::new(),
         "organizations",
         PolicyCommand::Select,
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, None)),
     )
 }
 
@@ -4611,7 +4802,7 @@ fn rows_naming_the_guarded_row_grade_their_confirmed_rule() {
             &registry,
             "organizations",
             PolicyCommand::Select,
-            &ExpansionState::new(),
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
         )
         .expect("the invitations name the organization");
         assert_eq!(classified.confidence, expected);
@@ -4682,7 +4873,7 @@ fn rows_naming_the_guarded_row_are_never_diagnosed_when_their_rule_reads() {
             &FunctionRegistry::new(),
             "organizations",
             PolicyCommand::Select,
-            &ExpansionState::new(),
+            &ExpansionState::new(&HelperSets::new(&db, None)),
         ),
         None
     );
@@ -4817,8 +5008,14 @@ fn diagnose_p4_membership_ambiguity_exists_non_select_body() {
     let registry = FunctionRegistry::new();
     let expr = parse_expr("EXISTS (VALUES (1))");
     assert!(
-        diagnose_p4_membership_ambiguity(&expr, &db, &registry, "docs", &ExpansionState::new())
-            .is_none(),
+        diagnose_p4_membership_ambiguity(
+            &expr,
+            &db,
+            &registry,
+            "docs",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "EXISTS with non-Select body should return None"
     );
 }
@@ -4832,8 +5029,14 @@ fn diagnose_p4_membership_ambiguity_negated_exists() {
         "NOT EXISTS (SELECT 1 FROM doc_members WHERE doc_id = docs.id AND user_id = current_user)",
     );
     assert!(
-        diagnose_p4_membership_ambiguity(&expr, &db, &registry, "docs", &ExpansionState::new())
-            .is_none(),
+        diagnose_p4_membership_ambiguity(
+            &expr,
+            &db,
+            &registry,
+            "docs",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "negated EXISTS should return None from diagnose_p4"
     );
 }
@@ -4846,8 +5049,14 @@ fn diagnose_p4_membership_ambiguity_negated_in_subquery() {
     let expr =
         parse_expr("id NOT IN (SELECT doc_id FROM doc_members WHERE user_id = current_user)");
     assert!(
-        diagnose_p4_membership_ambiguity(&expr, &db, &registry, "docs", &ExpansionState::new())
-            .is_none(),
+        diagnose_p4_membership_ambiguity(
+            &expr,
+            &db,
+            &registry,
+            "docs",
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment()))
+        )
+        .is_none(),
         "negated IN subquery should return None"
     );
 }
@@ -5217,12 +5426,14 @@ fn review_membership(residual: &str) -> Expr {
 }
 
 fn review_refuses(residual: &str) -> bool {
+    let db = review_schema();
+    let registry = caller_registry();
     recognize_p4(
         &review_membership(residual),
-        &review_schema(),
-        &caller_registry(),
+        &db,
+        &registry,
         "papers",
-        &ExpansionState::new(),
+        &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
     )
     .is_none()
 }

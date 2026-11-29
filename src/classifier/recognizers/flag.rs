@@ -92,11 +92,11 @@ pub(crate) enum FlagRefusal {
 /// `EXISTS (SELECT 1 FROM objects o WHERE o.id = objects.id AND o.archived)` tests the row a
 /// column of the guarded row names. A `WITH RECURSIVE` walk inside the `EXISTS`, seeded with
 /// that column and stepping up edge tables, tests every row the walk reaches.
-pub(crate) fn recognize_flagged_row<DB: DatabaseLike>(
+pub(crate) fn recognize_flagged_row<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<Result<FlaggedRow, FlagRefusal>> {
     let Expr::Exists {
         subquery,
@@ -326,11 +326,11 @@ pub(crate) fn recognize_parent_flag<DB: DatabaseLike>(
 impl ParentFlag {
     /// `flagged`, a flag the call tests on the edge row, as tested from the guarded row one
     /// edge below.
-    pub(crate) fn below<DB: DatabaseLike>(
+    pub(crate) fn below<'db, DB: DatabaseLike>(
         &self,
         flagged: FlaggedRow,
-        db: &DB,
-        state: &ExpansionState,
+        db: &'db DB,
+        state: &ExpansionState<'_, 'db, DB>,
     ) -> Result<FlaggedRow, FlagRefusal> {
         if !state.reading_as_owner() && table_guarded_by_rls(db, &self.edge) {
             return Err(FlagRefusal::GuardedRead {

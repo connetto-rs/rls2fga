@@ -9,13 +9,13 @@ use super::*;
 /// the guarded row only where the caller can read it and it passes the subquery's rule.
 /// A referring table enforcing no row security leaves no read to inherit, and a caller
 /// column on it is a membership, which [`recognize_p4`] reads.
-pub fn recognize_p31_referring_rows<DB: DatabaseLike>(
+pub fn recognize_p31_referring_rows<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     outer_table: &str,
     command: PolicyCommand,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<ClassifiedExpr> {
     let rewritten = membership_exists_from_in_subquery(expr, db, registry, outer_table);
     let select = readable_exists_select(rewritten.as_ref().unwrap_or(expr))?;
@@ -39,13 +39,13 @@ pub fn recognize_p31_referring_rows<DB: DatabaseLike>(
 
 /// Why the rule referring rows have to pass refuses, where the rows are otherwise read as
 /// [`recognize_p31_referring_rows`] reads them.
-pub(crate) fn diagnose_p31_referring_rows<DB: DatabaseLike>(
+pub(crate) fn diagnose_p31_referring_rows<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     outer_table: &str,
     command: PolicyCommand,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<String> {
     let rewritten = membership_exists_from_in_subquery(expr, db, registry, outer_table);
     let select = readable_exists_select(rewritten.as_ref().unwrap_or(expr))?;
@@ -77,12 +77,12 @@ struct ReferringRowsCandidate {
 
 impl ReferringRowsCandidate {
     /// The rule classified on the referring table, refused where it reads another relation.
-    fn take_rule<DB: DatabaseLike>(
+    fn take_rule<'db, DB: DatabaseLike>(
         &mut self,
-        db: &DB,
+        db: &'db DB,
         registry: &FunctionRegistry,
         command: PolicyCommand,
-        state: &ExpansionState,
+        state: &ExpansionState<'_, 'db, DB>,
     ) -> ClassifiedExpr {
         let Some(mut rule) = self.rule.take() else {
             return ClassifiedExpr {

@@ -7,6 +7,9 @@
 
 #[cfg(not(feature = "std"))]
 use crate::no_std_prelude::*;
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
+use core::cell::RefCell;
 use sqlparser::ast::{
     BinaryOperator, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
     InTarget, ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, TableAlias,
@@ -36,8 +39,8 @@ use crate::parser::names::{
 };
 use crate::parser::sql_parser::{
     ArmCondition, CalledArm, CallerGate, CapOperand, CheckConstraintLike, ColumnLike, DataTypeLike,
-    DatabaseLike, EnumerationKind, ForeignKeyLike, FunctionLike, GrantArm, GrantedTo, HelperArm,
-    HelperSet, JoinedRow, ParentArm, Restriction, Returned, RowCap, SessionSetting,
+    DatabaseLike, Deployment, EnumerationKind, ForeignKeyLike, FunctionLike, GrantArm, GrantedTo,
+    HelperArm, HelperSet, JoinedRow, ParentArm, Restriction, Returned, RowCap, SessionSetting,
     SettingComparison, SettingContent, SettingPresence, SettingValue, TableLike, TimeBound,
     TimeComparison, UnsetSetting, WalkArm,
 };
@@ -654,34 +657,36 @@ pub(crate) enum Capped {
 ///
 /// `None` where the expression has another shape or calls an undeclared function, so
 /// today's handling stands.
-pub(crate) fn recognize_declared_helper<DB: DatabaseLike>(
+pub(crate) fn recognize_declared_helper<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
+    helper_sets: &HelperSets<'db, DB>,
 ) -> Option<ClassifiedExpr> {
     let (compared, query) = helper_set_operands(expr)?;
-    let (pattern, confidence) =
-        if let Some(helper) = helper_compared_with(compared, query, db, registry, table) {
-            (
-                helper.map(PatternClass::P20DeclaredHelper),
-                ConfidenceLevel::A,
-            )
+    let (pattern, confidence) = if let Some(helper) =
+        helper_compared_with(compared, query, db, registry, table, helper_sets)
+    {
+        (
+            helper.map(PatternClass::P20DeclaredHelper),
+            ConfidenceLevel::A,
+        )
+    } else {
+        let (source, _) = declared_scalar(compared, registry)?;
+        let (function, arguments, overloaded) = declared_call(query, db, registry)?;
+        let pattern = if overloaded {
+            Err(HelperRefusal::Overloaded {
+                function: function.target_name().to_string(),
+            })
         } else {
-            let (source, _) = declared_scalar(compared, registry)?;
-            let (function, arguments, overloaded) = declared_call(query, db, registry)?;
-            let pattern = if overloaded {
-                Err(HelperRefusal::Overloaded {
-                    function: function.target_name().to_string(),
-                })
-            } else {
-                request_value_in_helper_set(function, arguments, &source, db, registry)
-            };
-            (
-                pattern.map(PatternClass::P27RequestValueInHelperSet),
-                grade(&source),
-            )
+            request_value_in_helper_set(function, arguments, &source, registry, helper_sets)
         };
+        (
+            pattern.map(PatternClass::P27RequestValueInHelperSet),
+            grade(&source),
+        )
+    };
     Some(match pattern {
         Ok(pattern) => ClassifiedExpr {
             pattern,
@@ -702,14 +707,15 @@ pub(crate) fn recognize_declared_helper<DB: DatabaseLike>(
 /// or `<column> NOT IN (SELECT h(...))`, as the helper whose set they exclude.
 ///
 /// `None` where the expression has another shape or calls an undeclared function.
-pub(crate) fn recognize_excluded_helper<DB: DatabaseLike>(
+pub(crate) fn recognize_excluded_helper<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
+    helper_sets: &HelperSets<'db, DB>,
 ) -> Option<Result<DeclaredHelper, HelperRefusal>> {
     let (compared, query) = excluded_set_operands(expr)?;
-    helper_compared_with(compared, query, db, registry, table)
+    helper_compared_with(compared, query, db, registry, table, helper_sets)
 }
 
 /// Recognize the rows whose operands name no pair a declared helper `h` returning `TABLE
@@ -718,16 +724,17 @@ pub(crate) fn recognize_excluded_helper<DB: DatabaseLike>(
 /// they exclude, the subquery naming each column `h` returns in order in place of `*` or not.
 ///
 /// `None` where the expression has another shape or reads no declared helper.
-pub(crate) fn recognize_excluded_pairs<DB: DatabaseLike>(
+pub(crate) fn recognize_excluded_pairs<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
+    helper_sets: &HelperSets<'db, DB>,
 ) -> Option<Result<RowInHelperPairs, HelperRefusal>> {
     let (compared, query) = excluded_set_operands(expr)?;
     Some(
         compared_pairs(compared, query, db, registry, table)?.and_then(|read| {
-            let (values, set) = answered_call(read.function, read.arguments, db, registry)?;
+            let (values, set) = helper_sets.answered(read.function, read.arguments)?;
             row_in_helper_pairs(
                 read.operands,
                 (read.function, &values, &set),
@@ -744,11 +751,12 @@ pub(crate) fn recognize_excluded_pairs<DB: DatabaseLike>(
 /// each column `h` returns in order in place of `*` or not.
 ///
 /// `None` where the expression has another shape or reads no declared helper.
-pub(crate) fn recognize_row_in_helper_pairs<DB: DatabaseLike>(
+pub(crate) fn recognize_row_in_helper_pairs<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
+    helper_sets: &HelperSets<'db, DB>,
 ) -> Option<ClassifiedExpr> {
     let (compared, query) = helper_set_operands(expr)?;
     let classified = compared_pairs(compared, query, db, registry, table)?.and_then(|read| {
@@ -759,6 +767,7 @@ pub(crate) fn recognize_row_in_helper_pairs<DB: DatabaseLike>(
             (table, read.guarded),
             db,
             registry,
+            helper_sets,
         )
     });
     Some(classified.unwrap_or_else(|refusal| ClassifiedExpr {
@@ -819,15 +828,16 @@ fn compared_pairs<'e, 'db, DB: DatabaseLike>(
 /// `operands` of `table` compared with the rows one call of `function` returns, as the
 /// pairs those rows are where no arm returns labels, and otherwise as each label beside the
 /// keys the rows pair with it.
-fn row_in_helper_rows<DB: DatabaseLike>(
+fn row_in_helper_rows<'db, DB: DatabaseLike>(
     operands: &[Expr],
-    function: &DB::Function,
+    function: &'db DB::Function,
     arguments: &[FunctionArg],
     (table, guarded): (&str, &DB::Table),
     db: &DB,
     registry: &FunctionRegistry,
+    helper_sets: &HelperSets<'db, DB>,
 ) -> Result<ClassifiedExpr, HelperRefusal> {
-    let (values, set) = answered_call(function, arguments, db, registry)?;
+    let (values, set) = helper_sets.answered(function, arguments)?;
     let labelled = label_columns(&set, operands.len(), db);
     if labelled.contains(&true) {
         return row_in_labelled_rows(
@@ -1115,12 +1125,13 @@ fn paired_literal(operand: &Expr, declared: &str) -> Option<AttributeLiteral> {
 ///
 /// `query` calls a helper returning one column, or reads one column of the rows a helper
 /// returning `TABLE (...)` returns, which [`helper_call`] reads only as keys beside labels.
-fn helper_compared_with<DB: DatabaseLike>(
+fn helper_compared_with<'db, DB: DatabaseLike>(
     compared: &Expr,
     query: &Query,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
+    helper_sets: &HelperSets<'db, DB>,
 ) -> Option<Result<DeclaredHelper, HelperRefusal>> {
     let (function, arguments, overloaded, key) = match declared_call(query, db, registry) {
         Some((function, arguments, overloaded)) => (function, arguments, overloaded, 0),
@@ -1145,6 +1156,7 @@ fn helper_compared_with<DB: DatabaseLike>(
             guarded_column,
             db,
             registry,
+            helper_sets,
         )
     })
 }
@@ -1570,15 +1582,16 @@ fn argument_value(argument: &FunctionArg) -> Option<&Value> {
 
 /// The pattern for one call of `function` whose column at `key` is compared with `column`
 /// of `guarded`.
-fn declared_helper<DB: DatabaseLike>(
-    (function, arguments, key): (&DB::Function, &[FunctionArg], usize),
+fn declared_helper<'db, DB: DatabaseLike>(
+    (function, arguments, key): (&'db DB::Function, &[FunctionArg], usize),
     column: ColumnName,
     guarded: &DB::Table,
     guarded_column: &DB::Column,
     db: &DB,
     registry: &FunctionRegistry,
+    helper_sets: &HelperSets<'db, DB>,
 ) -> Result<DeclaredHelper, HelperRefusal> {
-    let (values, set) = answered_call(function, arguments, db, registry)?;
+    let (values, set) = helper_sets.answered(function, arguments)?;
     let named = compared_rows(guarded, guarded_column, &set, db)?;
     let selection = Selection {
         key,
@@ -1620,14 +1633,14 @@ fn compared_rows<DB: DatabaseLike>(
 }
 
 /// The pattern for one call of `function` the request's value `source` is compared with.
-fn request_value_in_helper_set<DB: DatabaseLike>(
-    function: &DB::Function,
+fn request_value_in_helper_set<'db, DB: DatabaseLike>(
+    function: &'db DB::Function,
     arguments: &[FunctionArg],
     source: &DeclaredSource,
-    db: &DB,
     registry: &FunctionRegistry,
+    helper_sets: &HelperSets<'db, DB>,
 ) -> Result<RequestValueInHelperSet, HelperRefusal> {
-    let (values, set) = answered_call(function, arguments, db, registry)?;
+    let (values, set) = helper_sets.answered(function, arguments)?;
     let name = registry.resolved_target_name(&function.target_name());
     let mut arms = Vec::with_capacity(set.arms().len());
     for arm in set.arms() {
@@ -1682,46 +1695,91 @@ fn bounded_by_no_time<DB: DatabaseLike>(
     })
 }
 
-/// The literal arguments of one call of `function` and the set it returns for them.
-fn answered_call<'db, DB: DatabaseLike>(
-    function: &'db DB::Function,
-    arguments: &[FunctionArg],
+/// The sets the declared helpers of one database return under one deployment, each
+/// answered once per call and handed to every later call written alike.
+///
+/// A set depends only on the helper, the literals a call passes it and the deployment,
+/// so policies calling one helper alike read its body once.
+pub struct HelperSets<'db, DB: DatabaseLike> {
+    /// The database the helpers belong to.
     db: &'db DB,
-    registry: &'db FunctionRegistry,
-) -> Result<(Vec<Value>, HelperSet<'db, DB>), HelperRefusal> {
-    let name = function.target_name().to_string();
-    let mut values = Vec::with_capacity(arguments.len());
-    for argument in arguments {
-        let value = argument_value(argument).ok_or_else(|| HelperRefusal::NonLiteralArgument {
-            function: name.clone(),
-            argument: argument.to_string(),
-        })?;
-        values.push(value.clone());
-    }
-    let deployment = registry
-        .deployment()
-        .ok_or_else(|| HelperRefusal::NoDeployment {
-            function: name.clone(),
-        })?;
-    let set = function
-        .helper_set(
-            &values,
-            deployment,
+    /// The deployment the sets are answered under, `None` where nobody declared one,
+    /// which refuses every helper.
+    deployment: Option<&'db Deployment>,
+    /// The answers so far, keyed on the helper's address in `db`.
+    answered: RefCell<BTreeMap<usize, CallAnswers<'db, DB>>>,
+}
+
+/// What `sql-traits` answers for each call of one declared helper, keyed on the literals
+/// the call passes it.
+type CallAnswers<'db, DB> = BTreeMap<Vec<Value>, Result<Rc<HelperSet<'db, DB>>, HelperSetError>>;
+
+impl<'db, DB: DatabaseLike> HelperSets<'db, DB> {
+    /// No set answered yet for the helpers of `db` under `deployment`.
+    #[must_use]
+    pub fn new(db: &'db DB, deployment: Option<&'db Deployment>) -> Self {
+        Self {
             db,
-            &[
-                ArmCondition::Exclusion,
-                ArmCondition::UnsetSetting,
-                ArmCondition::SetSetting,
-                ArmCondition::EdgeCondition,
-                ArmCondition::ParentCondition,
-                ArmCondition::Cap,
-            ],
-        )
-        .map_err(|source| HelperRefusal::Unanswered {
+            deployment,
+            answered: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    /// The literal arguments of one call of `function` and the set it returns for them.
+    fn answered(
+        &self,
+        function: &'db DB::Function,
+        arguments: &[FunctionArg],
+    ) -> Result<(Vec<Value>, Rc<HelperSet<'db, DB>>), HelperRefusal> {
+        let name = function.target_name().to_string();
+        let mut values = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            let value =
+                argument_value(argument).ok_or_else(|| HelperRefusal::NonLiteralArgument {
+                    function: name.clone(),
+                    argument: argument.to_string(),
+                })?;
+            values.push(value.clone());
+        }
+        let deployment = self.deployment.ok_or_else(|| HelperRefusal::NoDeployment {
+            function: name.clone(),
+        })?;
+        let address = core::ptr::from_ref(function).addr();
+        let known = self
+            .answered
+            .borrow()
+            .get(&address)
+            .and_then(|calls| calls.get(values.as_slice()))
+            .cloned();
+        let answer = known.unwrap_or_else(|| {
+            let answer = function
+                .helper_set(
+                    &values,
+                    deployment,
+                    self.db,
+                    &[
+                        ArmCondition::Exclusion,
+                        ArmCondition::UnsetSetting,
+                        ArmCondition::SetSetting,
+                        ArmCondition::EdgeCondition,
+                        ArmCondition::ParentCondition,
+                        ArmCondition::Cap,
+                    ],
+                )
+                .map(Rc::new);
+            self.answered
+                .borrow_mut()
+                .entry(address)
+                .or_default()
+                .insert(values.clone(), answer.clone());
+            answer
+        });
+        let set = answer.map_err(|source| HelperRefusal::Unanswered {
             function: name,
             source: Box::new(source),
         })?;
-    Ok((values, set))
+        Ok((values, set))
+    }
 }
 
 /// The columns of a helper's rows a call reads: its keys, and the label each column of
@@ -3949,6 +4007,7 @@ mod tests {
     use super::*;
     use crate::parser::expr::parse_expr_for_tests as parse_expr;
     use crate::parser::sql_parser::parse_schema;
+    use crate::test_support::caller_deployment;
 
     /// A registry nobody read for a deployment cannot say which setting is the caller, so
     /// a declared helper it meets is refused naming that, rather than answered against
@@ -3967,7 +4026,8 @@ mod tests {
         registry.declare_helpers(["projects_with"]);
         let expr = parse_expr("project_id IN (SELECT projects_with('read'))");
 
-        let classified = recognize_declared_helper(&expr, &db, &registry, "tasks")
+        let helper_sets = HelperSets::new(&db, registry.deployment());
+        let classified = recognize_declared_helper(&expr, &db, &registry, "tasks", &helper_sets)
             .expect("the call is a declared helper's");
         assert_eq!(
             classified.pattern,
@@ -3978,5 +4038,56 @@ mod tests {
                     .to_string(),
             })
         );
+    }
+
+    /// A call is answered once, and a later call of the same helper with the same literals
+    /// reads that answer, while another literal or another helper is answered apart.
+    #[test]
+    fn a_call_written_alike_reads_the_set_already_answered() {
+        let db = parse_schema(
+            "CREATE TABLE teams (id TEXT PRIMARY KEY);
+             CREATE TABLE team_grants (team_id TEXT NOT NULL REFERENCES teams (id),
+                 principal_id TEXT NOT NULL, role TEXT NOT NULL,
+                 PRIMARY KEY (team_id, principal_id));
+             CREATE FUNCTION teams_with(min_role TEXT) RETURNS SETOF TEXT
+                 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+                 SELECT g.team_id FROM team_grants g
+                 WHERE g.principal_id = current_setting('app.user_id', true)
+                   AND (g.role = 'admin' OR min_role = 'read')
+                 $$;
+             CREATE FUNCTION teams_led(min_role TEXT) RETURNS SETOF TEXT
+                 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+                 SELECT g.team_id FROM team_grants g
+                 WHERE g.principal_id = current_setting('app.user_id', true)
+                   AND g.role = 'admin'
+                 $$;
+             CREATE ROLE authz_owner NOLOGIN BYPASSRLS;
+             ALTER FUNCTION teams_with(TEXT) OWNER TO authz_owner;
+             ALTER FUNCTION teams_led(TEXT) OWNER TO authz_owner;
+             GRANT SELECT ON team_grants TO authz_owner;",
+        )
+        .expect("the schema parses");
+        let deployment = caller_deployment();
+        let helper_sets = HelperSets::new(&db, Some(&deployment));
+        let helper = |name: &str| {
+            db.functions()
+                .find(|function| function.name() == name)
+                .expect("the helper is declared")
+        };
+        let answered = |function, level: &str| {
+            let literal = Expr::value(Value::SingleQuotedString(level.to_string()));
+            let (_, set) = helper_sets
+                .answered(
+                    function,
+                    &[FunctionArg::Unnamed(FunctionArgExpr::Expr(literal))],
+                )
+                .expect("the call is answered");
+            set
+        };
+
+        let read = answered(helper("teams_with"), "read");
+        assert!(Rc::ptr_eq(&read, &answered(helper("teams_with"), "read")));
+        assert!(!Rc::ptr_eq(&read, &answered(helper("teams_with"), "write")));
+        assert!(!Rc::ptr_eq(&read, &answered(helper("teams_led"), "read")));
     }
 }

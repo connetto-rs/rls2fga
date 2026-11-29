@@ -36,6 +36,7 @@ use crate::classifier::patterns::{
 };
 use crate::classifier::policy_classifier::classify_expr;
 use crate::classifier::readability::{table_readability, TableReadability};
+use crate::classifier::recognizers::HelperSets;
 use crate::generator::model_generator::{
     build_plan_typing, CallerSetCompletion, GeneratorSettings, PlanScope, SchemaPlan, UsersetExpr,
 };
@@ -219,7 +220,12 @@ pub fn describe_membership_term<DB: DatabaseLike>(
             let narrowed = match acting_role {
                 Some(_) => resolve_table_id(db, &table).is_some_and(|identity| {
                     !matches!(
-                        table_readability(&identity, db, &registry, &ExpansionState::new()),
+                        table_readability(
+                            &identity,
+                            db,
+                            &registry,
+                            &ExpansionState::new(&HelperSets::new(db, registry.deployment())),
+                        ),
                         TableReadability::Open
                     )
                 }),
