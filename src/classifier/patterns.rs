@@ -923,12 +923,11 @@ impl HelperPairs {
                 .returning_rows()
                 .into_iter()
                 .filter_map(move |(table, columns)| {
-                    let returned = called
-                        .returned
-                        .iter()
-                        .map(|position| columns.get(*position).copied())
-                        .collect::<Option<Vec<_>>>()?;
-                    Some((table, returned))
+                    let returned = called.returned.iter();
+                    let returned = returned.map(|position| columns.get(*position).copied());
+                    returned
+                        .collect::<Option<Vec<_>>>()
+                        .map(|returned| (table, returned))
                 })
         });
         arms.chain(walks).chain(called).collect()

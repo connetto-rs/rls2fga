@@ -3624,11 +3624,8 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
         let (pairs, called_rows) =
             helper_pairs(capped, helper, call.arguments(), call.set(), db, registry)?;
         rows.extend(called_rows.into_iter().filter_map(|row| {
-            let columns = returned
-                .iter()
-                .map(|position| row.column(*position))
-                .collect::<Option<Vec<_>>>()?;
-            Some(PairArm {
+            let columns = returned.iter().map(|position| row.column(*position));
+            columns.collect::<Option<Vec<_>>>().map(|columns| PairArm {
                 grant: row.grant,
                 columns: Some(columns),
             })

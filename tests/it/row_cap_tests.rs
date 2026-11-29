@@ -1867,6 +1867,71 @@ fn pairs_returned_through_another_helper_translate() {
     }
 }
 
+/// A helper calling one left undeclared is refused naming the call, wherever its pairs are
+/// read.
+#[test]
+fn pairs_returned_through_an_undeclared_helper_are_refused() {
+    let schema = called_pair_walk(PAIR_WALK, false);
+    for policy in ["grantees_select", "resources_select"] {
+        let using = pair_walk_translator()
+            .classify(&db_of(&schema))
+            .into_iter()
+            .find(|classified| classified.name() == policy)
+            .unwrap_or_else(|| panic!("{policy} should classify"))
+            .using_classification()
+            .unwrap_or_else(|| panic!("{policy} USING should classify"))
+            .clone();
+        let refused = refusal_reasons(&using.pattern);
+        assert!(
+            refused.iter().any(|refused| refused.contains(
+                "declared helper 'authz.caller_grantees' calls 'authz.member_teams', which is \
+                 not declared"
+            )),
+            "{policy}: {refused:?}"
+        );
+    }
+}
+
+/// A called helper whose rows the `CHECK` keeps none of adds no pair, and the pairs the
+/// calling helper returns itself still hold.
+#[test]
+fn a_called_helper_returning_no_pair_adds_none() {
+    let called = "  SELECT member.team_namespace_id, member.team_id FROM public.team_members member
+  WHERE member.user_id = (SELECT authz.caller_id())
+$$;";
+    let schema = called_pair_walk(PAIR_WALK, false);
+    assert!(
+        schema.contains(called),
+        "the called body to replace is written"
+    );
+    let schema = schema
+        .replace(
+            "kind TEXT NOT NULL,",
+            "kind TEXT NOT NULL CHECK (kind IN ('user', 'team')),",
+        )
+        .replace(
+            called,
+            "  SELECT grantee.namespace_id, grantee.id FROM public.grantees grantee
+  WHERE grantee.id = (SELECT authz.caller_id()) AND grantee.kind = 'robot'
+$$;",
+        );
+    let translator =
+        TranslatorBuilder::new(deployment([typed_caller("app.user_id", DataType::Uuid)]))
+            .with_min_confidence(ConfidenceLevel::B)
+            .with_declared_helpers(CALLED_PAIR_WALK_HELPERS.iter().copied())
+            .build();
+    let outputs = translator
+        .translate(&db_of(&schema))
+        .expect("the schema plans")
+        .outputs()
+        .expect("the schema translates");
+    let model = outputs.model();
+    let held = relation_definition(&model, "caller_grantees_pair", "caller_grantees")
+        .unwrap_or_else(|| panic!("caller_grantees_pair holds caller_grantees in\n{model}"));
+    assert!(!held.contains("member_teams"), "{held}\n{model}");
+    assert!(relation_definition(&model, "member_teams_pair", "member_teams").is_none());
+}
+
 /// The reasons of every refused part of `pattern`.
 fn refusal_reasons(pattern: &PatternClass) -> Vec<String> {
     match pattern {
