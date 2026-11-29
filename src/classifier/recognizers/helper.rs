@@ -614,6 +614,9 @@ pub(crate) enum PresenceRefusal {
     /// The deployment declares the setting no single value a request may leave unset.
     #[error("which the deployment does not declare as one value a request may leave unset")]
     NotMaybeUnset,
+    /// The deployment declares the setting the caller, which every request sets.
+    #[error("which the deployment declares as the caller every request sets")]
+    CallerAlwaysSet,
 }
 
 /// Why whether the request carries a caller it may leave unset does not decide a gate
@@ -3562,10 +3565,10 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
     ))
 }
 
-/// The declared value whose presence in the request decides a test of `setting`'s read for
-/// `NULL`, where the read, as `(raises_when_unset, reads_empty_as_unset)` states it, takes
-/// `missing_ok` and goes through `NULLIF(<read>, '')`, which reads both states of an unset
-/// setting as `NULL`.
+/// The declared value, one value or the caller, whose presence in the request decides a
+/// test of `setting`'s read for `NULL`, where the read, as `(raises_when_unset,
+/// reads_empty_as_unset)` states it, takes `missing_ok` and goes through
+/// `NULLIF(<read>, '')`, which reads both states of an unset setting as `NULL`.
 fn presence_source(
     setting: &SessionSetting,
     (raises_when_unset, reads_empty_as_unset): (bool, bool),
@@ -3577,11 +3580,11 @@ fn presence_source(
     if !reads_empty_as_unset {
         return Err(PresenceRefusal::ReadBare);
     }
-    registry
-        .declared_source(setting.name(), &[])
-        .filter(|source| source.is_scalar() && source.may_be_unset())
-        .cloned()
-        .ok_or(PresenceRefusal::NotMaybeUnset)
+    match registry.declared_source(setting.name(), &[]) {
+        Some(source) if source.may_be_unset() && source.travels_in_settings() => Ok(source.clone()),
+        Some(source) if source.is_caller() => Err(PresenceRefusal::CallerAlwaysSet),
+        _ => Err(PresenceRefusal::NotMaybeUnset),
+    }
 }
 
 /// `caps` on the level's row, or on the pair an arm of a cap returns, where none needs more

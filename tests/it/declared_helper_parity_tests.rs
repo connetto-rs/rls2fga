@@ -15,10 +15,10 @@ use crate::declared_helper_blocklist_tests::{
 use crate::declared_helper_containment_tests::FOLDERS;
 use crate::declared_helper_exclusion_tests::EXCLUDING;
 use crate::declared_helper_tests::{
-    caller_and_audiences_only, founded_through_kind, platform_operators, reselected_groups,
-    GranteeArms, ABSENT_INSTALLATION, AUDIENCES, CAPS, EDGE_FOLDERS, EXPIRING, EXTENSIONS, FOUNDED,
-    GRANTEES, GROUPS, INSTALLATIONS, INVITATIONS, KIND_RESELECTION, LEVELS, MEMBERSHIP_STATES,
-    ORDERS, OWNER_READS, REQUEST_VALUES, RESOURCES, SIGNED_IN,
+    anonymous_audience, caller_and_audiences_only, founded_through_kind, platform_operators,
+    reselected_groups, GranteeArms, ABSENT_INSTALLATION, AUDIENCES, CAPS, EDGE_FOLDERS, EXPIRING,
+    EXTENSIONS, FOUNDED, GRANTEES, GROUPS, INSTALLATIONS, INVITATIONS, KIND_RESELECTION, LEVELS,
+    MEMBERSHIP_STATES, ORDERS, OWNER_READS, REQUEST_VALUES, RESOURCES, SIGNED_IN,
 };
 use crate::labelled_helper_tests::SHARES;
 use crate::request_principal_tests::{principal_blocks, CALLER_OR_INSTALLATION};
@@ -1552,11 +1552,23 @@ const ALICE: &str = "00000000-0000-0000-0000-00000000000a";
 const BOB: &str = "00000000-0000-0000-0000-00000000000b";
 const INSTALLATION: &str = "00000000-0000-0000-0000-0000000000f1";
 
-/// [`SIGNED_IN`] with a resource shared with `ALICE`, one with everyone, one with every
-/// signed-in user and one with nobody, read by both callers, by a request carrying no
-/// caller, by one whose pooled connection reads the caller as `''`, and by an
-/// installation acting alone. Where `excluding`, the signed-in arm's gate excludes `BOB`.
-fn signed_in_case(excluding: bool, loading_from_rows: bool) -> ParityCase {
+/// The audience the third arm of [`SIGNED_IN`] keeps, by whether the request carries a
+/// caller.
+#[derive(Clone, Copy)]
+enum Audience {
+    /// `signed_in`, kept while the request carries a caller.
+    SignedIn,
+    /// `signed_in`, kept while the request carries a caller other than `BOB`.
+    SignedInButBob,
+    /// `anonymous`, kept while the request carries no caller.
+    Anonymous,
+}
+
+/// [`SIGNED_IN`] with a resource shared with `ALICE`, one with everyone, one with
+/// `audience` and one with nobody, read by both callers, by a request carrying no caller,
+/// by one whose pooled connection reads the caller as `''`, and by an installation acting
+/// alone.
+fn signed_in_case(audience: Audience, loading_from_rows: bool) -> ParityCase {
     let caller_set = |subject: &str, value: &str| {
         Principal::with_setting(subject, "app_reader", "app.user_id", value)
     };
@@ -1564,18 +1576,21 @@ fn signed_in_case(excluding: bool, loading_from_rows: bool) -> ParityCase {
     installation
         .session
         .push(("app.installation_id".into(), INSTALLATION.into()));
-    let schema = if excluding {
-        SIGNED_IN.replace(
-            "authz.caller_id() IS NOT NULL",
-            &format!("authz.caller_id() <> '{BOB}'"),
-        )
-    } else {
-        SIGNED_IN.to_string()
+    let (schema, kind, name) = match audience {
+        Audience::SignedIn => (SIGNED_IN.to_string(), "signed_in", ""),
+        Audience::SignedInButBob => (
+            SIGNED_IN.replace(
+                "authz.caller_id() IS NOT NULL",
+                &format!("authz.caller_id() <> '{BOB}'"),
+            ),
+            "signed_in",
+            "-excluding",
+        ),
+        Audience::Anonymous => (anonymous_audience(), "anonymous", "-anonymous"),
     };
     let mut case = ParityCase::reading(
         &format!(
-            "declared-helper-signed-in{}{}",
-            if excluding { "-excluding" } else { "" },
+            "declared-helper-signed-in{name}{}",
             if loading_from_rows { "-rows" } else { "" }
         ),
         &schema,
@@ -1583,7 +1598,7 @@ fn signed_in_case(excluding: bool, loading_from_rows: bool) -> ParityCase {
             &format!(
                 "INSERT INTO grantees VALUES ('{ALICE}', 'user'),
                    ('00000000-0000-0000-0000-0000000000e1', 'everyone'),
-                   ('00000000-0000-0000-0000-0000000000e2', 'signed_in');
+                   ('00000000-0000-0000-0000-0000000000e2', '{kind}');
                  INSERT INTO resources VALUES ('00000000-0000-0000-0000-0000000000a1'),
                    ('00000000-0000-0000-0000-0000000000a2'), ('00000000-0000-0000-0000-0000000000a3'),
                    ('00000000-0000-0000-0000-0000000000a4');
@@ -1626,7 +1641,12 @@ async fn a_signed_in_audience_behind_an_unset_caller_agrees_with_postgres() {
     for (excluding, loading_from_rows) in
         [(false, false), (false, true), (true, false), (true, true)]
     {
-        let case = signed_in_case(excluding, loading_from_rows);
+        let audience = if excluding {
+            Audience::SignedInButBob
+        } else {
+            Audience::SignedIn
+        };
+        let case = signed_in_case(audience, loading_from_rows);
         let run = support::parity::run_before(&cluster, &case, Duration::from_secs(180)).await;
         for (subject, own, everyone, signed_in) in [
             (ALICE, true, true, true),
@@ -1641,6 +1661,39 @@ async fn a_signed_in_audience_behind_an_unset_caller_agrees_with_postgres() {
                 ("a3", signed_in),
                 ("a4", false),
             ] {
+                assert_postgres(
+                    &case,
+                    &run,
+                    subject,
+                    &format!("resources:00000000-0000-0000-0000-0000000000{resource}"),
+                    ActionStatement::Select,
+                    allowed,
+                );
+            }
+        }
+        assert_agrees(&case, &run);
+    }
+}
+
+/// A resource shared with the anonymous audience reaches a request carrying no caller,
+/// one whose pooled connection reads `''`, and an installation acting without a user, and
+/// neither caller, while a resource shared with everyone reaches them all.
+#[tokio::test]
+#[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
+async fn an_anonymous_audience_behind_an_unset_caller_agrees_with_postgres() {
+    let cluster = Cluster::start().await;
+    for loading_from_rows in [false, true] {
+        let case = signed_in_case(Audience::Anonymous, loading_from_rows);
+        let run = support::parity::run_before(&cluster, &case, Duration::from_secs(180)).await;
+        for (subject, own, anonymous) in [
+            (ALICE, true, false),
+            (BOB, false, false),
+            ("anonymous", false, true),
+            ("pooled", false, true),
+            ("installation", false, true),
+        ] {
+            for (resource, allowed) in [("a1", own), ("a2", true), ("a3", anonymous), ("a4", false)]
+            {
                 assert_postgres(
                     &case,
                     &run,

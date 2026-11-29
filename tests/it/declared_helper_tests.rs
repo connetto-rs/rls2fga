@@ -2535,6 +2535,79 @@ fn an_audience_arm_kept_while_a_caller_is_set_holds_while_the_request_carries_on
     );
 }
 
+/// [`SIGNED_IN`] with its `signed_in` arm replaced by an `anonymous` audience kept only
+/// while the request leaves the caller unset.
+pub(crate) fn anonymous_audience() -> String {
+    SIGNED_IN
+        .replace("'signed_in')));", "'signed_in', 'anonymous')));")
+        .replace(
+            "grantee.kind = 'signed_in' AND authz.caller_id() IS NOT NULL",
+            "grantee.kind = 'anonymous' AND (SELECT authz.caller_id()) IS NULL",
+        )
+}
+
+/// An audience arm kept only while the request leaves a caller it may leave unset unset
+/// holds every user on the rows it keeps, while the request gate's `settings` key for the
+/// caller is absent, and the checker is told to send the caller under that key.
+#[test]
+fn an_audience_arm_kept_while_a_caller_is_unset_holds_while_the_request_omits_one() {
+    let outputs = signed_in_translator()
+        .translate(&db_of(&anonymous_audience()))
+        .expect("the schema should plan")
+        .outputs()
+        .expect("every clause should translate");
+    let dsl = outputs.model();
+    let definition = |type_name: &str, relation: &str| {
+        relation_definition(&dsl, type_name, relation).unwrap_or_else(|| panic!("{dsl}"))
+    };
+    let gated = definition("grantees", "signed_in_grantees")
+        .split(" or ")
+        .map(|arm| definition("grantees", arm))
+        .find(|rule| rule.contains(" and "))
+        .unwrap_or_else(|| panic!("no arm is gated: {dsl}"));
+    let (granted, gate) = gated.split_once(" and ").unwrap_or_else(|| panic!("{dsl}"));
+    assert_eq!(definition("grantees", granted), "[user:*]");
+    let (absent, from) = gate.split_once(" from ").unwrap_or_else(|| panic!("{dsl}"));
+    assert_eq!(from, "request_gate", "{dsl}");
+    assert!(absent.starts_with("app_user_id_absent"), "{dsl}");
+    assert!(
+        dsl.contains("!(\"app_user_id\" in settings && settings[\"app_user_id\"] != '')"),
+        "{dsl}"
+    );
+    assert!(
+        outputs.notes().iter().any(|note| matches!(
+            note,
+            TranslationNote::CallerSuppliesConditionParameter {
+                parameter,
+                setting_key: Some(setting_key),
+                ..
+            } if parameter == "app_user_id" && setting_key == "app.user_id"
+        )),
+        "{:#?}",
+        outputs.notes()
+    );
+}
+
+/// An arm kept only while the request leaves unset a caller every request sets is
+/// refused, naming the caller as declared.
+#[test]
+fn an_arm_kept_while_a_caller_every_request_sets_is_unset_is_refused() {
+    let translator =
+        TranslatorBuilder::new(deployment([typed_caller("app.user_id", DataType::Uuid)]))
+            .with_min_confidence(ConfidenceLevel::A)
+            .with_declared_helpers(SIGNED_IN_HELPERS)
+            .build();
+    let refused = using_refusal(&translator, &anonymous_audience(), "signed_in_reach");
+    assert!(
+        refused.contains(
+            "declared helper 'authz.signed_in_grantees' keeps an arm's rows only where setting \
+             'app.user_id' reads NULL, which the deployment declares as the caller every \
+             request sets"
+        ),
+        "{refused}"
+    );
+}
+
 /// The reason `translator` refuses the `USING` clause of `policy` in `sql`.
 fn using_refusal(translator: &Translator, sql: &str, policy: &str) -> String {
     let classified = translator
