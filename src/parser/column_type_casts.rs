@@ -1,4 +1,4 @@
-//! The casts a catalog answers around the date and time literals of a policy clause.
+//! The casts a catalog answers around the date, time and enum literals of a policy clause.
 //!
 //! `PostgreSQL` reads a literal compared with a column as the column's type when it creates
 //! the policy, and stores it as that value cast to that type. Comparing the column with the
@@ -6,20 +6,20 @@
 
 #[cfg(not(feature = "std"))]
 use crate::no_std_prelude::*;
-use alloc::collections::BTreeSet;
+use alloc::collections::BTreeMap;
 use core::ops::ControlFlow;
 
 use sql_traits::utils::scalar_family::ScalarFamily;
 use sqlparser::ast::{
     helpers::attached_token::AttachedToken, BinaryOperator, DataType, Expr, GroupByExpr, Ident,
     InTarget, ObjectName, Query, Select, SelectFlavor, SetExpr, TableFactor, TableWithJoins,
-    TimezoneInfo, Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
+    TimezoneInfo, TypedString, Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
 };
 
 use crate::parser::expr::peel_noting_casts;
 use crate::parser::sql_parser::{
-    ColumnDefinition, ColumnDefinitionScope, ColumnLike, ColumnScope, DataTypeLike, DatabaseLike,
-    IdentifierCase, TableLike,
+    ColumnDefinition, ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, ExpressionContext,
+    IdentifierCase, OperandType, TableLike,
 };
 
 /// The most fractional digits of a second `PostgreSQL` keeps.
@@ -71,18 +71,17 @@ pub(crate) fn without_column_type_casts<DB: DatabaseLike>(
     table: &DB::Table,
     db: &DB,
 ) -> Expr {
-    if !holds_temporal_cast(clause) {
+    if !holds_typed_literal(clause) {
         return clause.clone();
     }
     let mut query = wrapping_query::<DB>(clause.clone(), table);
     // A scope the catalog cannot build proves no column's type, so every cast stays.
-    let marked = ColumnScope::from_query(&query, db, IdentifierCase::AsWritten).map_or_else(
-        |_| BTreeSet::new(),
-        |scope| {
+    let marked = ExpressionContext::new(&query, db, IdentifierCase::AsWritten).map_or_else(
+        |_| BTreeMap::new(),
+        |context| {
             let mut finder = Finder {
-                scope: &scope,
-                selects: Vec::new(),
-                marked: BTreeSet::new(),
+                context: &context,
+                marked: BTreeMap::new(),
             };
             let walk = Visit::visit(&query, &mut finder);
             debug_assert!(walk.is_continue(), "the search never breaks");
@@ -108,34 +107,42 @@ pub(crate) fn without_column_type_casts<DB: DatabaseLike>(
     rewritten
 }
 
-/// The type a quoted literal is cast to once, when it is a date or timestamp type.
-fn cast_literal_type(expr: &Expr) -> Option<Temporal> {
+/// The type a quoted literal is written as, under one cast or as `type 'text'`, and the
+/// literal.
+fn typed_literal(expr: &Expr) -> Option<(&DataType, &ValueWithSpan)> {
+    let quoted = |value: &ValueWithSpan| matches!(value.value, Value::SingleQuotedString(_));
     let mut casts = 0_usize;
     let mut outermost = None;
     let peeled = peel_noting_casts(expr, |data_type| {
         casts += 1;
         outermost.get_or_insert(data_type);
     });
-    let Expr::Value(ValueWithSpan {
-        value: Value::SingleQuotedString(_),
-        ..
-    }) = peeled
-    else {
-        return None;
-    };
-    if casts != 1 {
-        return None;
+    match (peeled, casts) {
+        (Expr::Value(value), 1) if quoted(value) => Some((outermost?, value)),
+        (
+            Expr::TypedString(TypedString {
+                data_type,
+                value,
+                uses_odbc_syntax: false,
+            }),
+            0,
+        ) if quoted(value) => Some((data_type, value)),
+        _ => None,
     }
-    Temporal::of_cast(outermost?)
 }
 
-fn holds_temporal_cast(clause: &Expr) -> bool {
+/// Whether a cast `PostgreSQL` may read as a column's type, a date, a timestamp or a type
+/// the catalog declares, is written around a literal of `clause`.
+fn holds_typed_literal(clause: &Expr) -> bool {
     struct Holds;
     impl Visitor for Holds {
         type Break = ();
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-            if cast_literal_type(expr).is_some() {
+            let column_typed = typed_literal(expr).is_some_and(|(data_type, _)| {
+                Temporal::of_cast(data_type).is_some() || matches!(data_type, DataType::Custom(..))
+            });
+            if column_typed {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -214,55 +221,61 @@ fn wrapping_query<DB: DatabaseLike>(clause: Expr, table: &DB::Table) -> Query {
 }
 
 /// Finds the literals cast to the type of the column they are compared with.
-struct Finder<'s, 'q, 'db, DB: DatabaseLike> {
-    scope: &'s ColumnScope<'q, 'db, DB>,
-    /// The scope of each select the walk is inside, innermost last.
-    selects: Vec<Option<ColumnDefinitionScope<'s, 'q, 'db, DB>>>,
-    marked: BTreeSet<*const Expr>,
+struct Finder<'c, 'q, 'db, DB: DatabaseLike> {
+    context: &'c ExpressionContext<'q, 'db, DB>,
+    /// Each literal typed as its column's type, by the literal it types.
+    marked: BTreeMap<*const Expr, ValueWithSpan>,
 }
 
 impl<DB: DatabaseLike> Finder<'_, '_, '_, DB> {
     fn mark_against<'e>(&mut self, column: &Expr, literals: impl IntoIterator<Item = &'e Expr>) {
-        let Some(column) = self.column_type(column) else {
+        let reference = match column {
+            Expr::Nested(inner) => inner.as_ref(),
+            other => other,
+        };
+        // Only a stored column proves its type, so one a derived table computes keeps
+        // every cast it is compared with.
+        let Ok(Some((
+            ColumnDefinition::Base {
+                column: stored,
+                database,
+                ..
+            },
+            _,
+        ))) = self.context.reference(reference)
+        else {
             return;
         };
+        let temporal = Temporal::of_column(stored, database);
+        let enumerated = stored
+            .data_type(database)
+            .enumeration(database)
+            .is_some_and(|enumeration| enumeration.kind() == EnumerationKind::Enum);
         for literal in literals {
-            if cast_literal_type(literal) == Some(column) {
-                self.marked.insert(core::ptr::from_ref(literal));
+            let Some((data_type, value)) = typed_literal(literal) else {
+                continue;
+            };
+            let column_typed = match temporal {
+                Some(temporal) => Temporal::of_cast(data_type) == Some(temporal),
+                None => enumerated && self.same_type(reference, literal),
+            };
+            if column_typed {
+                self.marked
+                    .insert(core::ptr::from_ref(literal), value.clone());
             }
         }
     }
 
-    fn column_type(&self, reference: &Expr) -> Option<Temporal> {
-        let reference = match reference {
-            Expr::Nested(inner) => inner.as_ref(),
-            other => other,
-        };
-        if !matches!(reference, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-            return None;
-        }
-        let select = self.selects.last()?.as_ref()?;
-        match select.resolve_column_definition(reference) {
-            Ok(Some(ColumnDefinition::Base {
-                column, database, ..
-            })) => Temporal::of_column(column, database),
-            _ => None,
-        }
+    /// Whether `literal` is cast to the very type `column` holds, which an enum's labels
+    /// read as alike whether a cast names it or the comparison takes it from the column.
+    fn same_type(&self, column: &Expr, literal: &Expr) -> bool {
+        matches!(self.context.type_of(column), Ok(held @ OperandType::Known { .. })
+            if self.context.type_of(literal).is_ok_and(|cast| cast == held))
     }
 }
 
 impl<DB: DatabaseLike> Visitor for Finder<'_, '_, '_, DB> {
     type Break = ();
-
-    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
-        self.selects.push(self.scope.scope_for_select(select));
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_select(&mut self, _select: &Select) -> ControlFlow<Self::Break> {
-        self.selects.pop();
-        ControlFlow::Continue(())
-    }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         match expr {
@@ -299,17 +312,17 @@ impl<DB: DatabaseLike> Visitor for Finder<'_, '_, '_, DB> {
     }
 }
 
-/// Replaces each marked cast with the literal it wraps.
+/// Replaces each marked typed literal with the literal it types.
 struct Uncast<'m> {
-    marked: &'m BTreeSet<*const Expr>,
+    marked: &'m BTreeMap<*const Expr, ValueWithSpan>,
 }
 
 impl VisitorMut for Uncast<'_> {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        if self.marked.contains(&core::ptr::from_ref(&*expr)) {
-            *expr = peel_noting_casts(expr, |_| {}).clone();
+        if let Some(literal) = self.marked.get(&core::ptr::from_ref(&*expr)) {
+            *expr = Expr::Value(literal.clone());
         }
         ControlFlow::Continue(())
     }
