@@ -15,7 +15,8 @@ GRANT USAGE ON SCHEMA authz TO authz_owner;
 CREATE FUNCTION authz.caller_id() RETURNS UUID LANGUAGE sql STABLE SECURITY DEFINER
   SET search_path = '' AS $$ SELECT NULLIF(current_setting('app.user_id', true), '')::uuid $$;
 ALTER FUNCTION authz.caller_id() OWNER TO authz_owner;
-CREATE TABLE docs (id UUID PRIMARY KEY, owner_id UUID NOT NULL, shared BOOLEAN NOT NULL);
+CREATE TABLE docs (id UUID PRIMARY KEY, owner_id UUID NOT NULL, editor_id UUID NOT NULL,
+  shared BOOLEAN NOT NULL, title TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ";
 
@@ -47,6 +48,8 @@ fn a_caller_presence_test_beside_a_caller_free_grant_gates_it() {
     for clause in [
         "shared AND NULLIF(current_setting('app.user_id', true), '') IS NOT NULL",
         "(SELECT authz.caller_id()) IS NOT NULL AND shared",
+        "(owner_id = (SELECT authz.caller_id()) OR shared) \
+         AND (SELECT authz.caller_id()) IS NOT NULL",
     ] {
         let classified = classify(unset_caller(), clause);
         let PatternClass::P8Composite(Composite {
@@ -70,12 +73,22 @@ fn a_caller_presence_test_beside_a_caller_free_grant_gates_it() {
 /// beside it adds nothing.
 #[test]
 fn a_caller_presence_test_beside_a_grant_naming_the_caller_is_dropped() {
-    let owned = classify(unset_caller(), "owner_id = (SELECT authz.caller_id())");
-    for clause in [
-        "owner_id = (SELECT authz.caller_id()) AND (SELECT authz.caller_id()) IS NOT NULL",
-        "authz.caller_id() IS NOT NULL AND owner_id = (SELECT authz.caller_id())",
+    for grant in [
+        "owner_id = (SELECT authz.caller_id())",
+        "(owner_id = (SELECT authz.caller_id()) OR editor_id = (SELECT authz.caller_id()))",
+        "((owner_id = (SELECT authz.caller_id()) \
+           AND editor_id IS DISTINCT FROM (SELECT authz.caller_id())) \
+          OR (editor_id = (SELECT authz.caller_id()) \
+           AND owner_id IS DISTINCT FROM (SELECT authz.caller_id())))",
+        "(owner_id = (SELECT authz.caller_id()) AND title LIKE 'a%')",
     ] {
-        assert_eq!(classify(unset_caller(), clause), owned, "`{clause}`");
+        let alone = classify(unset_caller(), grant);
+        for clause in [
+            format!("{grant} AND (SELECT authz.caller_id()) IS NOT NULL"),
+            format!("authz.caller_id() IS NOT NULL AND {grant}"),
+        ] {
+            assert_eq!(classify(unset_caller(), &clause), alone, "`{clause}`");
+        }
     }
 }
 
