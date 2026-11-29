@@ -231,3 +231,19 @@ fn the_report_names_the_column_compared_with_the_caller() {
         .report();
     assert!(report.contains(" but not user_id = user"), "{report}");
 }
+
+/// `current_setting` without `missing_ok` raises `42704` for a request carrying no caller,
+/// which `IS DISTINCT FROM` would keep every row for.
+#[test]
+fn a_read_of_an_unset_caller_without_missing_ok_is_refused() {
+    for clause in [
+        "shared AND user_id IS DISTINCT FROM NULLIF(current_setting('app.user_id'), '')::uuid",
+        "shared AND user_id <> NULLIF(current_setting('app.user_id'), '')::uuid",
+    ] {
+        let refused = refusal(unset_caller(), clause);
+        assert!(
+            refused.contains("without missing_ok"),
+            "`{clause}`: {refused}"
+        );
+    }
+}

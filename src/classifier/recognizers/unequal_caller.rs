@@ -59,6 +59,12 @@ pub(crate) enum UnequalCallerRefusal {
          '' and raises where the read is cast, while the model reads it as NULL"
     )]
     ReadBare { read: String },
+    #[error(
+        "'{read}' reads a caller a request may leave unset through current_setting without \
+         missing_ok, which raises 42704 where a request never set it, while the model reads \
+         it as NULL"
+    )]
+    RaisesWhenUnset { read: String },
 }
 
 /// Recognize `<column> IS DISTINCT FROM <caller>` and `<column> <> <caller>`, in either
@@ -97,6 +103,11 @@ pub(crate) fn recognize_unequal_caller<'r>(
         return None;
     }
     let unset_caller = if let Some(source) = session::emptied_caller(read, registry) {
+        if session::raises_when_unset(read, registry) {
+            return Some(Err(UnequalCallerRefusal::RaisesWhenUnset {
+                read: read.to_string(),
+            }));
+        }
         Some(source)
     } else if may_read_unset_caller(read, registry) {
         return Some(Err(UnequalCallerRefusal::ReadBare {

@@ -467,6 +467,9 @@ pub struct FunctionRegistry {
     /// each with that setting, so a call is `NULL` exactly where the request carries no
     /// caller.
     emptied_caller_reads: BTreeMap<FunctionKey, String>,
+    /// Functions whose whole body reads a setting through `current_setting` without
+    /// `missing_ok`, which raises `42704` where the request never set it.
+    raising_setting_reads: BTreeSet<FunctionKey>,
     /// The type each function the schema defines returns, lower case, a set returning
     /// one by its element type. A literal compared with a call is coerced into it.
     return_types: BTreeMap<FunctionKey, String>,
@@ -496,6 +499,7 @@ impl FunctionRegistry {
             role_keyword_accessors: BTreeMap::new(),
             unread_bodies: BTreeMap::new(),
             emptied_caller_reads: BTreeMap::new(),
+            raising_setting_reads: BTreeSet::new(),
             return_types: BTreeMap::new(),
             deployment: None,
             sources: DeclaredSources::default(),
@@ -548,6 +552,14 @@ impl FunctionRegistry {
         self.emptied_caller_reads
             .get(resolved.as_str())
             .map(String::as_str)
+    }
+
+    /// Whether the function `name`'s whole body reads a setting that raises `42704` where
+    /// the request never set it.
+    pub(crate) fn raises_when_unset(&self, name: &str) -> bool {
+        let key = FunctionKey::parse(name);
+        let resolved = self.function_resolution.get(&key).unwrap_or(&key);
+        self.raising_setting_reads.contains(resolved)
     }
 
     /// The type a call to the function `name` returns, a set returning one by its element
@@ -937,6 +949,10 @@ impl FunctionRegistry {
             let Some(body) = function.body() else {
                 continue;
             };
+            if body_setting_read(body).is_some_and(|read| read.raises_when_unset) {
+                let target_key = self.target_key(&target);
+                self.raising_setting_reads.insert(target_key);
+            }
             let Some(language) = function.stored_language() else {
                 continue;
             };

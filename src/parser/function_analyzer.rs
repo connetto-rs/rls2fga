@@ -3,7 +3,7 @@ use crate::no_std_prelude::*;
 use alloc::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
-    BinaryOperator, Expr, Function, FunctionArguments, SelectItem, SetExpr, Statement,
+    BinaryOperator, Expr, Function, FunctionArguments, SelectItem, SetExpr, Statement, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -354,6 +354,24 @@ pub(crate) fn current_setting_literal_key(expr: &Expr) -> Option<String> {
     Some(normalize_setting_key(&key))
 }
 
+/// Whether `expr`, a `current_setting` call, raises `42704` where the setting was never
+/// set, its `missing_ok` argument absent or no literal `true`.
+pub(crate) fn current_setting_raises_when_unset(expr: &Expr) -> bool {
+    let Expr::Function(func) = expr else {
+        return false;
+    };
+    let FunctionArguments::List(arg_list) = &func.args else {
+        return false;
+    };
+    !matches!(
+        arg_list.args.as_slice(),
+        [_, missing_ok] if matches!(
+            function_arg_expr(missing_ok),
+            Some(Expr::Value(value)) if value.value == Value::Boolean(true)
+        )
+    )
+}
+
 /// A body expression that reads the caller, and the cast in it that can rename what the
 /// function returns. A cast is proven only by the type the deployment declares the caller
 /// setting it reads canonical for.
@@ -519,6 +537,8 @@ pub(crate) struct BodySettingRead {
     pub(crate) casts: CastChain,
     /// True where the body wraps the read in `NULLIF(_, '')`.
     pub(crate) skips_empty: bool,
+    /// True where the read raises `42704` on a setting the request never set.
+    pub(crate) raises_when_unset: bool,
     /// The function the body applies to the read and every cast around its call,
     /// outermost first.
     pub(crate) normalization: Option<(RequestNormalization, CastChain)>,
@@ -542,6 +562,7 @@ pub(crate) fn setting_read_of(expr: &Expr) -> Option<BodySettingRead> {
         key: current_setting_literal_key(read)?,
         casts,
         skips_empty,
+        raises_when_unset: current_setting_raises_when_unset(read),
         normalization,
     })
 }

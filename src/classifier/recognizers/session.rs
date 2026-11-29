@@ -30,7 +30,8 @@ use crate::parser::expr::{
     function_arg_expr, function_call, positional_function_arg, unwrap_cast_or_nested, CastChain,
 };
 use crate::parser::function_analyzer::{
-    empty_sentinel_nullif, fallback_source_shape, FallbackSourceShape, FunctionSemantic,
+    current_setting_raises_when_unset, empty_sentinel_nullif, fallback_source_shape,
+    FallbackSourceShape, FunctionSemantic,
 };
 use crate::parser::names::builtin_function_name;
 use crate::parser::sql_parser::SetPacking;
@@ -523,6 +524,9 @@ fn absence_test(expr: &Expr, registry: &FunctionRegistry) -> Option<ClassifiedEx
         Expr::IsNotNull(tested) => (tested, true),
         _ => return None,
     };
+    if raises_when_unset(tested, registry) {
+        return None;
+    }
     let (source, casts) = emptied_read_of(tested, registry, tells_presence)?;
     if casts.renaming(source.canonical_type().as_deref()).is_some() {
         return None;
@@ -565,7 +569,13 @@ pub(crate) fn refused_absence_tests(expr: &Expr, registry: &FunctionRegistry) ->
 /// Why testing `tested` for `NULL` has no translation, or `None` when it is no declared
 /// single value or [`absence_test`] reads it.
 fn absence_refusal(tested: &Expr, registry: &FunctionRegistry) -> Option<String> {
-    if let Some(EmptiedRead { key, path, casts }) = emptied_setting_read(tested, registry) {
+    if let Some(EmptiedRead {
+        key,
+        path,
+        casts,
+        raises_when_unset,
+    }) = emptied_setting_read(tested, registry)
+    {
         let source = registry
             .declared_source(&key, &path)
             .filter(|source| tells_presence(source))?;
@@ -578,6 +588,11 @@ fn absence_refusal(tested: &Expr, registry: &FunctionRegistry) -> Option<String>
             Some(format!(
                 "Setting '{key}' is declared set by every request, which may set it to '', \
                  so testing NULLIF of it for NULL tests no state the request can be in"
+            ))
+        } else if raises_when_unset {
+            Some(format!(
+                "Setting '{key}' is read through current_setting without missing_ok, which \
+                 raises 42704 where a request never set it, while the model reads it absent"
             ))
         } else {
             casts
@@ -1142,7 +1157,9 @@ fn emptied_read_of<'r>(
     registry: &'r FunctionRegistry,
     accepts: fn(&DeclaredSource) -> bool,
 ) -> Option<(&'r DeclaredSource, CastChain)> {
-    let EmptiedRead { key, path, casts } = emptied_setting_read(expr, registry)?;
+    let EmptiedRead {
+        key, path, casts, ..
+    } = emptied_setting_read(expr, registry)?;
     if !path.is_empty() {
         return None;
     }
@@ -1160,6 +1177,25 @@ struct EmptiedRead {
     path: Vec<String>,
     /// Every cast around and inside the wrap, outermost first.
     casts: CastChain,
+    /// Whether the read raises `42704` where the request never set the setting.
+    raises_when_unset: bool,
+}
+
+/// Whether `expr` reads a setting through `NULLIF(<read>, '')` whose read raises `42704`
+/// where the request never set it, so no request leaving the setting unset reads `NULL`.
+pub(super) fn raises_when_unset(expr: &Expr, registry: &FunctionRegistry) -> bool {
+    emptied_setting_read(expr, registry).is_some_and(|read| read.raises_when_unset)
+}
+
+/// Whether `root`, a `current_setting` call or a call to a function whose whole body is
+/// one, raises `42704` where the request never set the setting.
+fn root_raises_when_unset(root: &Expr, registry: &FunctionRegistry) -> bool {
+    match root {
+        Expr::Function(function) if current_setting_literal_key(root).is_none() => {
+            registry.raises_when_unset(&function.name.to_string())
+        }
+        _ => current_setting_raises_when_unset(root),
+    }
 }
 
 /// The setting `expr` reads through `NULLIF(<read>, '')`, written inline or as a call to
@@ -1179,6 +1215,7 @@ fn emptied_setting_read(expr: &Expr, registry: &FunctionRegistry) -> Option<Empt
             key: setting_key_read_by(root, registry)?,
             path,
             casts,
+            raises_when_unset: root_raises_when_unset(root, registry),
         });
     }
     let AccessorRead {
@@ -1192,7 +1229,12 @@ fn emptied_setting_read(expr: &Expr, registry: &FunctionRegistry) -> Option<Empt
     if path.is_empty() {
         casts.extend(call_result(root, registry));
     }
-    Some(EmptiedRead { key, path, casts })
+    Some(EmptiedRead {
+        key,
+        path,
+        casts,
+        raises_when_unset: root_raises_when_unset(root, registry),
+    })
 }
 
 /// The value `NULLIF(<value>, '')` wraps, under casts and a scalar subquery, and the
