@@ -687,8 +687,9 @@ pub fn extract_function_name(expr: &Expr) -> Option<String> {
     function_call(expr).map(|function| function.name.to_string())
 }
 
-/// Normalized names of every function `expr` calls that does not identify the caller,
-/// in source order, deduplicated.
+/// Names of every function `expr` calls that does not identify the caller, as the
+/// registry spells them, in source order, deduplicated. A schema-qualified call keeps its
+/// schema, so the registry answers for the function the call reaches.
 ///
 /// Unlike [`extract_function_name`] this descends into operands and subqueries, so
 /// it answers for diagnosis rather than recognition. Widening `extract_function_name`
@@ -701,8 +702,7 @@ pub(crate) fn called_function_names(expr: &Expr, registry: &FunctionRegistry) ->
     let _ = sqlparser::ast::visit_expressions(expr, |node| {
         if let Expr::Function(func) = node {
             if !is_current_user_expr(node, registry) && !takes_a_subquery(func) {
-                let name = folded_function_name(func)
-                    .unwrap_or_else(|| sql_traits::utils::last_str(&func.name).to_string());
+                let name = registry.resolved_name(&func.name.to_string());
                 if !names.contains(&name) {
                     names.push(name);
                 }

@@ -2434,7 +2434,7 @@ ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
             panic!("expected Unknown, got {:?}", classified.pattern);
         };
         assert!(
-            reason.contains("Function 'array' not in registry"),
+            reason.contains("Function 'app.array' not in registry"),
             "a call taking an argument list is a call, got: {reason}"
         );
         assert!(
