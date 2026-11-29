@@ -2573,6 +2573,111 @@ fn a_gate_on_a_caller_that_may_be_unset_is_refused_where_the_model_cannot_state_
     }
 }
 
+/// [`SIGNED_IN`] keeping the `signed_in` audience also for a request carrying an
+/// installation, whose presence `installation IS NOT NULL` tests.
+fn signed_in_or_installation(installation: &str) -> String {
+    SIGNED_IN.replace(
+        "authz.caller_id() IS NOT NULL",
+        &format!("(authz.caller_id() IS NOT NULL OR {installation} IS NOT NULL)"),
+    )
+}
+
+/// A translator for the caller and `installation`, both `uuid`s, the caller one a request
+/// may leave unset.
+fn installation_translator(installation: SessionSetting) -> Translator {
+    TranslatorBuilder::new(deployment([
+        typed_caller("app.user_id", DataType::Uuid).may_be_unset(),
+        installation,
+    ]))
+    .with_min_confidence(ConfidenceLevel::A)
+    .with_declared_helpers(SIGNED_IN_HELPERS)
+    .build()
+}
+
+/// An audience arm kept only while the request carries an installation, a setting other
+/// than the caller, holds every user on the rows it keeps while the request gate's
+/// `settings` key for the installation is carried, beside the arm the caller gates.
+#[test]
+fn an_audience_arm_kept_while_an_installation_is_set_holds_while_the_request_carries_it() {
+    let sql = signed_in_or_installation(
+        "(SELECT NULLIF(current_setting('app.installation_id', true), '')::uuid)",
+    );
+    let outputs =
+        installation_translator(typed_scalar("app.installation_id", DataType::Uuid).may_be_unset())
+            .translate(&db_of(&sql))
+            .expect("the schema should plan")
+            .outputs()
+            .expect("every clause should translate");
+    let dsl = outputs.model();
+    let definition = |type_name: &str, relation: &str| {
+        relation_definition(&dsl, type_name, relation).unwrap_or_else(|| panic!("{dsl}"))
+    };
+    let mut carried: Vec<String> = definition("grantees", "signed_in_grantees")
+        .split(" or ")
+        .map(|arm| definition("grantees", arm))
+        .filter(|rule| rule.contains(" and "))
+        .map(|gated| {
+            let (granted, gate) = gated.split_once(" and ").unwrap_or_else(|| panic!("{dsl}"));
+            assert_eq!(definition("grantees", granted), "[user:*]", "{dsl}");
+            let (carried, from) = gate.split_once(" from ").unwrap_or_else(|| panic!("{dsl}"));
+            assert_eq!(from, "request_gate", "{dsl}");
+            carried.to_string()
+        })
+        .collect();
+    carried.sort();
+    assert_eq!(carried.len(), 2, "{dsl}");
+    assert!(
+        carried[0].starts_with("app_installation_id_carried"),
+        "{dsl}"
+    );
+    assert!(carried[1].starts_with("app_user_id_carried"), "{dsl}");
+    assert!(
+        outputs.notes().iter().any(|note| matches!(
+            note,
+            TranslationNote::CallerSuppliesConditionParameter {
+                parameter,
+                setting_key: Some(setting_key),
+                ..
+            } if parameter == "app_installation_id" && setting_key == "app.installation_id"
+        )),
+        "{:#?}",
+        outputs.notes()
+    );
+}
+
+/// An arm kept while the request carries an installation is refused, with the reason,
+/// where its read holds for a request carrying none or raises for it, and where the
+/// deployment declares every request to set the installation, which may then read `''`.
+#[test]
+fn an_arm_kept_while_an_installation_is_set_is_refused_where_the_model_cannot_state_it() {
+    let may_be_unset = || typed_scalar("app.installation_id", DataType::Uuid).may_be_unset();
+    for (installation, setting, reason) in [
+        (
+            "current_setting('app.installation_id', true)",
+            may_be_unset(),
+            "without NULLIF",
+        ),
+        (
+            "NULLIF(current_setting('app.installation_id'), '')::uuid",
+            may_be_unset(),
+            "without missing_ok",
+        ),
+        (
+            "NULLIF(current_setting('app.installation_id', true), '')::uuid",
+            typed_scalar("app.installation_id", DataType::Uuid),
+            "does not declare as one value a request may leave unset",
+        ),
+    ] {
+        let sql = signed_in_or_installation(installation);
+        let refused = using_refusal(&installation_translator(setting), &sql, "signed_in_reach");
+        assert!(
+            refused.contains("app.installation_id"),
+            "{installation}: {refused}"
+        );
+        assert!(refused.contains(reason), "{installation}: {refused}");
+    }
+}
+
 /// An arm of a cap kept only while the request carries a caller it may leave unset gates
 /// the pairs it returns on the caller's presence.
 #[test]

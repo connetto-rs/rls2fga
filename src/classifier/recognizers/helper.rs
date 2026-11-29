@@ -37,9 +37,9 @@ use crate::parser::names::{
 use crate::parser::sql_parser::{
     ArmCondition, CalledArm, CallerGate, CapOperand, CheckConstraintLike, ColumnLike, DataTypeLike,
     DatabaseLike, EnumerationKind, ForeignKeyLike, FunctionLike, GrantArm, GrantedTo, HelperArm,
-    HelperSet, JoinedRow, ParentArm, Restriction, Returned, RowCap, SettingComparison,
-    SettingContent, SettingPresence, SettingValue, TableLike, TimeBound, TimeComparison,
-    UnsetSetting, WalkArm,
+    HelperSet, JoinedRow, ParentArm, Restriction, Returned, RowCap, SessionSetting,
+    SettingComparison, SettingContent, SettingPresence, SettingValue, TableLike, TimeBound,
+    TimeComparison, UnsetSetting, WalkArm,
 };
 use crate::types::{ColumnKind, ColumnName, RequestNormalization, TypeName};
 use sql_traits::errors::{HelperSetError, LookupError};
@@ -379,7 +379,7 @@ pub(crate) enum HelperRefusal {
         /// The setting the lift reads.
         setting: String,
         /// Why its absence does not decide the lift.
-        reason: AbsenceRefusal,
+        reason: PresenceRefusal,
     },
     /// An arm keeps its rows only where a read the request's absence does not decide
     /// reads `NULL`.
@@ -393,7 +393,21 @@ pub(crate) enum HelperRefusal {
         /// The setting the arm requires unset.
         setting: String,
         /// Why its absence does not decide the arm.
-        reason: AbsenceRefusal,
+        reason: PresenceRefusal,
+    },
+    /// An arm keeps its rows only where a setting does not read `NULL`, by a read that
+    /// whether the request carries the setting does not decide.
+    #[error(
+        "declared helper '{function}' keeps an arm's rows only where setting '{setting}' \
+         does not read NULL, {reason}"
+    )]
+    KeptWhileSet {
+        /// The helper.
+        function: String,
+        /// The setting the arm requires set.
+        setting: String,
+        /// Why whether the request carries it does not decide the arm.
+        reason: PresenceRefusal,
     },
     /// A cap operand is neither a column nor a literal the model spells.
     #[error(
@@ -581,10 +595,10 @@ pub(crate) enum HelperRefusal {
     },
 }
 
-/// Why the request leaving a setting absent does not decide a condition holding where the
-/// setting reads `NULL`.
+/// Why whether the request carries a setting does not decide a condition on the setting
+/// reading `NULL`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum AbsenceRefusal {
+pub(crate) enum PresenceRefusal {
     /// `current_setting(name)` raises `42704` on a setting the request never set.
     #[error(
         "but reads it through current_setting without missing_ok, which raises 42704 where \
@@ -593,8 +607,8 @@ pub(crate) enum AbsenceRefusal {
     RaisesWhenUnset,
     /// The read is `''` on a pooled connection whose earlier transaction set it.
     #[error(
-        "but reads it without NULLIF(..., ''), so the '' a pooled connection reads for an \
-         unset setting fails a condition a request leaving it absent meets"
+        "but reads it without NULLIF(..., ''), so a pooled connection whose earlier \
+         transaction set it reads '' rather than NULL for a request leaving it unset"
     )]
     ReadBare,
     /// The deployment declares the setting no single value a request may leave unset.
@@ -1620,7 +1634,8 @@ fn request_value_in_helper_set<DB: DatabaseLike>(
             HelperArm::Grant(grant)
                 if matches!(grant.granted_to(), GrantedTo::Anyone)
                     && grant.gate().is_none()
-                    && grant.unset_settings().is_empty() =>
+                    && grant.unset_settings().is_empty()
+                    && grant.set_settings().is_empty() =>
             {
                 grant
             }
@@ -1693,6 +1708,7 @@ fn answered_call<'db, DB: DatabaseLike>(
             &[
                 ArmCondition::Exclusion,
                 ArmCondition::UnsetSetting,
+                ArmCondition::SetSetting,
                 ArmCondition::EdgeCondition,
                 ArmCondition::ParentCondition,
                 ArmCondition::Cap,
@@ -2281,9 +2297,30 @@ fn helper_grant<DB: DatabaseLike>(
         .unset_settings()
         .iter()
         .map(|unset| {
-            absent_source(unset, registry).map_err(|reason| HelperRefusal::KeptWhileUnset {
+            presence_source(
+                unset.setting(),
+                (unset.raises_when_unset(), unset.reads_empty_as_unset()),
+                registry,
+            )
+            .map_err(|reason| HelperRefusal::KeptWhileUnset {
                 function: function.to_string(),
                 setting: unset.setting().name().to_string(),
+                reason,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let carried = grant
+        .set_settings()
+        .iter()
+        .map(|set| {
+            presence_source(
+                set.setting(),
+                (set.raises_when_unset(), set.reads_empty_as_unset()),
+                registry,
+            )
+            .map_err(|reason| HelperRefusal::KeptWhileSet {
+                function: function.to_string(),
+                setting: set.setting().name().to_string(),
                 reason,
             })
         })
@@ -2329,6 +2366,7 @@ fn helper_grant<DB: DatabaseLike>(
         excluded,
         carried_caller,
         absent,
+        carried,
         rows: grant_rows(table, grant.restrictions(), read_labels, db)?,
         time_bounds: grant.time_bounds().iter().map(time_bound).collect(),
         caps,
@@ -3425,7 +3463,12 @@ fn paired_cap<'db, DB: DatabaseLike, L>(
     let lift = call
         .lift
         .map(|lift| {
-            absent_source(lift, registry).map_err(|reason| HelperRefusal::Lift {
+            presence_source(
+                lift.setting(),
+                (lift.raises_when_unset(), lift.reads_empty_as_unset()),
+                registry,
+            )
+            .map_err(|reason| HelperRefusal::Lift {
                 function: function.to_string(),
                 setting: lift.setting().name().to_string(),
                 reason,
@@ -3515,24 +3558,26 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
     ))
 }
 
-/// The declared value a condition holding while the request leaves it absent reads, read
-/// only through `NULLIF(<read>, '')` with `missing_ok`, which reads both states of an
-/// unset setting as `NULL`.
-fn absent_source(
-    unset: &UnsetSetting<'_>,
+/// The declared value whose presence in the request decides a test of `setting`'s read for
+/// `NULL`, where the read, as `(raises_when_unset, reads_empty_as_unset)` states it, takes
+/// `missing_ok` and goes through `NULLIF(<read>, '')`, which reads both states of an unset
+/// setting as `NULL`.
+fn presence_source(
+    setting: &SessionSetting,
+    (raises_when_unset, reads_empty_as_unset): (bool, bool),
     registry: &FunctionRegistry,
-) -> Result<DeclaredSource, AbsenceRefusal> {
-    if unset.raises_when_unset() {
-        return Err(AbsenceRefusal::RaisesWhenUnset);
+) -> Result<DeclaredSource, PresenceRefusal> {
+    if raises_when_unset {
+        return Err(PresenceRefusal::RaisesWhenUnset);
     }
-    if !unset.reads_empty_as_unset() {
-        return Err(AbsenceRefusal::ReadBare);
+    if !reads_empty_as_unset {
+        return Err(PresenceRefusal::ReadBare);
     }
     registry
-        .declared_source(unset.setting().name(), &[])
+        .declared_source(setting.name(), &[])
         .filter(|source| source.is_scalar() && source.may_be_unset())
         .cloned()
-        .ok_or(AbsenceRefusal::NotMaybeUnset)
+        .ok_or(PresenceRefusal::NotMaybeUnset)
 }
 
 /// `caps` on the level's row, or on the pair an arm of a cap returns, where none needs more
