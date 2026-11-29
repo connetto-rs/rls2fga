@@ -38,11 +38,11 @@ use crate::parser::names::{
     table_identity,
 };
 use crate::parser::sql_parser::{
-    ArmCondition, CalledArm, CallerGate, CapOperand, CheckConstraintLike, ColumnLike, DataTypeLike,
-    DatabaseLike, Deployment, EnumerationKind, ForeignKeyLike, FunctionLike, GrantArm, GrantedTo,
-    HelperArm, HelperSet, JoinedRow, ParentArm, Restriction, Returned, RowCap, SessionSetting,
-    SettingComparison, SettingContent, SettingPresence, SettingValue, TableLike, TimeBound,
-    TimeComparison, UnsetSetting, WalkArm,
+    ArmCondition, CalledArm, CallerGate, CapOperand, CheckConstraintLike, ColumnLike,
+    ComparisonOperands, DataTypeLike, DatabaseLike, Deployment, EnumerationKind, ForeignKeyLike,
+    FunctionLike, GrantArm, GrantedTo, HelperArm, HelperSet, JoinedRow, ParentArm, Restriction,
+    Returned, RowCap, SessionSetting, SettingComparison, SettingContent, SettingPresence,
+    SettingValue, TableLike, TimeBound, TimeComparison, UnsetSetting, WalkArm,
 };
 use crate::types::{ColumnKind, ColumnName, RequestNormalization, TypeName};
 use sql_traits::errors::{HelperSetError, LookupError};
@@ -221,22 +221,6 @@ pub(crate) enum HelperRefusal {
         table: String,
         /// The column compared with the caller.
         column: String,
-    },
-    /// An arm compares a row of its columns with each row of a set the request carries,
-    /// while a check carries no set of rows to compare them with.
-    #[error(
-        "declared helper '{function}' compares columns {columns} of '{table}' with each row \
-         of the set of rows '{setting}', while a check carries no set of rows"
-    )]
-    ComparedRowSet {
-        /// The helper.
-        function: String,
-        /// The grant table.
-        table: String,
-        /// The compared columns, joined by `, `.
-        columns: String,
-        /// The setting holding the set of rows.
-        setting: String,
     },
     /// A request value is compared with arms whose rows depend on the request.
     #[error(
@@ -2445,107 +2429,81 @@ fn helper_grant<DB: DatabaseLike>(
 }
 
 /// Whom a grant arm's rows admit by the comparisons with the request every one of them
-/// meets, a caller or another principal the request acts for compared alone, or values
-/// and sets the request carries, any number of them.
+/// meets, a caller or another principal the request acts for compared alone, or values,
+/// sets and sets of rows the request carries, any number of them.
 ///
 /// A principal compared beside another comparison is the value the request carries for
 /// it, matched on the arm's one row with the others. A tuple names one subject, so the
-/// caller compared beside another comparison is refused, and so is a set of rows, which
-/// no check carries.
+/// caller compared beside another comparison is refused.
 fn request_grantee<DB: DatabaseLike>(
     function: &str,
     table: &DB::Table,
     compared: &[SettingComparison<'_, DB>],
     registry: &FunctionRegistry,
 ) -> Result<HelperGrantee, HelperRefusal> {
-    let column = |compared: &SettingComparison<'_, DB>| {
-        sole_column(function, table, compared)
-            .map(|column| ColumnName::from_stored(column.stored_column_name()))
-    };
+    let column = |column: &DB::Column| ColumnName::from_stored(column.stored_column_name());
     if let [only] = compared {
-        match only.value() {
-            SettingValue::Principal { kind, .. } => {
+        match only.operands() {
+            ComparisonOperands::Principal {
+                column: principal,
+                kind,
+                ..
+            } => {
                 return Ok(HelperGrantee::Principal {
-                    principal_column: column(only)?,
-                    principal_type: TypeName::try_from(kind.clone()).map_err(|_| {
+                    principal_column: column(principal),
+                    principal_type: TypeName::try_from((*kind).to_string()).map_err(|_| {
                         HelperRefusal::UnspellablePrincipalType {
                             function: function.to_string(),
-                            kind: kind.clone(),
+                            kind: (*kind).to_string(),
                         }
                     })?,
                 });
             }
-            SettingValue::Caller(_) => {
+            ComparisonOperands::Caller { column: user, .. } => {
                 return Ok(HelperGrantee::Caller {
-                    user_column: column(only)?,
+                    user_column: column(user),
                 });
             }
-            SettingValue::Set { .. } | SettingValue::Scalar(_) | SettingValue::RowSet { .. } => {}
+            ComparisonOperands::Scalar { .. }
+            | ComparisonOperands::Set { .. }
+            | ComparisonOperands::RowSet { .. } => {}
         }
     }
     let compared = compared
         .iter()
         .map(|compared| {
-            let source = match compared.value() {
-                value @ SettingValue::Set { .. } => {
-                    DeclaredSource::whole(compared.setting(), value.clone())
-                }
-                SettingValue::Scalar(_) | SettingValue::Principal { .. } => {
-                    compared_scalar(function, compared, registry)?
-                }
-                SettingValue::Caller(_) => {
+            let (source, value_columns) = match compared.operands() {
+                ComparisonOperands::RowSet { columns } => (
+                    DeclaredSource::whole(compared.setting(), compared.value().clone()),
+                    columns
+                        .iter()
+                        .map(|(compared, _)| column(compared))
+                        .collect(),
+                ),
+                ComparisonOperands::Set { column: member, .. } => (
+                    DeclaredSource::whole(compared.setting(), compared.value().clone()),
+                    vec![column(member)],
+                ),
+                ComparisonOperands::Scalar { column: member, .. }
+                | ComparisonOperands::Principal { column: member, .. } => (
+                    compared_scalar(function, compared, registry)?,
+                    vec![column(member)],
+                ),
+                ComparisonOperands::Caller { column: user, .. } => {
                     return Err(HelperRefusal::CallerBesideRequestValues {
                         function: function.to_string(),
                         table: table_identity(table).to_string(),
-                        column: sole_column(function, table, compared)?
-                            .stored_column_name()
-                            .into_owned(),
+                        column: user.stored_column_name().into_owned(),
                     })
-                }
-                SettingValue::RowSet { .. } => {
-                    return Err(row_set_refusal(function, table, compared));
                 }
             };
             Ok(ComparedValue {
-                value_column: column(compared)?,
+                value_columns,
                 source,
             })
         })
         .collect::<Result<_, _>>()?;
     Ok(HelperGrantee::RequestValues { compared })
-}
-
-/// The column `compared` compares with one value or with each element of a set, refusing
-/// a row of columns compared with each row of a set of rows.
-fn sole_column<'db, DB: DatabaseLike>(
-    function: &str,
-    table: &DB::Table,
-    compared: &SettingComparison<'db, DB>,
-) -> Result<&'db DB::Column, HelperRefusal> {
-    match compared.columns() {
-        [column] => Ok(column),
-        _ => Err(row_set_refusal(function, table, compared)),
-    }
-}
-
-/// The refusal of `compared`, a row of columns of `table` compared with each row of a set
-/// of rows.
-fn row_set_refusal<DB: DatabaseLike>(
-    function: &str,
-    table: &DB::Table,
-    compared: &SettingComparison<'_, DB>,
-) -> HelperRefusal {
-    HelperRefusal::ComparedRowSet {
-        function: function.to_string(),
-        table: table_identity(table).to_string(),
-        columns: compared
-            .columns()
-            .iter()
-            .map(|column| column.stored_column_name())
-            .collect::<Vec<_>>()
-            .join(", "),
-        setting: compared.setting().name().to_string(),
-    }
 }
 
 /// Refuses `bounds` on rows of `table` where the ways a row meets them, each a condition

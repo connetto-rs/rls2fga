@@ -6,8 +6,8 @@ use crate::no_std_prelude::*;
 use crate::classifier::patterns::{ClassifiedExpr, PatternClass};
 use crate::generator::db_lookup::resolve_row_identity;
 use crate::generator::identity::{
-    typed_name_literal, typed_name_sql, wildcard_subject_literal, MAX_OBJECT_NAME_CHARS,
-    MAX_SUBJECT_NAME_BYTES,
+    encode_identity_sql, typed_name_literal, typed_name_sql, wildcard_subject_literal,
+    MAX_OBJECT_NAME_CHARS, MAX_SUBJECT_NAME_BYTES,
 };
 use crate::generator::ir::{
     GranteeSubject, MembershipGate, ShareComparison, TupleSource, TupleSourceKey,
@@ -1270,19 +1270,39 @@ pub(crate) fn render_tuple_source_inner<DB: DatabaseLike>(
             let mut context = String::new();
             let mut members = String::new();
             for comparison in compared {
-                let member_col_sql = quote_sql_identifier(comparison.member_col.as_str());
-                if !identity_cols.contains(&comparison.member_col)
-                    && !null_cols.contains(&member_col_sql)
-                {
-                    null_cols.push(member_col_sql.clone());
+                let member_cols_sql: Vec<String> = comparison
+                    .member_cols
+                    .iter()
+                    .map(|column| quote_sql_identifier(column.as_str()))
+                    .collect();
+                for (column, column_sql) in comparison.member_cols.iter().zip(&member_cols_sql) {
+                    if !identity_cols.contains(column) && !null_cols.contains(column_sql) {
+                        null_cols.push(column_sql.clone());
+                    }
                 }
                 if !context.is_empty() {
                     context.push_str(", ");
                     members.push_str(" and ");
                 }
                 let parameter_sql = quote_sql_string_literal(&comparison.row_parameter);
-                let _ = write!(context, "{parameter_sql}, {member_col_sql}::text");
-                let _ = write!(members, "{join_table}.{}", comparison.member_col);
+                let value_sql = match member_cols_sql.as_slice() {
+                    [column_sql] if !comparison.keys_a_row() => format!("{column_sql}::text"),
+                    columns_sql => encode_identity_sql(columns_sql.iter().map(String::as_str)),
+                };
+                let _ = write!(context, "{parameter_sql}, {value_sql}");
+                match comparison.member_cols.as_slice() {
+                    [column] if !comparison.keys_a_row() => {
+                        let _ = write!(members, "{join_table}.{column}");
+                    }
+                    columns => {
+                        let names = columns
+                            .iter()
+                            .map(|column| format!("{join_table}.{column}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let _ = write!(members, "({names})");
+                    }
+                }
             }
             let null_guards = null_cols
                 .iter()

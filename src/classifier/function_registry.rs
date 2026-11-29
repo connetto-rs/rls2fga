@@ -12,7 +12,7 @@ use crate::parser::function_analyzer::{
 };
 use crate::parser::names::{resolve_table_id, stored_relation_name, RoleKeyword};
 use crate::parser::sql_parser::{
-    DatabaseLike, Deployment, FunctionLike, SessionSetting, SetPacking, SettingContent,
+    DatabaseLike, Deployment, FunctionLike, RowField, SessionSetting, SetPacking, SettingContent,
     SettingPresence, SettingValue,
 };
 use crate::types::{ConditionParameterName, RequestNormalization, TableRef};
@@ -139,6 +139,27 @@ impl DeclaredSource {
             | SettingValue::Principal { .. }
             | SettingValue::Scalar(_)
             | SettingValue::RowSet { .. } => None,
+        }
+    }
+
+    /// Whether a check carries the source as a list, a set's elements or the keys of a
+    /// set of rows.
+    pub(crate) fn is_list(&self) -> bool {
+        matches!(
+            self.value,
+            SettingValue::Set { .. } | SettingValue::RowSet { .. }
+        )
+    }
+
+    /// The fields of a set of rows, in the order a comparison pairs them with its
+    /// columns, none for any other value.
+    pub(crate) fn row_fields(&self) -> &[RowField] {
+        match &self.value {
+            SettingValue::RowSet { fields } => fields,
+            SettingValue::Caller(_)
+            | SettingValue::Principal { .. }
+            | SettingValue::Scalar(_)
+            | SettingValue::Set { .. } => &[],
         }
     }
 

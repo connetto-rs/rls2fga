@@ -812,7 +812,8 @@ pub(crate) fn emit_membership_in_caller_set<DB: DatabaseLike>(
         condition,
         compared: vec![ShareComparison {
             row_parameter: row_parameter.to_string(),
-            member_col: member_column.clone(),
+            member_cols: vec![member_column.clone()],
+            row_fields: Vec::new(),
             request_parameter: request_parameter.to_string(),
             setting_key: source.setting_key().to_string(),
             normalization: source.normalization(),

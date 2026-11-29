@@ -21,9 +21,9 @@ use crate::generator::well_known::{member_relation, WellKnownTypes, HOLDER_OBJEC
 use crate::parser::sql_parser::DatabaseLike;
 use crate::types::RecordContextValue;
 use crate::types::{
-    BoundQuery, ColumnKind, ColumnRead, ContextRendering, Guard, ObjectKey, Record, RecordContext,
-    RecordContextEntry, RecordDerivation, RecordDescription, RecordTemplate, ReplayScope,
-    SubjectKey, ValueSource,
+    BoundQuery, ColumnKind, ColumnRead, ContextRendering, ContextSource, Guard, ObjectKey, Record,
+    RecordContext, RecordContextEntry, RecordDerivation, RecordDescription, RecordTemplate,
+    ReplayScope, SubjectKey, ValueSource,
 };
 use crate::types::{ColumnName, RelationName, TableId, TypeName};
 
@@ -251,8 +251,10 @@ fn carry_context_column<DB: DatabaseLike>(
     guards.push(not_null(table, column, db));
     entries.push(RecordContextEntry {
         key: key.to_string(),
-        value: value_column(table, column, db),
-        rendering: ContextRendering::Json,
+        value: ContextSource::Cell {
+            value: value_column(table, column, db),
+            rendering: ContextRendering::Json,
+        },
     });
 }
 
@@ -840,8 +842,10 @@ pub(crate) fn describe_tuple_source<DB: DatabaseLike>(
                         condition: condition.clone(),
                         entries: vec![RecordContextEntry {
                             key: row_parameter.clone(),
-                            value: value_column(table, column, db),
-                            rendering,
+                            value: ContextSource::Cell {
+                                value: value_column(table, column, db),
+                                rendering,
+                            },
                         }],
                     }),
                 },
@@ -866,19 +870,29 @@ pub(crate) fn describe_tuple_source<DB: DatabaseLike>(
         } => {
             let mut entries = Vec::with_capacity(compared.len() + temporal_context.len());
             let mut guards = Vec::with_capacity(compared.len());
-            for (index, comparison) in compared.iter().enumerate() {
+            for comparison in compared {
+                let value = match comparison.member_cols.as_slice() {
+                    [column] if !comparison.keys_a_row() => ContextSource::Cell {
+                        value: value_column(join_table, column, db),
+                        rendering: ContextRendering::SqlText,
+                    },
+                    columns => ContextSource::Key(
+                        columns
+                            .iter()
+                            .map(|column| value_column(join_table, column, db))
+                            .collect(),
+                    ),
+                };
                 entries.push(RecordContextEntry {
                     key: comparison.row_parameter.clone(),
-                    value: value_column(join_table, &comparison.member_col, db),
-                    rendering: ContextRendering::SqlText,
+                    value,
                 });
-                // Two comparisons may read one column, which needs one guard.
-                if compared
-                    .iter()
-                    .take(index)
-                    .all(|earlier| earlier.member_col != comparison.member_col)
-                {
-                    guards.push(not_null(join_table, &comparison.member_col, db));
+                for column in &comparison.member_cols {
+                    // Two comparisons may read one column, which needs one guard.
+                    let guard = not_null(join_table, column, db);
+                    if !guards.contains(&guard) {
+                        guards.push(guard);
+                    }
                 }
             }
             if temporal_context.is_empty() {

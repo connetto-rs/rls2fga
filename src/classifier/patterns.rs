@@ -1040,9 +1040,10 @@ pub enum HelperGrantee {
         /// Column holding the caller.
         user_column: ColumnName,
     },
-    /// `<value column> = <value>` or `<value column> = ANY (<set>)`, one comparison or
-    /// more, each row admitting whoever presents its values as the values the request
-    /// carries or among the sets it carries, every comparison holding on that one row.
+    /// `<value column> = <value>`, `<value column> = ANY (<set>)` or `(<value columns>)
+    /// IN (<set of rows>)`, one comparison or more, each row admitting whoever presents its
+    /// values as the values the request carries or among the sets it carries, every
+    /// comparison holding on that one row.
     RequestValues {
         /// The comparisons, in the order the condition writes them.
         compared: Vec<ComparedValue>,
@@ -1084,15 +1085,17 @@ impl HelperGrantee {
         };
         named
             .into_iter()
-            .chain(compared.iter().map(|compared| &compared.value_column))
+            .chain(compared.iter().flat_map(|compared| &compared.value_columns))
     }
 }
 
-/// A grant table's column compared with a value or a set the request carries.
+/// A grant table's columns compared with a value, a set or a set of rows the request
+/// carries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComparedValue {
-    /// Column whose value the request has to present.
-    pub value_column: ColumnName,
+    /// Columns whose values the request has to present, one for a value or a set and one
+    /// for each field of a set of rows, in the order the deployment declares the fields.
+    pub value_columns: Vec<ColumnName>,
     /// The declared value or set, carrying the parameter the caller supplies.
     pub source: DeclaredSource,
 }

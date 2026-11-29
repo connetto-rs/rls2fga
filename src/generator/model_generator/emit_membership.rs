@@ -2706,7 +2706,7 @@ fn helper_grant_parts<DB: DatabaseLike>(
         HelperGrantee::RequestValues { compared } => {
             let compared: Vec<_> = compared
                 .iter()
-                .map(|compared| (&compared.value_column, &compared.source))
+                .map(|compared| (compared.value_columns.as_slice(), &compared.source))
                 .collect();
             let share = RequestShares {
                 table: &grant.table,
@@ -4112,11 +4112,12 @@ fn caller_grant_relation<DB: DatabaseLike>(
 
 /// The rows of a table admitting whoever presents the values the request compares with
 /// each row's, every comparison holding on the row, each with the one value its source
-/// carries or with one of the set's.
+/// carries, with one of the set's or, for a row of columns, with one of the set of rows'.
 struct RequestShares<'a> {
     table: &'a TableId,
-    /// Each compared column beside the value or set it is compared with.
-    compared: &'a [(&'a ColumnName, &'a DeclaredSource)],
+    /// The columns each comparison reads beside the value, set or set of rows it is
+    /// compared with.
+    compared: &'a [(&'a [ColumnName], &'a DeclaredSource)],
 }
 
 impl RequestShares<'_> {
@@ -4125,9 +4126,11 @@ impl RequestShares<'_> {
     /// where the table has no row identity.
     ///
     /// Each row is an object of its own, so one condition parameter per comparison carries
-    /// its value, and the condition holds where every comparison does on that row. A group
-    /// kept by the statement time compares its row's bound with the request clock in the
-    /// same condition, and a group whose bound has no condition admits nobody.
+    /// its value, and the condition holds where every comparison does on that row. A row
+    /// of columns compared with a set of rows carries the key its values join into, which
+    /// the caller lists for each row it presents. A group kept by the statement time
+    /// compares its row's bound with the request clock in the same condition, and a group
+    /// whose bound has no condition admits nobody.
     fn gates<DB: DatabaseLike>(
         &self,
         groups: Vec<(String, ResidualPredicates)>,
@@ -4154,10 +4157,19 @@ impl RequestShares<'_> {
             reserve_temporal_clocks(&extra_predicates, ctx.condition_parameters, &mut namespace);
             let mut compared = Vec::with_capacity(self.compared.len());
             let mut spec: Option<ConditionSpec> = None;
-            for (column, source) in self.compared {
-                let row_parameter = namespace.allocate_row(column.as_str());
+            for (columns, source) in self.compared {
+                let row_parameter = match columns {
+                    [column] => namespace.allocate_row(column.as_str()),
+                    _ => namespace.allocate_row(
+                        &columns
+                            .iter()
+                            .map(ColumnName::as_str)
+                            .collect::<Vec<_>>()
+                            .join("_"),
+                    ),
+                };
                 let request_parameter = source.condition_parameter();
-                let comparison = if source.packing().is_some() {
+                let comparison = if source.is_list() {
                     RequestComparison::CallerSetHolds
                 } else {
                     RequestComparison::CallerValueEquals
@@ -4173,7 +4185,12 @@ impl RequestShares<'_> {
                 });
                 compared.push(ShareComparison {
                     row_parameter: row_parameter.to_string(),
-                    member_col: (*column).clone(),
+                    member_cols: columns.to_vec(),
+                    row_fields: source
+                        .row_fields()
+                        .iter()
+                        .map(|field| field.name.clone())
+                        .collect(),
                     request_parameter: request_parameter.to_string(),
                     setting_key: source.setting_key().to_string(),
                     normalization: source.normalization(),
@@ -4219,13 +4236,16 @@ impl RequestShares<'_> {
                     monotone: gate.monotone,
                 })
                 .collect();
-            // The first comparison's column keys the source as its member column, and
-            // every further comparison names its own.
+            // The first comparison's first column keys the source as its member column, and
+            // every other column names itself.
             let mut inputs = Vec::with_capacity(compared.len() * 6);
             for (index, compared) in compared.iter().enumerate() {
-                if index > 0 {
-                    inputs.push(compared.member_col.as_str());
-                }
+                let named = if index == 0 {
+                    compared.member_cols.get(1..).unwrap_or_default()
+                } else {
+                    compared.member_cols.as_slice()
+                };
+                inputs.extend(named.iter().map(ColumnName::as_str));
                 inputs.extend([
                     compared.row_parameter.as_str(),
                     compared.request_parameter.as_str(),
@@ -4241,7 +4261,7 @@ impl RequestShares<'_> {
             let key = membership_source_key(
                 table,
                 &identity_cols,
-                &first.member_col,
+                first.member_cols.first()?,
                 &extra_predicates,
                 Some(MembershipSourceGate {
                     condition: &condition,
@@ -4311,7 +4331,7 @@ pub(crate) fn emit_membership_on_request_values<DB: DatabaseLike>(
     };
     let compared: Vec<_> = compared
         .iter()
-        .map(|compared| (&compared.value_column, &compared.source))
+        .map(|compared| (compared.value_columns.as_slice(), &compared.source))
         .collect();
     let share = RequestShares {
         table: join_table,
@@ -4480,7 +4500,7 @@ pub(crate) fn emit_request_value_in_helper_set<DB: DatabaseLike>(
     for arm in &test.arms {
         let share = RequestShares {
             table: &arm.table,
-            compared: &[(&arm.value_column, &test.source)],
+            compared: &[(core::slice::from_ref(&arm.value_column), &test.source)],
         };
         let groups = grant_row_groups(
             &GrantRows::Matching {

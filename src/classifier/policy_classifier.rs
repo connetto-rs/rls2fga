@@ -531,7 +531,8 @@ fn compared_key_refusal<DB: DatabaseLike>(
             ..
         }) => compared
             .iter()
-            .find_map(|compared| check(join_table, &compared.value_column))
+            .flat_map(|compared| &compared.value_columns)
+            .find_map(|column| check(join_table, column))
             .or_else(|| {
                 pairs.iter().find_map(|pair| {
                     check(join_table, &pair.join_column)
