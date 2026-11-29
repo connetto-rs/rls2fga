@@ -6,8 +6,8 @@ use rls2fga::classifier::function_registry::FunctionRegistry;
 use rls2fga::parser::sql_parser::Deployment;
 use rls2fga::translator::{Translation, TranslatorBuilder};
 use rls2fga::types::{
-    ActionAnswer, ActionJudgement, ActionStatement, ColumnName, ConfidenceLevel, Holding,
-    RowVersion, TableId, TranslationNote, TypeName, ViewPath,
+    ActionAnswer, ActionJudgement, ActionStatement, BelowThresholdCause, ColumnName,
+    ConfidenceLevel, Holding, RowVersion, TableId, TranslationNote, TypeName, ViewPath,
 };
 
 use crate::support::deployment::{caller_deployment_acting_as, db, deployment};
@@ -492,22 +492,29 @@ fn a_view_condition_below_the_threshold_is_reported_and_moves_nothing() {
         "WITH (check_option = cascaded)",
         "CAST(parent_id AS TEXT) ~ '^1'",
     ));
-    let lost: Vec<String> = translation
+    let lost: Vec<(String, &[BelowThresholdCause])> = translation
         .notes()
         .iter()
         .filter_map(|note| match note {
-            TranslationNote::ClauseBelowThreshold { table, clause, .. } => {
-                Some(format!("{table} {clause}"))
-            }
+            TranslationNote::ClauseBelowThreshold {
+                table,
+                clause,
+                causes,
+                ..
+            } => Some((format!("{table} {clause}"), causes.as_slice())),
             _ => None,
         })
         .collect();
+    let refused = [BelowThresholdCause::Refused(
+        "Operator '~' has no translation".to_string(),
+    )];
     assert_eq!(
         lost,
         [
-            "public.resource_moves USING",
-            "public.resource_moves WITH CHECK"
-        ]
+            ("public.resource_moves USING".to_string(), &refused[..]),
+            ("public.resource_moves WITH CHECK".to_string(), &refused[..])
+        ],
+        "a view's condition names its refusal as a table policy does"
     );
     assert_eq!(
         answer(&translation, ActionStatement::Update),

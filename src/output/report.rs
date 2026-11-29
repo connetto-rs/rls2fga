@@ -213,7 +213,8 @@ fn edge_parent(edges: &crate::classifier::patterns::TreeEdges) -> String {
     columns.join(" and ")
 }
 
-fn format_pattern(pattern: &crate::classifier::patterns::PatternClass) -> String {
+/// `pattern` as the report names it.
+pub(crate) fn format_pattern(pattern: &crate::classifier::patterns::PatternClass) -> String {
     use crate::classifier::patterns::PatternClass;
     match pattern {
         PatternClass::P1NumericThreshold(NumericThreshold {

@@ -52,7 +52,7 @@ pub use identifiers::{
     ConditionParameterNameError, RelationName, RelationNameError, TableId, TableRef, TypeName,
     TypeNameError,
 };
-pub use notes::{NoteSeverity, TranslationNote};
+pub use notes::{BelowThresholdCause, NoteSeverity, TranslationNote};
 pub use patterns::{
     AttributeLiteral, AttributeOperator, AttributePredicate, AttributeTest, ConfidenceLevel,
     ContextWitness, PolicyCommand, RolePrivilege, TemporalKind,
