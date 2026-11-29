@@ -152,6 +152,31 @@ fn caps_by_a_literal_kind_or_by_the_row_kind_translate() {
         .expect("the schema translates");
 }
 
+/// A cap lifted while the request leaves unset a caller it may leave unset translates,
+/// the lift reading the request omitting the caller.
+#[test]
+fn a_cap_lifted_while_the_caller_is_unset_translates() {
+    let schema = INSTALLATION_CAPS.replace(
+        "authz.acting_installation_id() IS NULL",
+        "authz.caller_id() IS NULL",
+    );
+    for policy in ["organizations_select", "resources_select"] {
+        let using = using_of(&schema, CAP_HELPERS, policy);
+        assert!(
+            !matches!(using.pattern, PatternClass::Unknown(_)),
+            "{policy}: {:?}",
+            using.pattern
+        );
+    }
+    let model = installation_translator(CAP_HELPERS)
+        .translate(&db_of(&schema))
+        .expect("the schema plans")
+        .outputs()
+        .expect("the schema translates")
+        .model();
+    assert!(model.contains("app_user_id_absent"), "{model}");
+}
+
 /// Team members an installation acting for their user may administer, through the
 /// membership each member row joins. `administered_teams` caps a member row by its
 /// membership's organization beside the literal kind `organization`, `capped_teams` by the
@@ -609,16 +634,6 @@ CREATE POLICY organizations_noted ON organizations FOR SELECT
             "organizations_select",
             "declared helper 'authz.member_organizations' calls 'authz.undeclared_kinds', \
              which is not declared",
-        ),
-        (
-            INSTALLATION_CAPS.replace(
-                lifted,
-                "NULLIF(current_setting('app.user_id', true), '')::uuid IS NULL",
-            ),
-            "organizations_select",
-            "declared helper 'authz.member_organizations' lifts its cap where setting \
-             'app.user_id' reads NULL, which the deployment does not declare as one value a \
-             request may leave unset",
         ),
         (
             INSTALLATION_CAPS.replace(
@@ -1205,17 +1220,6 @@ fn arms_kept_while_a_setting_is_unset_are_refused_where_the_model_cannot_gate_th
             format!(
                 "{kept} 'app.installation_id' reads NULL, but reads it through current_setting \
                  without missing_ok, which raises 42704"
-            ),
-        ),
-        (
-            personal.replace(
-                unset,
-                "NULLIF(current_setting('app.user_id', true), '')::uuid IS NULL",
-            ),
-            "resource_notes_select",
-            format!(
-                "{kept} 'app.user_id' reads NULL, which the deployment does not declare as one \
-                 value a request may leave unset"
             ),
         ),
     ] {
