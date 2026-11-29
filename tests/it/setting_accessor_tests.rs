@@ -156,6 +156,31 @@ fn an_accessor_hiding_a_value_every_request_sets_is_refused() {
     }
 }
 
+/// `current_setting` without `missing_ok` raises `42704` for a request that never set the
+/// installation, where the model reads it absent, so its absence test is refused, through
+/// the accessor and inline alike.
+#[test]
+fn an_absence_test_of_a_read_without_missing_ok_is_refused() {
+    let schema = ACCESSORS.replace(
+        "current_setting('app.installation_id', true)",
+        "current_setting('app.installation_id')",
+    );
+    let policies = classified(&translator(true), &schema);
+    for policy in ["installation_absent_wrapped", "installation_absent_inline"] {
+        let using = using_of(&policies, policy);
+        assert_eq!(using.confidence, ConfidenceLevel::D, "{policy}: {using:?}");
+        let PatternClass::Unknown(UnclassifiedExpr { reason, .. }) = &using.pattern else {
+            panic!("{policy} should be refused");
+        };
+        assert!(
+            reason.contains(
+                "'app.installation_id' is read through current_setting without missing_ok"
+            ),
+            "{policy}: {reason}"
+        );
+    }
+}
+
 /// A body wrapping the read in `NULLIF` against another value than `''` changes the
 /// value the request carries, so it stays a body no reader reads.
 #[test]
