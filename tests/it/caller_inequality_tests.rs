@@ -194,3 +194,40 @@ fn a_bare_read_of_a_caller_a_request_may_leave_unset_is_refused() {
         );
     }
 }
+
+/// A cast that can rename either side compares values the model does not, so the clause
+/// is never read as the rows naming the caller.
+#[test]
+fn a_renaming_cast_on_either_side_is_not_read_as_the_callers_rows() {
+    for clause in [
+        "shared AND user_id::varchar(4) IS DISTINCT FROM (SELECT authz.caller_id())::varchar(4)",
+        "shared AND user_id IS DISTINCT FROM (SELECT authz.caller_id())::varchar(4)::uuid",
+    ] {
+        let classified = classify(unset_caller(), clause);
+        assert!(
+            !matches!(
+                classified.pattern,
+                PatternClass::MembershipExclusion(MembershipExclusion { ref subtract, .. })
+                    if matches!(subtract.as_slice(), [ExcludedSet::Owner(_)])
+            ),
+            "`{clause}`: {classified:?}"
+        );
+    }
+}
+
+/// The report names the column whose rows naming the caller the grant leaves out.
+#[test]
+fn the_report_names_the_column_compared_with_the_caller() {
+    let sql = format!(
+        "{GRANTS} CREATE POLICY grants_read ON grants FOR SELECT \
+         USING (shared AND user_id IS DISTINCT FROM (SELECT authz.caller_id()));"
+    );
+    let report = TranslatorBuilder::new(deployment([unset_caller()]))
+        .build()
+        .translate(&db(&sql))
+        .expect("the schema translates")
+        .outputs()
+        .expect("every clause should translate")
+        .report();
+    assert!(report.contains(" but not user_id = user"), "{report}");
+}
