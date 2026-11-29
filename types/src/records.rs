@@ -1842,9 +1842,7 @@ mod tests {
                 &Row::of(&[("namespace_id", namespace), ("id", id)]),
             )
             .expect("the row evaluates");
-            let [record] = records.as_slice() else {
-                panic!("one record, got {records:?}");
-            };
+            let [record] = <[Record; 1]>::try_from(records).expect("the row states one record");
             record
                 .context
                 .as_ref()

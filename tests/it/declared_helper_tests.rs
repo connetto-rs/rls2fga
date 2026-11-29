@@ -2029,16 +2029,28 @@ fn a_grant_arm_compared_with_a_set_of_rows_admits_whoever_presents_its_key() {
                 row_fields,
                 ..
             } => Some((
-                parameter.as_str(),
-                *is_list,
-                row_fields.iter().map(String::as_str).collect::<Vec<_>>(),
+                (
+                    parameter.as_str(),
+                    *is_list,
+                    row_fields.iter().map(String::as_str).collect::<Vec<_>>(),
+                ),
+                note.message(),
             )),
             _ => None,
         })
         .collect();
+    let [(contract, message)] =
+        <[_; 1]>::try_from(contracts).expect("the caller supplies one parameter");
     assert_eq!(
-        contracts,
-        [("app_link_rows", true, vec!["namespace_id", "id"])]
+        contract,
+        ("app_link_rows", true, vec!["namespace_id", "id"])
+    );
+    assert!(
+        message.contains(
+            "whose fields 'namespace_id', 'id' all hold a value, their text as PostgreSQL \
+             renders each in its declared type joined in that order by encode_identity"
+        ),
+        "{message}"
     );
 }
 
