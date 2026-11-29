@@ -2300,6 +2300,7 @@ impl HeldStep<'_> {
                 excluded: Vec::new(),
                 carried_caller: None,
                 absent: Vec::new(),
+                carried: Vec::new(),
                 rows: GrantRows::Matching {
                     predicates: Vec::new(),
                 },
@@ -2787,7 +2788,8 @@ fn request_gated_grant_parts<DB: DatabaseLike>(
 }
 
 /// `parts`, the objects a grant arm returns, kept only while the request carries the caller
-/// the arm's gate requires and leaves absent every value the arm requires unset.
+/// the arm's gate requires and every value the arm requires set, and leaves absent every
+/// value the arm requires unset.
 fn request_gated<DB: DatabaseLike>(
     grant: &HelperGrant,
     parts: Vec<UsersetExpr>,
@@ -2796,17 +2798,22 @@ fn request_gated<DB: DatabaseLike>(
     table_plan: &mut TypePlan,
     all_types: &mut BTreeMap<TypeName, TypePlan>,
 ) -> Vec<UsersetExpr> {
-    if grant.carried_caller.is_none() && grant.absent.is_empty() {
+    if grant.carried_caller.is_none() && grant.absent.is_empty() && grant.carried.is_empty() {
         return parts;
     }
     let Some(granted) = combine_union(parts) else {
         return Vec::new();
     };
     let mut name = stored_relation_name(grant.table.name());
-    let mut required = Vec::with_capacity(grant.absent.len() + 1);
+    let mut required = Vec::with_capacity(grant.absent.len() + grant.carried.len() + 1);
     if let Some(caller) = &grant.carried_caller {
         name.push_str("_carrying_caller");
         required.push(RequestFormula::Presence(PresenceAtom::new(caller, true)));
+    }
+    for source in &grant.carried {
+        name.push_str("_carrying_");
+        name.push_str(source.condition_parameter().as_str());
+        required.push(RequestFormula::Presence(PresenceAtom::new(source, true)));
     }
     for source in &grant.absent {
         name.push_str("_omitting_");
@@ -3829,6 +3836,7 @@ fn set_subjects<DB: DatabaseLike>(
                     && named.held.is_none()
                     && named.carried_caller.is_none()
                     && named.absent.is_empty()
+                    && named.carried.is_empty()
                     && named.time_bounds.is_empty()
                     && (named.returns_the_caller() || named.grantee == HelperGrantee::Anyone))
         });
