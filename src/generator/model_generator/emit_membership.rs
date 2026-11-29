@@ -10,7 +10,9 @@ use super::emit_requests::{
 use super::*;
 
 use crate::classifier::expansion::ExpansionState;
-use crate::classifier::recognizers::{owner_key_of, resolve_membership_pairing, MembershipPairing};
+use crate::classifier::recognizers::{
+    owner_key_of, resolve_membership_pairing, HelperSets, MembershipPairing,
+};
 use crate::generator::tuple_generator::{
     quote_sql_identifier, quote_sql_string_literal, render_attribute_test,
 };
@@ -419,7 +421,9 @@ pub(super) fn apply_membership_read_scope<DB: DatabaseLike>(
             .iter()
             .filter(|relation| *relation != join_table)
             .filter_map(|relation| {
-                match table_readability(relation, ctx.db, ctx.registry, &ExpansionState::new()) {
+                let helper_sets = HelperSets::new(ctx.db, ctx.registry.deployment());
+                let state = ExpansionState::new(&helper_sets);
+                match table_readability(relation, ctx.db, ctx.registry, &state) {
                     TableReadability::RequestGated { gates } => Some(gates),
                     _ => None,
                 }

@@ -10,6 +10,7 @@ use crate::classifier::patterns::*;
 use crate::classifier::readability::{
     table_readability, MembershipRead, ReadGate, TableReadability,
 };
+use crate::classifier::recognizers::HelperSets;
 use crate::clock::{cel_duration, ClockParameter, ClockReading, ClockThreshold};
 use crate::generator::action_relations::action_answers;
 use crate::generator::db_lookup::{
@@ -2391,7 +2392,13 @@ fn membership_read_scope<'a, DB: DatabaseLike>(
     }
     memo.entry(join_table.clone())
         .or_insert_with(|| {
-            table_readability(join_table, ctx.db, ctx.registry, &ExpansionState::new())
+            let helper_sets = HelperSets::new(ctx.db, ctx.registry.deployment());
+            table_readability(
+                join_table,
+                ctx.db,
+                ctx.registry,
+                &ExpansionState::new(&helper_sets),
+            )
         })
         .read_by(check)
 }

@@ -4,12 +4,12 @@ use crate::types::AttributeLiteral;
 use alloc::borrow::Cow;
 
 /// Recognize membership reached through a closure table.
-pub fn recognize_p19_indirect_membership<DB: DatabaseLike>(
+pub fn recognize_p19_indirect_membership<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     outer_table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<ClassifiedExpr> {
     let rewritten = membership_exists_from_in_subquery(expr, db, registry, outer_table);
     let select = readable_exists_select(rewritten.as_ref().unwrap_or(expr))?;
@@ -747,13 +747,13 @@ fn far_in_list(conjunct: &Expr) -> Option<(Expr, Vec<Expr>)> {
     (!values.is_empty()).then_some((column.as_ref().clone(), values))
 }
 
-fn far_variant_extras<DB: DatabaseLike>(
+fn far_variant_extras<'db, DB: DatabaseLike>(
     base: Vec<ResidualPredicate>,
     in_lists: &[(Expr, Vec<Expr>)],
     scope: &MembershipScope<'_>,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
     zoned: &[String],
 ) -> Option<Vec<ResidualPredicates>> {
     if in_lists.is_empty() {

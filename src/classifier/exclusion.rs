@@ -71,14 +71,14 @@ pub(crate) enum NullableExclusion {
     clippy::too_many_arguments,
     reason = "db, registry, table and state are four separate borrows the recursion threads through"
 )]
-pub(crate) fn try_membership_exclusion<DB: DatabaseLike>(
+pub(crate) fn try_membership_exclusion<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
     command: PolicyCommand,
     depth: u32,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
     see_through_functions: bool,
 ) -> Result<Option<ClassifiedExpr>, ExclusionError> {
     if !see_through_functions && !has_exclusion_conjunct(expr, depth) {
@@ -171,13 +171,13 @@ pub(crate) fn try_membership_exclusion<DB: DatabaseLike>(
 /// logic too, since `AND` distributes over `OR` there as well, and an arm left unknown keeps
 /// no row on either side. `None` where `expr` is no `OR`, where no arm is a blocklist alone,
 /// or past the classifier's depth bound.
-pub(crate) fn try_spared_exclusion<DB: DatabaseLike>(
+pub(crate) fn try_spared_exclusion<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
     command: PolicyCommand,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<ClassifiedExpr> {
     let mut disjuncts = Vec::new();
     if !collect_disjuncts(expr, 0, &mut disjuncts) || disjuncts.len() < 2 {
@@ -315,13 +315,13 @@ fn has_exclusion_conjunct(expr: &Expr, depth: u32) -> bool {
     clippy::too_many_arguments,
     reason = "db, registry, table and state are four separate borrows the recursion threads through"
 )]
-fn collect_conjuncts<DB: DatabaseLike>(
+fn collect_conjuncts<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
     depth: u32,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
     see_through_functions: bool,
     positives: &mut Vec<Expr>,
     subtract: &mut Vec<ExcludedSet>,
@@ -460,18 +460,19 @@ pub(crate) fn table_guarded_by_rls<DB: DatabaseLike>(db: &DB, table: &TableId) -
     false
 }
 
-fn exclusion_conjunct<DB: DatabaseLike>(
+fn exclusion_conjunct<'db, DB: DatabaseLike>(
     conjunct: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Result<Option<ExcludedSet>, ExclusionError> {
     let conjunct = unparenthesize(conjunct);
-    if let Some(pairs) = recognize_excluded_pairs(conjunct, db, registry, table) {
+    let helper_sets = state.helper_sets();
+    if let Some(pairs) = recognize_excluded_pairs(conjunct, db, registry, table, helper_sets) {
         return excluded_pairs(pairs?, db, table).map(|pairs| Some(ExcludedSet::Pairs(pairs)));
     }
-    if let Some(helper) = recognize_excluded_helper(conjunct, db, registry, table) {
+    if let Some(helper) = recognize_excluded_helper(conjunct, db, registry, table, helper_sets) {
         return excluded_helper(helper?, db, table).map(|helper| Some(ExcludedSet::Helper(helper)));
     }
     let positive = match conjunct {
@@ -575,12 +576,12 @@ fn exclusion_conjunct<DB: DatabaseLike>(
 /// the function is then `NULL`, which `NOT` keeps and the row is hidden, while no tuple
 /// flags the row. Beside another flag under `OR` a `NULL` stays `NULL` wherever that flag
 /// is false, so every call of a union is held to the same.
-fn excluded_flag<DB: DatabaseLike>(
+fn excluded_flag<'db, DB: DatabaseLike>(
     positive: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Result<Option<ExcludedSet>, ExclusionError> {
     let Some(flag) = classify_flag(positive, db, registry, table, state) else {
         return Ok(None);
@@ -623,12 +624,12 @@ fn nullable_column<'c, DB: DatabaseLike>(
 
 /// The flag `positive` tests, read through the declared functions it calls, the union of
 /// the flags an `OR` joins, `None` where it tests none.
-fn classify_flag<DB: DatabaseLike>(
+fn classify_flag<'db, DB: DatabaseLike>(
     positive: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<Result<ClassifiedExpr, ExclusionError>> {
     let positive = unparenthesize(positive);
     if let Expr::BinaryOp {
@@ -699,12 +700,12 @@ fn classify_flag<DB: DatabaseLike>(
 ///
 /// The call is classified against the edge table, as a flag on the edge row, and that flag
 /// is climbed to from the guarded row one edge below.
-pub(crate) fn classify_parent_flag<DB: DatabaseLike>(
+pub(crate) fn classify_parent_flag<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<Result<ClassifiedExpr, ExclusionError>> {
     let parent = recognize_parent_flag(expr, db, table)?;
     let edge = parent.edge.to_string();
@@ -721,12 +722,12 @@ pub(crate) fn classify_parent_flag<DB: DatabaseLike>(
 /// A `STRICT` call is `NULL` on an edge row lacking an argument, which keeps the edge row
 /// out, so a nullable argument is refused unless it is the edge's child or the one column
 /// every flag inside climbs, whose `NULL` links no parent either.
-fn flag_below<DB: DatabaseLike>(
+fn flag_below<'db, DB: DatabaseLike>(
     flag: ClassifiedExpr,
     parent: &ParentFlag,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<Result<ClassifiedExpr, ExclusionError>> {
     match flag.pattern {
         PatternClass::P29FlaggedRow(flagged) => Some(
@@ -920,12 +921,12 @@ fn unproven_projection<DB: DatabaseLike>(
 }
 
 /// Accept only `P4`, excluding caller-set and parent-inheritance patterns.
-fn membership_from_positive<DB: DatabaseLike>(
+fn membership_from_positive<'db, DB: DatabaseLike>(
     positive: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<ExistsMembership> {
     let classified = match positive {
         Expr::Exists { .. } => recognize_p4(positive, db, registry, table, state),
@@ -969,6 +970,7 @@ fn declared_not_null<DB: DatabaseLike>(db: &DB, table: &DB::Table, column: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classifier::recognizers::HelperSets;
     use crate::parser::expr::parse_expr_for_tests as parse_expr;
     use crate::parser::sql_parser::parse_schema;
     use crate::test_support::caller;
@@ -1003,7 +1005,7 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
             "docs",
             PolicyCommand::Select,
             0,
-            &ExpansionState::new(),
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
             true,
         )
         .expect("classification should not error");
@@ -1034,7 +1036,7 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
             "docs",
             PolicyCommand::Select,
             0,
-            &ExpansionState::new(),
+            &ExpansionState::new(&HelperSets::new(&db, registry.deployment())),
             true,
         )
         .expect("classification should not error");

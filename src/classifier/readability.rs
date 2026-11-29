@@ -181,11 +181,11 @@ impl TableReadability {
 /// A policy of `table` can hold a residual whose check asks for this very answer, so a walk
 /// reached from inside its own walk answers [`RowTest::Unsettled`], having proven nothing
 /// row independent.
-pub(crate) fn table_readability<DB: DatabaseLike>(
+pub(crate) fn table_readability<'db, DB: DatabaseLike>(
     table: &TableId,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> TableReadability {
     let Some(table) = lookup_table_id(db, table) else {
         return TableReadability::Open;
@@ -205,12 +205,12 @@ pub(crate) fn table_readability<DB: DatabaseLike>(
 ///
 /// A role no policy reaches reads nothing, a role row security exempts reads everything, and
 /// a read that raises or that sql-traits cannot settle for the role shows nothing.
-fn walk_policies<DB: DatabaseLike>(
+fn walk_policies<'db, DB: DatabaseLike>(
     table: &DB::Table,
     identity: &TableId,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> TableReadability {
     let Some(role) = registry
         .classified_acting_role()

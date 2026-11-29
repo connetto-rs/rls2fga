@@ -101,12 +101,12 @@ impl<F: FnMut(&mut Expr) -> ControlFlow<()>> VisitorMut for TopLevelOnlyMut<F> {
 }
 
 /// EXISTS membership check.
-pub fn recognize_p4<DB: DatabaseLike>(
+pub fn recognize_p4<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     outer_table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<ClassifiedExpr> {
     classify_membership_select(
         readable_exists_select(expr)?,
@@ -118,13 +118,13 @@ pub fn recognize_p4<DB: DatabaseLike>(
 }
 
 /// Parent inheritance via correlated EXISTS.
-pub fn recognize_p5<DB: DatabaseLike>(
+pub fn recognize_p5<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     outer_table: &str,
     command: PolicyCommand,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<ClassifiedExpr> {
     let select = readable_exists_select(expr)?;
     let analysis = analyze_p5_parent_inheritance(select, db, outer_table)?;
@@ -1054,13 +1054,13 @@ fn readable_membership_subquery_operands<'e, DB: DatabaseLike>(
 /// residual predicate: zero disagreements. The only difference is NULL against false,
 /// which filters either way. So it is rewritten into that `EXISTS` and handed to the
 /// recognizers in dispatch order, which keeps every refusal they already make.
-pub fn recognize_p4_in_subquery<DB: DatabaseLike>(
+pub fn recognize_p4_in_subquery<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     outer_table: &str,
     command: PolicyCommand,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<ClassifiedExpr> {
     let rewritten = membership_exists_from_in_subquery(expr, db, registry, outer_table)?;
     recognize_p5(&rewritten, db, registry, outer_table, command, state)
@@ -1272,12 +1272,12 @@ fn projected_column(item: &SelectItem) -> Option<&Expr> {
     extract_column_name(expr).is_some().then_some(expr)
 }
 
-fn classify_membership_select<DB: DatabaseLike>(
+fn classify_membership_select<'db, DB: DatabaseLike>(
     select: &Select,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     outer_table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<ClassifiedExpr> {
     match analyze_membership_select(select, db, registry, outer_table, state) {
         MembershipSelectAnalysis::Unique {
@@ -1411,12 +1411,12 @@ enum MembershipSelectAnalysis {
     NoMatch,
 }
 
-fn analyze_membership_select<DB: DatabaseLike>(
+fn analyze_membership_select<'db, DB: DatabaseLike>(
     select: &Select,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     outer_table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> MembershipSelectAnalysis {
     if let Some(function) = called_source(select) {
         return MembershipSelectAnalysis::ReadsFunctionRows { function };
@@ -1570,14 +1570,14 @@ fn type_carries_a_zone(data_type: &str) -> bool {
 /// Every refusal here matters, because the translation grants the whole table at once:
 /// exactly one source with no joins, exactly one comparison against the caller, and
 /// nothing reaching outside that one table. Anything else stays refused.
-fn analyze_uncorrelated_membership<DB: DatabaseLike>(
+fn analyze_uncorrelated_membership<'db, DB: DatabaseLike>(
     select: &Select,
-    db: &DB,
+    db: &'db DB,
     outer_table: &str,
     source: &RelationSource,
     predicates: &[AnalyzedMembershipPredicate<'_>],
     registry: &FunctionRegistry,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<MembershipSelectAnalysis> {
     if select.from.iter().any(|item| !item.joins.is_empty()) {
         return None;
@@ -1866,19 +1866,19 @@ fn scans_root_entity_by_its_key<DB: DatabaseLike>(db: &DB, table: &str, column: 
     })
 }
 
-pub(crate) fn diagnose_p4_membership_ambiguity<DB: DatabaseLike>(
+pub(crate) fn diagnose_p4_membership_ambiguity<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     outer_table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<String> {
-    fn diagnose_select<DB: DatabaseLike>(
+    fn diagnose_select<'db, DB: DatabaseLike>(
         select: &Select,
-        db: &DB,
+        db: &'db DB,
         registry: &FunctionRegistry,
         outer_table: &str,
-        state: &ExpansionState,
+        state: &ExpansionState<'_, 'db, DB>,
     ) -> Option<String> {
         match analyze_membership_select(select, db, registry, outer_table, state) {
             MembershipSelectAnalysis::AmbiguousMultiple => Some(
@@ -1964,13 +1964,13 @@ fn reads_function_rows(function: &str) -> String {
     )
 }
 
-pub(crate) fn diagnose_p5_parent_inheritance_ambiguity<DB: DatabaseLike>(
+pub(crate) fn diagnose_p5_parent_inheritance_ambiguity<'db, DB: DatabaseLike>(
     expr: &Expr,
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     outer_table: &str,
     command: PolicyCommand,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<String> {
     // The `IN (SELECT ...)` spelling reaches the recognizers rewritten, so the diagnosis
     // has to read the same expression they refused.
@@ -2324,13 +2324,13 @@ struct MembershipMatches<'a> {
     uncorrelated: Option<(RelationSource, MembershipPredicateAnalyses<'a>)>,
 }
 
-fn membership_matches<'a, DB: DatabaseLike>(
+fn membership_matches<'db, 'a, DB: DatabaseLike>(
     select: &'a Select,
     sources: &[RelationSource],
-    db: &DB,
+    db: &'db DB,
     registry: &FunctionRegistry,
     outer_table: &str,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> MembershipMatches<'a> {
     let mut matches = Vec::new();
     let mut uncorrelated = None;
@@ -2657,44 +2657,35 @@ fn guarded_row_column(reference: ColumnRef, outer_table: &str) -> Option<ColumnN
     }
 }
 
+/// The membership columns `select` reads with no schema to resolve them against.
 #[cfg(test)]
 pub(super) fn extract_membership_columns(
     select: &Select,
     scope: &MembershipScope<'_>,
     registry: &FunctionRegistry,
 ) -> Option<(Vec<MembershipJoinPair>, ColumnName, ResidualPredicates)> {
-    extract_membership_columns_with_db::<crate::parser::sql_parser::ParserDB>(
-        select, scope, None, registry,
-    )
-    .map(|columns| (columns.pairs, columns.user_column, columns.extra_predicates))
-}
-
-#[cfg(test)]
-fn extract_membership_columns_with_db<DB: DatabaseLike>(
-    select: &Select,
-    scope: &MembershipScope<'_>,
-    db: Option<&DB>,
-    registry: &FunctionRegistry,
-) -> Option<MembershipColumns> {
+    let empty = crate::parser::sql_parser::parse_schema("").expect("an empty schema parses");
+    let helper_sets = HelperSets::new(&empty, None);
     let predicates =
         analyze_membership_predicates(select, scope.table, scope.alias, scope.columns, registry);
     extract_membership_columns_with_analysis(
         select,
         scope,
-        db,
+        None,
         &predicates,
         registry,
-        &ExpansionState::new(),
+        &ExpansionState::new(&helper_sets),
     )
+    .map(|columns| (columns.pairs, columns.user_column, columns.extra_predicates))
 }
 
-fn extract_membership_columns_with_analysis<DB: DatabaseLike>(
+fn extract_membership_columns_with_analysis<'db, DB: DatabaseLike>(
     select: &Select,
     scope: &MembershipScope<'_>,
-    db: Option<&DB>,
+    db: Option<&'db DB>,
     analyzed_predicates: &MembershipPredicateAnalyses<'_>,
     registry: &FunctionRegistry,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<MembershipColumns> {
     let MembershipScope {
         table: join_table,
@@ -2854,12 +2845,12 @@ fn extract_membership_columns_with_analysis<DB: DatabaseLike>(
 
 /// The conjunct's residual, or `None` when it reads relations no proof covers, or reads
 /// none and is decided by neither a request value nor the membership row.
-fn residual_admitted<DB: DatabaseLike>(
+fn residual_admitted<'db, DB: DatabaseLike>(
     expr: &mut Expr,
-    db: Option<&DB>,
+    db: Option<&'db DB>,
     registry: &FunctionRegistry,
     scope: &MembershipScope<'_>,
-    state: &ExpansionState,
+    state: &ExpansionState<'_, 'db, DB>,
     zoned: &[String],
 ) -> Option<ResidualPredicate> {
     // The loader answers once, as itself, so what the row cannot decide must read alike for everybody.

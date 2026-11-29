@@ -59,6 +59,7 @@ pub(crate) use attribute::{
 pub(crate) use casts::{compared_cast_reason, renaming_casts, renaming_reason};
 pub(crate) use containment::contained_keys_as_memberships;
 pub(crate) use flag::{recognize_flagged_row, recognize_parent_flag, FlagRefusal, ParentFlag};
+pub use helper::HelperSets;
 pub(crate) use helper::{
     recognize_declared_helper, recognize_excluded_helper, recognize_excluded_pairs,
     recognize_row_in_helper_pairs, HelperRefusal,
