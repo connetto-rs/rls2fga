@@ -508,6 +508,112 @@ fn the_dumped_spelling_reads_as_the_written_one() {
     assert_eq!(dumped.report(), written.report());
 }
 
+/// Grants holding an enum role, read by a helper whose parameter declares that enum, by
+/// one whose parameter declares a domain over it, and by one taking the role as
+/// `varchar`, the policy on `docs` written as `using`.
+fn enum_role_grants(using: &str) -> String {
+    format!(
+        "CREATE TYPE doc_role AS ENUM ('read', 'write', 'admin');
+         CREATE DOMAIN doc_role_domain AS doc_role;
+         CREATE TABLE docs (id TEXT PRIMARY KEY);
+         CREATE TABLE doc_grants (doc_id TEXT NOT NULL REFERENCES docs (id), principal_id TEXT NOT NULL,
+           role doc_role NOT NULL, PRIMARY KEY (doc_id, principal_id));
+         CREATE ROLE authz_owner NOLOGIN BYPASSRLS;
+         CREATE SCHEMA authz;
+         CREATE FUNCTION authz.docs_with(min_role public.doc_role) RETURNS SETOF TEXT
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+           SELECT g.doc_id FROM public.doc_grants g
+           WHERE g.principal_id = current_setting('app.user_id', true)
+             AND (g.role = 'admin'::public.doc_role OR g.role = min_role)
+         $$;
+         CREATE FUNCTION authz.docs_within(min_role public.doc_role_domain) RETURNS SETOF TEXT
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+           SELECT g.doc_id FROM public.doc_grants g
+           WHERE g.principal_id = current_setting('app.user_id', true) AND g.role = min_role
+         $$;
+         CREATE FUNCTION authz.docs_named(role_name VARCHAR) RETURNS SETOF TEXT
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+           SELECT g.doc_id FROM public.doc_grants g
+           WHERE g.principal_id = current_setting('app.user_id', true) AND g.role::text = role_name
+         $$;
+         ALTER FUNCTION authz.docs_with(public.doc_role) OWNER TO authz_owner;
+         ALTER FUNCTION authz.docs_within(public.doc_role_domain) OWNER TO authz_owner;
+         ALTER FUNCTION authz.docs_named(VARCHAR) OWNER TO authz_owner;
+         GRANT USAGE ON SCHEMA authz TO authz_owner;
+         GRANT SELECT ON doc_grants TO authz_owner;
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({using});"
+    )
+}
+
+/// `PostgreSQL` stores a literal passed to a helper cast to the type its parameter
+/// declares, so that spelling reads as the bare literal. A cast to a domain, or one
+/// carrying a modifier, stays refused.
+#[test]
+fn a_literal_cast_to_its_parameter_type_reads_as_the_bare_literal() {
+    let helpers = ["authz.docs_with", "authz.docs_within", "authz.docs_named"];
+    let translate = |using: &str| {
+        translator(ConfidenceLevel::B, &helpers)
+            .translate(&db_of(&enum_role_grants(using)))
+            .expect("the schema should plan")
+            .outputs()
+            .expect("every clause should translate")
+    };
+    for (bare, cast) in [
+        (
+            "id = ANY (ARRAY(SELECT authz.docs_with('write')))",
+            "id = ANY (ARRAY(SELECT authz.docs_with('write'::doc_role)))",
+        ),
+        (
+            "id = ANY (ARRAY(SELECT authz.docs_with('write')))",
+            "(id = ANY (ARRAY( SELECT \"authz\".\"docs_with\"('write'::\"public\".\"doc_role\") AS docs_with)))",
+        ),
+        (
+            "id IN (SELECT authz.docs_with('write'))",
+            "id IN (SELECT authz.docs_with(CAST('write' AS public.doc_role)))",
+        ),
+        (
+            "id IN (SELECT authz.docs_with('write'))",
+            "id IN (SELECT authz.docs_with(doc_role 'write'))",
+        ),
+        (
+            "id IN (SELECT * FROM authz.docs_with('write'))",
+            "id IN (SELECT * FROM authz.docs_with('write'::doc_role))",
+        ),
+        (
+            "id IN (SELECT d FROM authz.docs_with('write') d)",
+            "id IN (SELECT d FROM authz.docs_with(('write'::doc_role)) d)",
+        ),
+    ] {
+        let expected = translate(bare);
+        assert_eq!(
+            relation_definition(&expected.model(), "docs", "can_select").as_deref(),
+            Some("docs_with_write and acting_app_user from request_gate"),
+            "`{bare}`"
+        );
+        let read = translate(cast);
+        assert_eq!(read.model(), expected.model(), "`{cast}` must read as `{bare}`");
+        assert_eq!(read.report(), expected.report(), "`{cast}` must read as `{bare}`");
+    }
+
+    let classified = |using: &str| using_of(&enum_role_grants(using), &helpers, "docs_read");
+    assert_eq!(
+        classified("id IN (SELECT authz.docs_with(NULL::doc_role))"),
+        classified("id IN (SELECT authz.docs_with(NULL))")
+    );
+
+    for cast in [
+        "id IN (SELECT authz.docs_within('write'::doc_role_domain))",
+        "id IN (SELECT authz.docs_named('write'::varchar(3)))",
+    ] {
+        let refused = refusal_of(&enum_role_grants(cast), &helpers, "docs_read");
+        assert!(
+            refused.contains("which is not a literal"),
+            "`{cast}`: {refused}"
+        );
+    }
+}
+
 /// The report names the pattern by its README row.
 #[test]
 fn the_report_names_the_helper_call() {

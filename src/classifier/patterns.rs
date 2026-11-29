@@ -10,7 +10,7 @@ use sqlparser::ast::{CreatePolicyCommand, CreatePolicyType, Expr};
 use crate::classifier::function_registry::DeclaredSource;
 use crate::classifier::request_formula::RequestFormula;
 use crate::clock::ClockThreshold;
-use crate::parser::column_type_casts::without_column_type_casts;
+use crate::parser::implied_casts::without_implied_casts;
 use crate::parser::names::table_identity;
 use crate::parser::sql_parser::{DatabaseLike, IdentifierCase, PolicyLike};
 pub(crate) use crate::types::{
@@ -1469,7 +1469,7 @@ impl StoredClause {
     ) -> Option<Self> {
         clause.map(|clause| match clause {
             PolicyExpression::Stored(expr) => Self::Read(match table {
-                Some(table) => without_column_type_casts(expr, table, db),
+                Some(table) => without_implied_casts(expr, table, db),
                 None => (*expr).clone(),
             }),
             PolicyExpression::Written { unreadable, .. } => {
