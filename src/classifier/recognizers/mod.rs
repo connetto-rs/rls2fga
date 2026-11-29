@@ -1128,16 +1128,29 @@ fn is_sql_current_user_keyword_expr(expr: &Expr) -> bool {
     }
 }
 
-/// `caller IS NOT NULL`, which says nothing a tuple does not already say.
+/// For `caller IS NOT NULL`, whether every request passes it, its read neither `NULL` for a
+/// request carrying no caller nor hiding a caller behind `NULLIF(_, '')`.
 ///
-/// A tuple exists only for a row that has an owner, and a caller with no identifier
-/// matches none, so the check is already enforced by how tuples are produced. The same
-/// test on a **row** column is a real filter and is not this: it decides which rows are
-/// granted, so dropping it would grant rows the policy refuses.
-pub fn is_redundant_caller_presence(expr: &Expr, registry: &FunctionRegistry) -> bool {
-    match unparenthesize(expr) {
-        Expr::IsNotNull(inner) => is_current_user_expr(inner, registry),
-        _ => false,
+/// The same test on a row column is a filter of its own and is not this.
+pub(crate) fn caller_presence(expr: &Expr, registry: &FunctionRegistry) -> Option<bool> {
+    let Expr::IsNotNull(inner) = unparenthesize(expr) else {
+        return None;
+    };
+    is_current_user_expr(inner, registry).then(|| {
+        !may_read_unset_caller(inner, registry) && refused_emptied_reads(inner, registry).is_empty()
+    })
+}
+
+/// Whether `read` may read a caller a request leaves unset. An accessor's body reads some
+/// caller the deployment declares, so any declared caller a request may leave unset may be
+/// the one it reads.
+pub(super) fn may_read_unset_caller(read: &Expr, registry: &FunctionRegistry) -> bool {
+    match caller_read_of(read, registry).and_then(|read| caller_source(&read, registry)) {
+        Some(source) => source.may_be_unset(),
+        None => registry
+            .sources()
+            .iter()
+            .any(|source| source.is_caller() && source.may_be_unset()),
     }
 }
 

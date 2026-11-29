@@ -5,9 +5,7 @@ use crate::no_std_prelude::*;
 
 use sqlparser::ast::{BinaryOperator, Expr};
 
-use super::{
-    caller_read_of, caller_renaming_cast, caller_source, casts, reads_the_caller, session,
-};
+use super::{caller_renaming_cast, casts, may_read_unset_caller, reads_the_caller, session};
 use crate::classifier::function_registry::{DeclaredSource, FunctionRegistry};
 use crate::classifier::patterns::{ClassifiedExpr, PatternClass, RequestValueAbsent};
 use crate::parser::expr::{extract_column_name, CastChain};
@@ -110,17 +108,4 @@ pub(crate) fn recognize_unequal_caller<'r>(
         null_safe,
         unset_caller,
     }))
-}
-
-/// Whether `read`, which reads the caller through no `NULLIF(_, '')`, may read one a
-/// request leaves unset. An accessor's body reads some caller the deployment declares, so
-/// any declared caller a request may leave unset may be the one it reads.
-fn may_read_unset_caller(read: &Expr, registry: &FunctionRegistry) -> bool {
-    match caller_read_of(read, registry).and_then(|read| caller_source(&read, registry)) {
-        Some(source) => source.may_be_unset(),
-        None => registry
-            .sources()
-            .iter()
-            .any(|source| source.is_caller() && source.may_be_unset()),
-    }
 }
