@@ -1456,6 +1456,34 @@ impl PatternClass {
     pub fn request_test(&self) -> Option<RequestTest> {
         RequestFormula::of(self)?.request_test()
     }
+
+    /// Whether every row the clause keeps is kept for a caller its tuples name, so no
+    /// request carrying no caller passes it.
+    pub(crate) fn holds_only_for_a_caller(&self) -> bool {
+        match self {
+            Self::P3DirectOwnership(_)
+            | Self::P4ExistsMembership(_)
+            | Self::P11ArrayMembership(_)
+            | Self::P12JsonbFieldOwnership(_)
+            | Self::P13UncorrelatedMembership(_)
+            | Self::P19IndirectMembership(_)
+            | Self::P26OwnerExpression(_) => true,
+            Self::P7AbacAnd(AbacAnd {
+                relationship_part, ..
+            }) => relationship_part.pattern.holds_only_for_a_caller(),
+            Self::P8Composite(Composite { op, parts }) => {
+                let names = |part: &ClassifiedExpr| part.pattern.holds_only_for_a_caller();
+                match op {
+                    BoolOp::And => parts.iter().any(names),
+                    BoolOp::Or => parts.iter().all(names),
+                }
+            }
+            Self::MembershipExclusion(MembershipExclusion {
+                base: Some(base), ..
+            }) => base.pattern.holds_only_for_a_caller(),
+            _ => false,
+        }
+    }
 }
 
 /// What a clause reading only the request tests, the same for every row.

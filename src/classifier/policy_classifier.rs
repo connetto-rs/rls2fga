@@ -967,34 +967,39 @@ fn classify_expr_inner<'db, DB: DatabaseLike>(
                 };
             }
             BinaryOperator::And => {
-                // "the caller is known" beside a rule that already needs the caller adds
-                // nothing, so the rule stands alone rather than the pair being refused.
-                if recognizers::is_redundant_caller_presence(left, registry) {
-                    return classify_expr_depth(
-                        right,
-                        db,
-                        registry,
-                        table,
-                        command,
-                        depth + 1,
-                        state,
-                    );
-                }
-                if recognizers::is_redundant_caller_presence(right, registry) {
-                    return classify_expr_depth(
-                        left,
-                        db,
-                        registry,
-                        table,
-                        command,
-                        depth + 1,
-                        state,
-                    );
-                }
-                let left_class =
-                    classify_expr_depth(left, db, registry, table, command, depth + 1, state);
-                let right_class =
-                    classify_expr_depth(right, db, registry, table, command, depth + 1, state);
+                let classify = |side: &Expr| {
+                    classify_expr_depth(side, db, registry, table, command, depth + 1, state)
+                };
+                let presence = match (
+                    recognizers::caller_presence(left, registry),
+                    recognizers::caller_presence(right, registry),
+                ) {
+                    (Some(holds), _) => Some((holds, true)),
+                    (None, Some(holds)) => Some((holds, false)),
+                    (None, None) => None,
+                };
+                let (left_class, right_class) = match presence {
+                    // "The caller is known" passes every request, or adds nothing beside a
+                    // rule no request carrying no caller passes.
+                    Some((holds, on_left)) => {
+                        let (tested, other) = if on_left {
+                            (left, right)
+                        } else {
+                            (right, left)
+                        };
+                        let other_class = classify(other);
+                        if holds || other_class.pattern.holds_only_for_a_caller() {
+                            return other_class;
+                        }
+                        let tested_class = classify(tested);
+                        if on_left {
+                            (tested_class, other_class)
+                        } else {
+                            (other_class, tested_class)
+                        }
+                    }
+                    None => (classify(left), classify(right)),
+                };
 
                 // Either branch may be an attribute check beside a relationship, the
                 // P7 pair. Only a guard the tuples cannot carry takes that door: a

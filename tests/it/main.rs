@@ -10,6 +10,8 @@ mod builtin_shadow_tests;
 mod caller_cast_tests;
 mod caller_inequality_parity_tests;
 mod caller_inequality_tests;
+mod caller_presence_parity_tests;
+mod caller_presence_tests;
 mod capped_walk_parity_tests;
 mod capped_walk_tests;
 mod char_padding_tests;
