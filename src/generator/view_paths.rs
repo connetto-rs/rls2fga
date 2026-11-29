@@ -24,6 +24,7 @@ use crate::classifier::patterns::{
     filter_policies_for_output, ClassifiedPolicy, PolicyMode, StoredClause,
 };
 use crate::classifier::policy_classifier::classify_expr;
+use crate::parser::implied_casts::without_implied_casts;
 use crate::parser::names::table_identity;
 use crate::parser::sql_parser::{
     ActingRole, ColumnLike, ColumnPrivilege, DatabaseLike, Deployment, RowSecurity, RowStatement,
@@ -97,7 +98,8 @@ pub(crate) struct OwnerRightsView {
     /// The table its statements land on.
     pub(crate) table: TableId,
     /// What a row of the table passes to be a row of the view, over the table's own
-    /// columns, `None` for a view admitting every row.
+    /// columns and without the casts `PostgreSQL` implies around its literals, `None` for a
+    /// view admitting every row.
     pub(crate) condition: Option<Expr>,
     /// Whether the row a write produces has to pass the condition too.
     pub(crate) checked: bool,
@@ -361,7 +363,7 @@ fn view_path<'db, DB: DatabaseLike>(
                 .collect(),
             index: 0,
         });
-        rewritten
+        without_implied_casts(&rewritten, table, db)
     });
     Ok(Some(OwnerRightsView {
         view: identity.clone(),
