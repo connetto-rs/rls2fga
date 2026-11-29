@@ -1212,6 +1212,10 @@ pub enum ExcludedSet {
     /// classified as the positive test, through the calls it expanded, or the union of
     /// several where an `OR` joins them.
     Flag(Box<ClassifiedExpr>),
+    /// The rows whose column names the caller, `user_id IS DISTINCT FROM <caller>` or
+    /// `user_id <> <caller>`, with the column proven non-null wherever a `NULL` there would
+    /// hide a row no tuple names.
+    Owner(DirectOwnership),
 }
 
 /// The flags `pattern` tests, through the function calls it expanded and the `OR`s joining
@@ -1431,7 +1435,10 @@ pub fn exclusion_confidence(
         .iter()
         .filter_map(|excluded| match excluded {
             ExcludedSet::Flag(flag) => Some(flag.confidence),
-            ExcludedSet::Membership(_) | ExcludedSet::Helper(_) | ExcludedSet::Pairs(_) => None,
+            ExcludedSet::Membership(_)
+            | ExcludedSet::Helper(_)
+            | ExcludedSet::Pairs(_)
+            | ExcludedSet::Owner(_) => None,
         })
         .fold(
             base.map_or(ConfidenceLevel::A, |base| base.confidence),

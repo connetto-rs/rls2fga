@@ -8,14 +8,15 @@ use crate::classifier::expansion::{self, ExpansionState};
 use crate::classifier::function_registry::FunctionRegistry;
 use crate::classifier::patterns::{
     composite_confidence, exclusion_confidence, flagged_rows, BoolOp, ClassifiedExpr, Composite,
-    ConfidenceLevel, ConstantBool, DeclaredHelper, ExcludedSet, ExistsMembership, ExpandedFunction,
-    HelperCall, HelperPairs, HelperSetArm, MembershipExclusion, PatternClass, PolicyCommand,
-    RowInHelperPairs,
+    ConfidenceLevel, ConstantBool, DeclaredHelper, DirectOwnership, ExcludedSet, ExistsMembership,
+    ExpandedFunction, HelperCall, HelperPairs, HelperSetArm, MembershipExclusion, PatternClass,
+    PolicyCommand, RowInHelperPairs,
 };
 use crate::classifier::recognizers::{
     diagnose_p4_membership_ambiguity, is_current_user_expr, recognize_excluded_helper,
     recognize_excluded_pairs, recognize_flagged_row, recognize_p4, recognize_p4_in_subquery,
-    recognize_parent_flag, renaming_casts, unparenthesize, FlagRefusal, HelperRefusal, ParentFlag,
+    recognize_parent_flag, recognize_unequal_caller, renaming_casts, unparenthesize, FlagRefusal,
+    HelperRefusal, ParentFlag, UnequalCallerRefusal,
 };
 use crate::classifier::role_keywords::prepare_clause;
 use crate::parser::names::{lookup_table, lookup_table_id, table_identity};
@@ -42,6 +43,8 @@ pub(crate) enum ExclusionError {
     Helper(#[from] HelperRefusal),
     #[error(transparent)]
     Flag(#[from] FlagRefusal),
+    #[error(transparent)]
+    UnequalCaller(#[from] UnequalCallerRefusal),
 }
 
 /// A column on either side of a blocklist without a proof it holds no `NULL`, which
@@ -56,6 +59,29 @@ pub(crate) enum NullableExclusion {
          whose blocklist is not empty"
     )]
     Compared { table: String, column: ColumnName },
+    #[error(
+        "the column '{table}.{column}' compared with the caller through <> must be provably \
+         non-null, since PostgreSQL hides a row holding NULL there from every request, while \
+         no tuple names it"
+    )]
+    UnequalCaller { table: String, column: ColumnName },
+    #[error(
+        "the column '{table}.{column}' compared with a caller a request may leave unset \
+         through IS DISTINCT FROM must be provably non-null, since PostgreSQL hides a row \
+         holding NULL there from a request carrying no caller, while no tuple names it"
+    )]
+    DistinctCaller { table: String, column: ColumnName },
+}
+
+/// A clause flattened through `AND`, sorted into what grants and what is removed.
+#[derive(Default)]
+struct Split {
+    /// The conjuncts classified together as the grant.
+    positives: Vec<Expr>,
+    /// The request tests a removal needs beside the grant, `AND`ed onto it.
+    gates: Vec<ClassifiedExpr>,
+    /// The sets removed from the grant.
+    subtract: Vec<ExcludedSet>,
 }
 
 /// Split a clause into its positive grant and blocklists.
@@ -81,11 +107,10 @@ pub(crate) fn try_membership_exclusion<'db, DB: DatabaseLike>(
     state: &ExpansionState<'_, 'db, DB>,
     see_through_functions: bool,
 ) -> Result<Option<ClassifiedExpr>, ExclusionError> {
-    if !see_through_functions && !has_exclusion_conjunct(expr, depth) {
+    if !see_through_functions && !has_exclusion_conjunct(expr, registry, depth) {
         return Ok(None);
     }
-    let mut positives: Vec<Expr> = Vec::new();
-    let mut subtract: Vec<ExcludedSet> = Vec::new();
+    let mut split = Split::default();
     if !collect_conjuncts(
         expr,
         db,
@@ -94,38 +119,35 @@ pub(crate) fn try_membership_exclusion<'db, DB: DatabaseLike>(
         depth,
         state,
         see_through_functions,
-        &mut positives,
-        &mut subtract,
+        &mut split,
     )? {
         return Ok(None);
     }
+    let Split {
+        positives,
+        gates,
+        subtract,
+    } = split;
     if subtract.is_empty() {
         return Ok(None);
     }
 
     let base = match positives.as_slice() {
-        // A flag decides every caller alike, so outside a restrictive clause, which
-        // subtracts from the grants beside it, nothing but flags removes from everyone.
+        // A flag decides every caller alike and a caller inequality keeps every row but the
+        // caller's own, so outside a restrictive clause, which subtracts from the grants
+        // beside it, nothing but those removes from everyone.
         [] if !see_through_functions
-            && subtract
-                .iter()
-                .all(|excluded| matches!(excluded, ExcludedSet::Flag(_))) =>
+            && subtract.iter().all(|excluded| {
+                matches!(excluded, ExcludedSet::Flag(_) | ExcludedSet::Owner(_))
+            }) =>
         {
-            ClassifiedExpr {
+            Some(ClassifiedExpr {
                 pattern: PatternClass::P10ConstantBool(ConstantBool { value: true }),
                 confidence: ConfidenceLevel::A,
-            }
+            })
         }
-        [] => {
-            return Ok(Some(ClassifiedExpr {
-                confidence: exclusion_confidence(None, &subtract),
-                pattern: PatternClass::MembershipExclusion(MembershipExclusion {
-                    base: None,
-                    subtract,
-                }),
-            }));
-        }
-        [one] => crate::classifier::policy_classifier::classify_expr_depth(
+        [] => None,
+        [one] => Some(crate::classifier::policy_classifier::classify_expr_depth(
             one,
             db,
             registry,
@@ -133,7 +155,7 @@ pub(crate) fn try_membership_exclusion<'db, DB: DatabaseLike>(
             command,
             depth + 1,
             state,
-        ),
+        )),
         [first, rest @ ..] => {
             let folded = rest
                 .iter()
@@ -142,7 +164,7 @@ pub(crate) fn try_membership_exclusion<'db, DB: DatabaseLike>(
                     op: BinaryOperator::And,
                     right: Box::new(conjunct.clone()),
                 });
-            crate::classifier::policy_classifier::classify_expr_depth(
+            Some(crate::classifier::policy_classifier::classify_expr_depth(
                 &folded,
                 db,
                 registry,
@@ -150,17 +172,33 @@ pub(crate) fn try_membership_exclusion<'db, DB: DatabaseLike>(
                 command,
                 depth + 1,
                 state,
-            )
+            ))
         }
     };
-    let confidence = exclusion_confidence(Some(&base), &subtract);
+    let base = gated(base, gates);
     Ok(Some(ClassifiedExpr {
+        confidence: exclusion_confidence(base.as_ref(), &subtract),
         pattern: PatternClass::MembershipExclusion(MembershipExclusion {
-            base: Some(Box::new(base)),
+            base: base.map(Box::new),
             subtract,
         }),
-        confidence,
     }))
+}
+
+/// `base` with every request test in `gates` `AND`ed onto it, the tests alone where there
+/// is no grant.
+fn gated(base: Option<ClassifiedExpr>, gates: Vec<ClassifiedExpr>) -> Option<ClassifiedExpr> {
+    let mut parts: Vec<ClassifiedExpr> = base.into_iter().chain(gates).collect();
+    if parts.len() < 2 {
+        return parts.pop();
+    }
+    Some(ClassifiedExpr {
+        confidence: composite_confidence(&parts),
+        pattern: PatternClass::P8Composite(Composite {
+            op: BoolOp::And,
+            parts,
+        }),
+    })
 }
 
 /// A restrictive clause's `OR` keeping the rows outside a blocklist and the rows another arm
@@ -250,20 +288,24 @@ fn collect_disjuncts<'e>(expr: &'e Expr, depth: u32, disjuncts: &mut Vec<(&'e Ex
 }
 
 /// Cheap pre-check for the ordinary path: whether `expr`, flattened through `AND`
-/// and parentheses only, carries a conjunct shaped as a negated membership check.
-/// Skipped under `see_through_functions`, where a function call may still hide
-/// one and the full collection below is the only way to tell.
-fn has_exclusion_conjunct(expr: &Expr, depth: u32) -> bool {
+/// and parentheses only, carries a conjunct shaped as a negated membership check or a
+/// column compared unequal with the caller. Skipped under `see_through_functions`, where
+/// a function call may still hide one and the full collection below is the only way to
+/// tell.
+fn has_exclusion_conjunct(expr: &Expr, registry: &FunctionRegistry, depth: u32) -> bool {
     if depth > crate::classifier::policy_classifier::MAX_CLASSIFY_DEPTH {
         return false;
     }
     match expr {
-        Expr::Nested(inner) => has_exclusion_conjunct(inner, depth + 1),
+        Expr::Nested(inner) => has_exclusion_conjunct(inner, registry, depth + 1),
         Expr::BinaryOp {
             left,
             op: BinaryOperator::And,
             right,
-        } => has_exclusion_conjunct(left, depth + 1) || has_exclusion_conjunct(right, depth + 1),
+        } => {
+            has_exclusion_conjunct(left, registry, depth + 1)
+                || has_exclusion_conjunct(right, registry, depth + 1)
+        }
         Expr::Exists { negated: true, .. }
         | Expr::In {
             target: InTarget::Subquery(_),
@@ -295,12 +337,17 @@ fn has_exclusion_conjunct(expr: &Expr, depth: u32) -> bool {
                     ..
                 }
         ),
+        Expr::BinaryOp {
+            op: BinaryOperator::NotEq,
+            ..
+        }
+        | Expr::IsDistinctFrom(..) => recognize_unequal_caller(expr, registry).is_some(),
         _ => false,
     }
 }
 
 /// Flatten `expr` through `AND` and parentheses, testing each resulting conjunct
-/// and sorting it into `positives` or `subtract`.
+/// and sorting it into `split`.
 ///
 /// Under `see_through_functions`, a conjunct that calls a declared, unregistered
 /// `LANGUAGE sql` function is substituted by that call's body before testing,
@@ -323,8 +370,7 @@ fn collect_conjuncts<'db, DB: DatabaseLike>(
     depth: u32,
     state: &ExpansionState<'_, 'db, DB>,
     see_through_functions: bool,
-    positives: &mut Vec<Expr>,
-    subtract: &mut Vec<ExcludedSet>,
+    split: &mut Split,
 ) -> Result<bool, ExclusionError> {
     if depth > crate::classifier::policy_classifier::MAX_CLASSIFY_DEPTH {
         return Ok(false);
@@ -338,8 +384,7 @@ fn collect_conjuncts<'db, DB: DatabaseLike>(
             depth + 1,
             state,
             see_through_functions,
-            positives,
-            subtract,
+            split,
         ),
         Expr::IsTrue(inner) if see_through_functions => collect_conjuncts(
             inner,
@@ -349,8 +394,7 @@ fn collect_conjuncts<'db, DB: DatabaseLike>(
             depth + 1,
             state,
             see_through_functions,
-            positives,
-            subtract,
+            split,
         ),
         Expr::BinaryOp {
             left,
@@ -364,8 +408,7 @@ fn collect_conjuncts<'db, DB: DatabaseLike>(
             depth + 1,
             state,
             see_through_functions,
-            positives,
-            subtract,
+            split,
         )? && collect_conjuncts(
             right,
             db,
@@ -374,8 +417,7 @@ fn collect_conjuncts<'db, DB: DatabaseLike>(
             depth + 1,
             state,
             see_through_functions,
-            positives,
-            subtract,
+            split,
         )?),
         _ => {
             if see_through_functions {
@@ -412,8 +454,7 @@ fn collect_conjuncts<'db, DB: DatabaseLike>(
                         depth + 1,
                         state,
                         see_through_functions,
-                        positives,
-                        subtract,
+                        split,
                     );
                     if reads_bypass_rls {
                         state.leave_owner_read();
@@ -422,9 +463,28 @@ fn collect_conjuncts<'db, DB: DatabaseLike>(
                     return collected;
                 }
             }
+            if let Some(unequal) = recognize_unequal_caller(expr, registry) {
+                let unequal = unequal?;
+                if unequal.hides_null_rows()
+                    && nullable_column(db, table, core::slice::from_ref(&unequal.column)).is_some()
+                {
+                    let (table, column) = (table.to_string(), unequal.column);
+                    return Err(if unequal.null_safe {
+                        NullableExclusion::DistinctCaller { table, column }
+                    } else {
+                        NullableExclusion::UnequalCaller { table, column }
+                    }
+                    .into());
+                }
+                split.gates.extend(unequal.gate());
+                split.subtract.push(ExcludedSet::Owner(DirectOwnership {
+                    column: unequal.column,
+                }));
+                return Ok(true);
+            }
             match exclusion_conjunct(expr, db, registry, table, state)? {
-                None => positives.push(expr.clone()),
-                Some(excluded) => subtract.push(excluded),
+                None => split.positives.push(expr.clone()),
+                Some(excluded) => split.subtract.push(excluded),
             }
             Ok(true)
         }

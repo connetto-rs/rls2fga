@@ -465,6 +465,9 @@ fn format_pattern(pattern: &crate::classifier::patterns::PatternClass) -> String
                     ExcludedSet::Flag(flag) => {
                         write!(rendered, "{}", format_pattern(&flag.pattern))
                     }
+                    ExcludedSet::Owner(DirectOwnership { column }) => {
+                        write!(rendered, "{column} = user")
+                    }
                 };
             }
             rendered

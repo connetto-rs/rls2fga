@@ -1206,6 +1206,9 @@ fn emit_blocked_set<DB: DatabaseLike>(
                 notes,
                 readability,
             ),
+            ExcludedSet::Owner(DirectOwnership { column }) => {
+                emit_direct_ownership(column, ctx, table_plan)
+            }
         };
         if grants_nothing(&set, table_plan)
             || notes
