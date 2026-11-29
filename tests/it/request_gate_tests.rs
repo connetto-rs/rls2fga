@@ -493,6 +493,7 @@ CREATE POLICY email_inline ON objects FOR SELECT
             setting_key: Some("app.verified_email".to_string()),
             separator: None,
             is_list: false,
+            row_fields: Vec::new(),
             normalization: Some(RequestNormalization::Lower),
         }
     );

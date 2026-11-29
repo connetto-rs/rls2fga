@@ -537,9 +537,23 @@ pub struct RecordContextEntry {
     /// Condition parameter the value fills.
     pub key: String,
     /// Where the value comes from.
-    pub value: ValueSource,
-    /// How the tuple SQL spells this value inside `jsonb_build_object`.
-    pub rendering: ContextRendering,
+    pub value: ContextSource,
+}
+
+/// Where a record's condition parameter takes its value on the row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextSource {
+    /// One value.
+    Cell {
+        /// Where the value comes from.
+        value: ValueSource,
+        /// How the tuple SQL spells it inside `jsonb_build_object`.
+        rendering: ContextRendering,
+    },
+    /// The text of each value, joined in order into one key by
+    /// [`encode_identity`], as a caller keys each row
+    /// of a set of rows it presents.
+    Key(Vec<ValueSource>),
 }
 
 /// A query bound by the columns keying the slice it determines.
@@ -853,6 +867,22 @@ fn render_identity<'r, R: RowValues + ?Sized>(
     type_name: &TypeName,
     fit: fn(String) -> Result<String, RecordError>,
 ) -> Eval<String> {
+    match encoded_key(sources, row) {
+        Eval::Value(key) => match fit(format!("{type_name}:{key}")) {
+            Ok(name) => Eval::Value(name),
+            Err(error) => Eval::Refuse(error),
+        },
+        Eval::Empty => Eval::Empty,
+        Eval::Refuse(error) => Eval::Refuse(error),
+    }
+}
+
+/// The text of each of `sources` on `row`, as a cast to text renders it, joined into one
+/// key. Empty where one of them is `NULL`.
+fn encoded_key<'r, R: RowValues + ?Sized>(
+    sources: impl IntoIterator<Item = &'r ValueSource>,
+    row: &R,
+) -> Eval<String> {
     let iter = sources.into_iter();
     let mut values = Vec::with_capacity(iter.size_hint().0);
     for source in iter {
@@ -867,14 +897,7 @@ fn render_identity<'r, R: RowValues + ?Sized>(
             Eval::Refuse(error) => return Eval::Refuse(error),
         }
     }
-    let name = format!(
-        "{type_name}:{}",
-        encode_identity(values.iter().map(String::as_str))
-    );
-    match fit(name) {
-        Ok(name) => Eval::Value(name),
-        Err(error) => Eval::Refuse(error),
-    }
+    Eval::Value(encode_identity(values.iter().map(String::as_str)))
 }
 
 /// Whether a description's records follow from one row.
@@ -1291,13 +1314,16 @@ fn ordering_matches(operator: AttributeOperator, ordering: core::cmp::Ordering) 
 }
 
 fn context_value<R: RowValues + ?Sized>(entry: &RecordContextEntry, row: &R) -> Eval<String> {
-    match single_value(&entry.value, row) {
-        Eval::Value(RowCell::Null) | Eval::Empty => Eval::Empty,
-        Eval::Value(cell) => render_context_cell(&cell, entry.rendering).map_or_else(
-            || Eval::Refuse(render_source_failure(&entry.value, &cell)),
-            Eval::Value,
-        ),
-        Eval::Refuse(error) => Eval::Refuse(error),
+    match &entry.value {
+        ContextSource::Cell { value, rendering } => match single_value(value, row) {
+            Eval::Value(RowCell::Null) | Eval::Empty => Eval::Empty,
+            Eval::Value(cell) => render_context_cell(&cell, *rendering).map_or_else(
+                || Eval::Refuse(render_source_failure(value, &cell)),
+                Eval::Value,
+            ),
+            Eval::Refuse(error) => Eval::Refuse(error),
+        },
+        ContextSource::Key(parts) => encoded_key(parts, row),
     }
 }
 
@@ -1740,13 +1766,17 @@ mod tests {
                         entries: vec![
                             RecordContextEntry {
                                 key: "viewer".to_string(),
-                                value: ValueSource::column("viewer"),
-                                rendering: ContextRendering::SqlText,
+                                value: ContextSource::Cell {
+                                    value: ValueSource::column("viewer"),
+                                    rendering: ContextRendering::SqlText,
+                                },
                             },
                             RecordContextEntry {
                                 key: "expires_at".to_string(),
-                                value: ValueSource::column("expires_at"),
-                                rendering: ContextRendering::SqlText,
+                                value: ContextSource::Cell {
+                                    value: ValueSource::column("expires_at"),
+                                    rendering: ContextRendering::SqlText,
+                                },
                             },
                         ],
                     }),
@@ -1785,6 +1815,49 @@ mod tests {
             Some("2099-01-01T00:00:00Z"),
             "both row parameters travel, not just the first"
         );
+    }
+
+    /// A row's key joins its values so that two rows whose plain joins coincide still list
+    /// apart, and a row missing one of them lists no key and so states no record.
+    #[test]
+    fn a_record_context_keys_a_row_by_every_value_it_joins() {
+        let description = single_row_description(
+            ObjectKey::column("id"),
+            SubjectKey::wildcard(),
+            Vec::new(),
+            Some(RecordContext {
+                condition: ConditionName::canonicalized("when_presented"),
+                entries: vec![RecordContextEntry {
+                    key: "namespace_id_id".to_string(),
+                    value: ContextSource::Key(vec![
+                        ValueSource::column("namespace_id"),
+                        ValueSource::column("id"),
+                    ]),
+                }],
+            }),
+        );
+        let key = |namespace: &str, id: &str| {
+            let records = records_from_row(
+                &description,
+                &Row::of(&[("namespace_id", namespace), ("id", id)]),
+            )
+            .expect("the row evaluates");
+            let [record] = records.as_slice() else {
+                panic!("one record, got {records:?}");
+            };
+            record
+                .context
+                .as_ref()
+                .and_then(|context| context.values.get("namespace_id_id"))
+                .cloned()
+                .expect("the record carries the row's key")
+        };
+        assert_eq!(key("n", "x|y"), encode_identity(["n", "x|y"]));
+        assert_ne!(key("n", "x|y"), key("n|x", "y"));
+        let unkeyed = FullRow::default()
+            .with_cell("id", RowCell::Text(Cow::Borrowed("y")))
+            .with_cell("namespace_id", RowCell::Null);
+        assert_eq!(records_from_row(&description, &unkeyed), Ok(Vec::new()));
     }
 
     #[test]
@@ -2576,11 +2649,13 @@ mod tests {
                 condition: ConditionName::canonicalized("when_row_matches"),
                 entries: vec![RecordContextEntry {
                     key: "ctx".to_string(),
-                    value: ValueSource::typed_column(
-                        ColumnName::from_stored("ctx"),
-                        ColumnKind::Text,
-                    ),
-                    rendering: ContextRendering::SqlText,
+                    value: ContextSource::Cell {
+                        value: ValueSource::typed_column(
+                            ColumnName::from_stored("ctx"),
+                            ColumnKind::Text,
+                        ),
+                        rendering: ContextRendering::SqlText,
+                    },
                 }],
             }),
         );
@@ -2906,11 +2981,13 @@ mod tests {
                 condition: ConditionName::canonicalized("when_seen"),
                 entries: vec![RecordContextEntry {
                     key: "seen_at".to_string(),
-                    value: ValueSource::typed_column(
-                        ColumnName::from_stored("seen_at"),
-                        ColumnKind::TimestampTz,
-                    ),
-                    rendering: ContextRendering::Json,
+                    value: ContextSource::Cell {
+                        value: ValueSource::typed_column(
+                            ColumnName::from_stored("seen_at"),
+                            ColumnKind::TimestampTz,
+                        ),
+                        rendering: ContextRendering::Json,
+                    },
                 }],
             }),
         );

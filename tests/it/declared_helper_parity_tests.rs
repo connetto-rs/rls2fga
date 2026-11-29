@@ -5,6 +5,7 @@
 use core::fmt::Write as _;
 use core::time::Duration;
 
+use rls2fga::types::identity::encode_identity;
 use rls2fga::types::ActionStatement;
 use sqlparser::ast::DataType;
 
@@ -18,7 +19,7 @@ use crate::declared_helper_tests::{
     anonymous_audience, caller_and_audiences_only, founded_through_kind, platform_operators,
     reselected_groups, GranteeArms, ABSENT_INSTALLATION, AUDIENCES, CAPS, EDGE_FOLDERS, EXPIRING,
     EXTENSIONS, FOUNDED, GRANTEES, GROUPS, INSTALLATIONS, INVITATIONS, KIND_RESELECTION, LEVELS,
-    MEMBERSHIP_STATES, ORDERS, OWNER_READS, REQUEST_VALUES, RESOURCES, SIGNED_IN,
+    MEMBERSHIP_STATES, ORDERS, OWNER_READS, PRESENTED_ROWS, REQUEST_VALUES, RESOURCES, SIGNED_IN,
 };
 use crate::labelled_helper_tests::SHARES;
 use crate::request_principal_tests::{principal_blocks, CALLER_OR_INSTALLATION};
@@ -926,6 +927,124 @@ async fn request_values_behind_helpers_agree_with_postgres() {
         // No link, and an installation never set, read nothing.
         expect("no_links", "docs:d1", false);
         expect("unset_installation", "docs:d1", false);
+        assert_agrees(&case, &run);
+    }
+}
+
+const PRESENTED_ROWS_HELPERS: &str = r#"{
+    "authz.presented_links": { "kind": "declared_helper" }
+}"#;
+
+/// A caller whose `app.link_rows` holds `rows`, `None` leaving it unset, its checks
+/// listing the key of each row holding both fields as text, in the declared field order.
+fn presenting_rows(subject: &str, rows: Option<serde_json::Value>) -> Principal {
+    let keys: Vec<String> = rows
+        .iter()
+        .filter_map(serde_json::Value::as_array)
+        .flatten()
+        .filter_map(|row| {
+            let namespace = row.get("namespace_id")?.as_str()?;
+            let id = row.get("id")?.as_str()?;
+            Some(encode_identity([namespace, id]))
+        })
+        .collect();
+    let mut principal = Principal::with_setting(subject, "app_reader", "app.user_id", subject)
+        .with_context(serde_json::json!({ "app_link_rows": keys }));
+    if let Some(rows) = rows {
+        principal
+            .session
+            .push(("app.link_rows".into(), rows.to_string()));
+    }
+    principal
+}
+
+/// `l2` is revoked, and `x|y` carries the separator the keys are joined by.
+fn presented_rows_case(loading_from_rows: bool) -> ParityCase {
+    let mut case = ParityCase::reading(
+        &format!(
+            "declared-helper-presented-rows{}",
+            if loading_from_rows { "-rows" } else { "" }
+        ),
+        PRESENTED_ROWS,
+        &[
+            "INSERT INTO share_links VALUES ('n1', 'l1', FALSE), ('n1', 'l2', TRUE),
+               ('n', 'x|y', FALSE);
+             INSERT INTO docs VALUES ('d1', 'l1'), ('d2', 'l2'), ('d3', 'x|y')",
+            "CREATE ROLE app_reader LOGIN;
+             GRANT SELECT ON docs TO app_reader;
+             GRANT USAGE ON SCHEMA authz TO app_reader;
+             REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM PUBLIC;
+             GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app_reader",
+        ],
+        vec![
+            presenting_rows(
+                "presenting",
+                Some(serde_json::json!([
+                    { "namespace_id": "n1", "id": "l1", "note": "ignored" },
+                    { "namespace_id": "n1", "id": "l2" },
+                ])),
+            ),
+            presenting_rows(
+                "other_namespace",
+                Some(serde_json::json!([{ "namespace_id": "n2", "id": "l1" }])),
+            ),
+            presenting_rows(
+                "piped",
+                Some(serde_json::json!([{ "namespace_id": "n", "id": "x|y" }])),
+            ),
+            presenting_rows(
+                "shifted_pipe",
+                Some(serde_json::json!([{ "namespace_id": "n|x", "id": "y" }])),
+            ),
+            presenting_rows(
+                "missing_namespace",
+                Some(serde_json::json!([{ "id": "l1" }])),
+            ),
+            presenting_rows(
+                "null_namespace",
+                Some(serde_json::json!([{ "namespace_id": null, "id": "l1" }])),
+            ),
+            presenting_rows("no_rows", Some(serde_json::json!([]))),
+            presenting_rows("unset", None),
+        ],
+    )
+    .with_settings([
+        support::deployment::caller("app.user_id"),
+        support::deployment::text_row_set("app.link_rows", &["namespace_id", "id"]),
+    ])
+    .with_registry(PRESENTED_ROWS_HELPERS);
+    case.loading_from_rows = loading_from_rows;
+    case
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
+async fn rows_the_request_presents_behind_a_helper_agree_with_postgres() {
+    let cluster = Cluster::start().await;
+    for loading_from_rows in [false, true] {
+        let case = presented_rows_case(loading_from_rows);
+        let run = support::parity::run_before(&cluster, &case, Duration::from_secs(180)).await;
+        for (subject, visible) in [
+            ("presenting", [true, false, false]),
+            ("other_namespace", [false, false, false]),
+            ("piped", [false, false, true]),
+            ("shifted_pipe", [false, false, false]),
+            ("missing_namespace", [false, false, false]),
+            ("null_namespace", [false, false, false]),
+            ("no_rows", [false, false, false]),
+            ("unset", [false, false, false]),
+        ] {
+            for (object, allowed) in ["docs:d1", "docs:d2", "docs:d3"].into_iter().zip(visible) {
+                assert_postgres(
+                    &case,
+                    &run,
+                    subject,
+                    object,
+                    ActionStatement::Select,
+                    allowed,
+                );
+            }
+        }
         assert_agrees(&case, &run);
     }
 }

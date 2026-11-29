@@ -480,14 +480,19 @@ pub(crate) enum TupleSource {
     Skipped { reason: SkippedTuples },
 }
 
-/// One comparison a share row's condition makes between a column of the row and a value
+/// One comparison a share row's condition makes between columns of the row and a value
 /// the caller supplies in every check context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShareComparison {
     /// Condition parameter the share row supplies.
     pub row_parameter: String,
-    /// Column of the join table holding the value compared with the request.
-    pub member_col: ColumnName,
+    /// Columns of the join table holding the value compared with the request, one but
+    /// for a set of rows.
+    pub member_cols: Vec<ColumnName>,
+    /// The fields of the set of rows the member columns are compared with, one for each
+    /// of them in order, the row and the caller each joining their values into one key.
+    /// Empty where the one member column is compared as it is.
+    pub row_fields: Vec<String>,
     /// Condition parameter the caller supplies in every check context.
     pub request_parameter: String,
     /// Session setting the caller's value mirrors, so the contract can name it.
@@ -501,17 +506,25 @@ pub(crate) struct ShareComparison {
     pub comparison: RequestComparison,
 }
 
+impl ShareComparison {
+    /// Whether the row's value is the key its member columns join into.
+    pub(crate) fn keys_a_row(&self) -> bool {
+        !self.row_fields.is_empty()
+    }
+}
+
 /// The comparisons of a share gate as they identify a rendered query, leaving out the
 /// caller's contract, which only the notes read.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ShareComparisonsKey<'a>(&'a [ShareComparison]);
 
 impl ShareComparisonsKey<'_> {
-    fn parts(&self) -> impl Iterator<Item = (&str, &ColumnName, &str, RequestComparison)> {
+    fn parts(&self) -> impl Iterator<Item = (&str, &[ColumnName], bool, &str, RequestComparison)> {
         self.0.iter().map(|compared| {
             (
                 compared.row_parameter.as_str(),
-                &compared.member_col,
+                compared.member_cols.as_slice(),
+                compared.keys_a_row(),
                 compared.request_parameter.as_str(),
                 compared.comparison,
             )
@@ -1645,7 +1658,8 @@ mod tests {
             condition: ConditionName::canonicalized("in_set"),
             compared: vec![ShareComparison {
                 row_parameter: "member".to_string(),
-                member_col: ColumnName::from_stored("viewer"),
+                member_cols: vec![ColumnName::from_stored("viewer")],
+                row_fields: Vec::new(),
                 request_parameter: "subjects".to_string(),
                 setting_key: "app.subjects".to_string(),
                 normalization: None,

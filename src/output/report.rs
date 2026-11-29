@@ -15,7 +15,7 @@ use crate::classifier::patterns::{
     UnclassifiedExpr, UncorrelatedMembership,
 };
 use crate::generator::tuple_generator::{render_attribute_literal, render_attribute_test};
-use crate::types::TranslationNote;
+use crate::types::{ColumnName, TranslationNote};
 
 /// Remove Markdown table control characters and escape pipes.
 fn md_escape(s: &str) -> String {
@@ -252,7 +252,8 @@ fn format_pattern(pattern: &crate::classifier::patterns::PatternClass) -> String
         }) => {
             let columns: Vec<&str> = compared
                 .iter()
-                .map(|compared| compared.value_column.as_str())
+                .flat_map(|compared| &compared.value_columns)
+                .map(ColumnName::as_str)
                 .collect();
             format!(
                 "P32 (EXISTS {join_table} on request values in {})",

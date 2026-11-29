@@ -174,11 +174,11 @@ fn installation_membership(pattern: &PatternClass) -> Option<Vec<(&str, &str)>> 
     .then(|| {
         compared
             .iter()
-            .map(|compared| {
-                (
-                    compared.value_column.as_str(),
-                    compared.source.setting_key(),
-                )
+            .flat_map(|compared| {
+                compared
+                    .value_columns
+                    .iter()
+                    .map(|column| (column.as_str(), compared.source.setting_key()))
             })
             .collect()
     })

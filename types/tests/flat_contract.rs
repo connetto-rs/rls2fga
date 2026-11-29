@@ -2,8 +2,8 @@ use rls2fga_types::{
     records_from_row, ActionAnswer, ActionJudgement, ActionRelations, ActionStatement,
     AttributeLiteral, AttributeOperator, AttributePredicate, AttributeTest, BoundQuery,
     BoundQueryError, ColumnKind, ColumnName, ColumnRead, ConditionParameterName,
-    ConditionParameterNameError, ConfidenceLevel, ContextRendering, ContextWitness, Guard,
-    NoteSeverity, ObjectKey, Record, RecordContext, RecordContextEntry, RecordContextValue,
+    ConditionParameterNameError, ConfidenceLevel, ContextRendering, ContextSource, ContextWitness,
+    Guard, NoteSeverity, ObjectKey, Record, RecordContext, RecordContextEntry, RecordContextValue,
     RecordDerivation, RecordDescription, RecordError, RecordTemplate, RelationName,
     RelationNameError, RelationShapes, ReplayScope, RequestComparison, RolePrivilege, RowCell,
     RowDecision, RowList, RowNaming, RowValues, RowVersion, SubjectKey, TableId, TableRef,
@@ -47,6 +47,7 @@ fn every_contract_is_flat() {
     assert_type::<ConditionParameterNameError>();
     assert_type::<ConfidenceLevel>();
     assert_type::<ContextRendering>();
+    assert_type::<ContextSource>();
     assert_type::<ContextWitness>();
     assert_type::<Guard>();
     assert_type::<NoteSeverity>();

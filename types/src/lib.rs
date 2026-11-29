@@ -59,10 +59,10 @@ pub use patterns::{
 };
 pub use policy_reads::PolicyReads;
 pub use records::{
-    records_from_row, BoundQuery, BoundQueryError, ColumnKind, ColumnRead, ContextRendering, Guard,
-    ObjectKey, Record, RecordContext, RecordContextEntry, RecordContextValue, RecordDerivation,
-    RecordDescription, RecordError, RecordTemplate, ReplayScope, RowCell, RowList, RowValues,
-    SubjectKey, ValueSource,
+    records_from_row, BoundQuery, BoundQueryError, ColumnKind, ColumnRead, ContextRendering,
+    ContextSource, Guard, ObjectKey, Record, RecordContext, RecordContextEntry, RecordContextValue,
+    RecordDerivation, RecordDescription, RecordError, RecordTemplate, ReplayScope, RowCell,
+    RowList, RowValues, SubjectKey, ValueSource,
 };
 pub use relations::{
     CallerGate, FallbackStep, RelationShapes, RequestAtom, RequestComparison, RequestNormalization,

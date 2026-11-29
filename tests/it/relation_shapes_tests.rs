@@ -25,8 +25,8 @@ use rls2fga::types::ConditionParameterName;
 use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::TranslationNote;
 use rls2fga::types::{
-    BoundQuery, Guard, RecordDerivation, RecordDescription, ReplayScope, SubjectKey, TypeName,
-    ValueSource,
+    BoundQuery, ContextSource, Guard, RecordContextEntry, RecordDerivation, RecordDescription,
+    ReplayScope, SubjectKey, TypeName, ValueSource,
 };
 use rls2fga::types::{
     CallerGate, RelationShapes, RequestAtom, RequestComparison, RequestPredicate, RowDecision,
@@ -34,6 +34,11 @@ use rls2fga::types::{
 use rls2fga::types::{ColumnName, RelationName, TableId};
 
 use crate::support;
+
+/// Whether `entry` fills its parameter with the one value of `column`.
+fn reads_column(entry: &RecordContextEntry, column: &str) -> bool {
+    matches!(&entry.value, ContextSource::Cell { value, .. } if *value == ValueSource::column(column))
+}
 
 const OWNERSHIP: &str = "
 CREATE TABLE users (id TEXT PRIMARY KEY);
@@ -707,10 +712,12 @@ fn every_row_derived_shape_reads_the_row_it_names() {
                     .any(|part| !matches!(part, ValueSource::Literal(_)))
                     || !matches!(template.subject_key.part(), ValueSource::Literal(_))
                     || template.context.as_ref().is_some_and(|context| {
-                        context
-                            .entries
-                            .iter()
-                            .any(|entry| !matches!(entry.value, ValueSource::Literal(_)))
+                        context.entries.iter().any(|entry| match &entry.value {
+                            ContextSource::Cell { value, .. } => {
+                                !matches!(value, ValueSource::Literal(_))
+                            }
+                            ContextSource::Key(_) => true,
+                        })
                     });
                 if !reads_row {
                     offenders.push(format!(
@@ -1254,7 +1261,7 @@ CREATE POLICY memos_reviewers ON memos FOR SELECT USING (EXISTS (SELECT 1 FROM r
         context
             .entries
             .iter()
-            .any(|entry| entry.value == ValueSource::column("vetted_at")),
+            .any(|entry| reads_column(entry, "vetted_at")),
         "the row's timestamp reaches the condition: {:?}",
         context.entries
     );
@@ -2618,7 +2625,11 @@ fn a_share_recorded_elsewhere_settles_from_the_share_row() {
         "the settled share carries only the viewer"
     );
     assert_eq!(context.entries[0].key, "viewer");
-    assert_eq!(context.entries[0].value, ValueSource::column("viewer"));
+    assert!(
+        reads_column(&context.entries[0], "viewer"),
+        "{:?}",
+        context.entries
+    );
     assert!(
         matches!(
             guards.as_slice(),
@@ -2764,7 +2775,11 @@ fn a_clock_gated_record_names_the_condition_its_context_carries() {
         1,
         "the clock gate carries only starts_at"
     );
-    assert_eq!(context.entries[0].value, ValueSource::column("starts_at"));
+    assert!(
+        reads_column(&context.entries[0], "starts_at"),
+        "{:?}",
+        context.entries
+    );
 
     let json = serde_json::to_string(&planned.clone().outputs_accepting_gaps().json_model())
         .expect("the model serializes");
@@ -2939,7 +2954,7 @@ fn an_expiring_share_settles_from_its_row_with_the_clock_in_its_condition() {
         context
             .entries
             .iter()
-            .any(|entry| entry.value == ValueSource::column("viewer")),
+            .any(|entry| reads_column(entry, "viewer")),
         "the viewer set is one comparison: {:?}",
         context.entries
     );
@@ -2947,7 +2962,7 @@ fn an_expiring_share_settles_from_its_row_with_the_clock_in_its_condition() {
         context
             .entries
             .iter()
-            .any(|entry| entry.value == ValueSource::column("expires_at")),
+            .any(|entry| reads_column(entry, "expires_at")),
         "the clock is the other, carried in the same context: {:?}",
         context.entries
     );
@@ -3241,7 +3256,7 @@ fn an_expiring_exists_membership_conditions_its_member_tuple() {
         context
             .entries
             .iter()
-            .any(|entry| entry.value == ValueSource::column("expires_at")),
+            .any(|entry| reads_column(entry, "expires_at")),
         "the boundary travels in the context: {:?}",
         context.entries
     );

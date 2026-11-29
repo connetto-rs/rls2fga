@@ -473,6 +473,10 @@ pub enum TranslationNote {
         separator: Option<String>,
         /// Whether the parameter holds a list of values rather than one value.
         is_list: bool,
+        /// The fields of a set of rows, in the order each element of the list joins
+        /// their values by [`identity::encode_identity`](crate::identity::encode_identity), empty
+        /// for any other parameter.
+        row_fields: Vec<String>,
         /// The function the policy applies to the setting's value, whose result the
         /// parameter carries in place of the value.
         normalization: Option<RequestNormalization>,
@@ -721,6 +725,7 @@ impl fmt::Display for TranslationNote {
                 setting_key,
                 separator,
                 is_list,
+                row_fields,
                 normalization,
             } => {
                 let refuse = "Omitting it makes the service refuse the check outright, \
@@ -735,6 +740,22 @@ impl fmt::Display for TranslationNote {
                          '{separator}', which PostgreSQL cannot represent in {key} and \
                          therefore refuses"
                     ),
+                    (Some(key), None, true) if !row_fields.is_empty() => {
+                        let fields = row_fields
+                            .iter()
+                            .map(|field| format!("'{field}'"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        write!(
+                            f,
+                            "Every check context must carry the list parameter \
+                             '{parameter}'. {refuse}, so send one element for each object \
+                             of the JSON array {key} holds whose fields {fields} all hold a \
+                             value, their text as PostgreSQL renders each in its declared \
+                             type joined in that order by encode_identity, and an empty list \
+                             where {key} is unset"
+                        )
+                    }
                     (Some(key), None, true) => write!(
                         f,
                         "Every check context must carry the list parameter '{parameter}'. \

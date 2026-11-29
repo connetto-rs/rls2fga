@@ -1976,42 +1976,69 @@ fn request_values_the_gates_cannot_carry_are_refused() {
     }
 }
 
+pub(crate) const PRESENTED_ROWS: &str = "
+CREATE ROLE authz_owner NOLOGIN BYPASSRLS;
+CREATE SCHEMA authz;
+GRANT USAGE ON SCHEMA authz TO authz_owner;
+CREATE TABLE share_links (namespace_id TEXT NOT NULL, id TEXT PRIMARY KEY,
+  revoked BOOLEAN NOT NULL DEFAULT FALSE);
+GRANT SELECT ON share_links TO authz_owner;
+CREATE FUNCTION authz.presented_links() RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT link.id FROM public.share_links link
+  WHERE (link.namespace_id, link.id) IN (SELECT * FROM
+    jsonb_to_recordset(NULLIF(current_setting('app.link_rows', true), '')::jsonb)
+    AS presented(namespace_id text, id text))
+    AND link.revoked = FALSE
+$$;
+ALTER FUNCTION authz.presented_links() OWNER TO authz_owner;
+CREATE TABLE docs (id TEXT PRIMARY KEY, link_id TEXT NOT NULL REFERENCES share_links (id));
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_by_link ON docs FOR SELECT
+  USING (link_id = ANY (ARRAY(SELECT authz.presented_links())));
+";
+
 /// A grant arm comparing a row of its columns with each row of a set the request carries
-/// is refused naming the set, since a check carries no set of rows to compare them with.
+/// admits whoever presents the row's key among the keys the check lists, and the caller
+/// is told which fields each listed key encodes.
 #[test]
-fn a_grant_arm_compared_with_a_set_of_rows_is_refused() {
-    let sql = "
-        CREATE ROLE authz_owner NOLOGIN BYPASSRLS;
-        CREATE SCHEMA authz;
-        GRANT USAGE ON SCHEMA authz TO authz_owner;
-        CREATE TABLE share_links (namespace_id TEXT NOT NULL, id TEXT PRIMARY KEY);
-        GRANT SELECT ON share_links TO authz_owner;
-        CREATE FUNCTION authz.presented_pairs() RETURNS SETOF TEXT
-        LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
-          SELECT l.id FROM public.share_links l
-          WHERE (l.namespace_id, l.id) IN (SELECT * FROM
-            jsonb_to_recordset(NULLIF(current_setting('app.link_rows', true), '')::jsonb)
-            AS link(namespace_id text, id text))
-        $$;
-        ALTER FUNCTION authz.presented_pairs() OWNER TO authz_owner;
-        CREATE TABLE docs (id TEXT PRIMARY KEY, link_id TEXT NOT NULL REFERENCES share_links (id));
-        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY docs_by_link ON docs FOR SELECT
-          USING (link_id = ANY (ARRAY(SELECT authz.presented_pairs())));";
-    let translator = TranslatorBuilder::new(deployment([
+fn a_grant_arm_compared_with_a_set_of_rows_admits_whoever_presents_its_key() {
+    let outputs = TranslatorBuilder::new(deployment([
         caller("app.user_id"),
         text_row_set("app.link_rows", &["namespace_id", "id"]),
     ]))
-    .with_min_confidence(ConfidenceLevel::B)
-    .with_declared_helpers(["authz.presented_pairs"])
-    .build();
-    let refused = using_refusal(&translator, sql, "docs_by_link");
+    .with_min_confidence(ConfidenceLevel::A)
+    .with_declared_helpers(["authz.presented_links"])
+    .build()
+    .translate(&db_of(PRESENTED_ROWS))
+    .expect("the schema should plan")
+    .outputs()
+    .expect("every clause should translate");
+    let model = outputs.model();
     assert!(
-        refused.contains(
-            "declared helper 'authz.presented_pairs' compares columns namespace_id, id of \
-             'public.share_links' with each row of the set of rows 'app.link_rows'"
-        ),
-        "{refused}"
+        model.contains("namespace_id_id in app_link_rows\n"),
+        "{model}"
+    );
+    let contracts: Vec<_> = outputs
+        .notes()
+        .iter()
+        .filter_map(|note| match note {
+            TranslationNote::CallerSuppliesConditionParameter {
+                parameter,
+                is_list,
+                row_fields,
+                ..
+            } => Some((
+                parameter.as_str(),
+                *is_list,
+                row_fields.iter().map(String::as_str).collect::<Vec<_>>(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        contracts,
+        [("app_link_rows", true, vec!["namespace_id", "id"])]
     );
 }
 

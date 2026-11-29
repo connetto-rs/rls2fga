@@ -2599,7 +2599,7 @@ fn analyze_membership_eq_predicate(
             })
         {
             return MembershipEqAnalysis::RequestValue(ComparedValue {
-                value_column: column.clone(),
+                value_columns: vec![column.clone()],
                 source: source.into_owned(),
             });
         }
@@ -2823,7 +2823,8 @@ fn extract_membership_columns_with_analysis<'db, DB: DatabaseLike>(
     }
     let first_compared = request_values
         .first()
-        .map(|compared| compared.value_column.clone());
+        .and_then(|compared| compared.value_columns.first())
+        .cloned();
     let (user_column, member_match) = match (user_col, first_compared) {
         (Some(member), None) => member,
         (None, Some(first)) => (first, MemberMatch::RequestValues(request_values)),

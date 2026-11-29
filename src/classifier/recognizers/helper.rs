@@ -222,20 +222,19 @@ pub(crate) enum HelperRefusal {
         /// The column compared with the caller.
         column: String,
     },
-    /// An arm compares a row of its columns with each row of a set the request carries,
-    /// while a check carries no set of rows to compare them with.
+    /// An arm compares a row of its columns with a setting holding no set of rows.
     #[error(
-        "declared helper '{function}' compares columns {columns} of '{table}' with each row \
-         of the set of rows '{setting}', while a check carries no set of rows"
+        "declared helper '{function}' compares columns {columns} of '{table}' with \
+         '{setting}', which holds no set of rows"
     )]
-    ComparedRowSet {
+    ColumnsComparedWithOneValue {
         /// The helper.
         function: String,
         /// The grant table.
         table: String,
         /// The compared columns, joined by `, `.
         columns: String,
-        /// The setting holding the set of rows.
+        /// The setting compared with.
         setting: String,
     },
     /// A request value is compared with arms whose rows depend on the request.
@@ -2445,13 +2444,12 @@ fn helper_grant<DB: DatabaseLike>(
 }
 
 /// Whom a grant arm's rows admit by the comparisons with the request every one of them
-/// meets, a caller or another principal the request acts for compared alone, or values
-/// and sets the request carries, any number of them.
+/// meets, a caller or another principal the request acts for compared alone, or values,
+/// sets and sets of rows the request carries, any number of them.
 ///
 /// A principal compared beside another comparison is the value the request carries for
 /// it, matched on the arm's one row with the others. A tuple names one subject, so the
-/// caller compared beside another comparison is refused, and so is a set of rows, which
-/// no check carries.
+/// caller compared beside another comparison is refused.
 fn request_grantee<DB: DatabaseLike>(
     function: &str,
     table: &DB::Table,
@@ -2486,13 +2484,23 @@ fn request_grantee<DB: DatabaseLike>(
     let compared = compared
         .iter()
         .map(|compared| {
-            let source = match compared.value() {
-                value @ SettingValue::Set { .. } => {
-                    DeclaredSource::whole(compared.setting(), value.clone())
-                }
-                SettingValue::Scalar(_) | SettingValue::Principal { .. } => {
-                    compared_scalar(function, compared, registry)?
-                }
+            let (source, value_columns) = match compared.value() {
+                value @ SettingValue::RowSet { .. } => (
+                    DeclaredSource::whole(compared.setting(), value.clone()),
+                    compared
+                        .columns()
+                        .iter()
+                        .map(|column| ColumnName::from_stored(column.stored_column_name()))
+                        .collect(),
+                ),
+                value @ SettingValue::Set { .. } => (
+                    DeclaredSource::whole(compared.setting(), value.clone()),
+                    vec![column(compared)?],
+                ),
+                SettingValue::Scalar(_) | SettingValue::Principal { .. } => (
+                    compared_scalar(function, compared, registry)?,
+                    vec![column(compared)?],
+                ),
                 SettingValue::Caller(_) => {
                     return Err(HelperRefusal::CallerBesideRequestValues {
                         function: function.to_string(),
@@ -2502,12 +2510,9 @@ fn request_grantee<DB: DatabaseLike>(
                             .into_owned(),
                     })
                 }
-                SettingValue::RowSet { .. } => {
-                    return Err(row_set_refusal(function, table, compared));
-                }
             };
             Ok(ComparedValue {
-                value_column: column(compared)?,
+                value_columns,
                 source,
             })
         })
@@ -2516,7 +2521,7 @@ fn request_grantee<DB: DatabaseLike>(
 }
 
 /// The column `compared` compares with one value or with each element of a set, refusing
-/// a row of columns compared with each row of a set of rows.
+/// a row of columns, which only a set of rows is compared with.
 fn sole_column<'db, DB: DatabaseLike>(
     function: &str,
     table: &DB::Table,
@@ -2524,27 +2529,16 @@ fn sole_column<'db, DB: DatabaseLike>(
 ) -> Result<&'db DB::Column, HelperRefusal> {
     match compared.columns() {
         [column] => Ok(column),
-        _ => Err(row_set_refusal(function, table, compared)),
-    }
-}
-
-/// The refusal of `compared`, a row of columns of `table` compared with each row of a set
-/// of rows.
-fn row_set_refusal<DB: DatabaseLike>(
-    function: &str,
-    table: &DB::Table,
-    compared: &SettingComparison<'_, DB>,
-) -> HelperRefusal {
-    HelperRefusal::ComparedRowSet {
-        function: function.to_string(),
-        table: table_identity(table).to_string(),
-        columns: compared
-            .columns()
-            .iter()
-            .map(|column| column.stored_column_name())
-            .collect::<Vec<_>>()
-            .join(", "),
-        setting: compared.setting().name().to_string(),
+        columns => Err(HelperRefusal::ColumnsComparedWithOneValue {
+            function: function.to_string(),
+            table: table_identity(table).to_string(),
+            columns: columns
+                .iter()
+                .map(|column| column.stored_column_name())
+                .collect::<Vec<_>>()
+                .join(", "),
+            setting: compared.setting().name().to_string(),
+        }),
     }
 }
 
