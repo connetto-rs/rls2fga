@@ -3,8 +3,8 @@
 //! lookup per owner table and compared with a column.
 
 use rls2fga::classifier::patterns::{
-    BoolOp, ClassifiedExpr, Composite, ExpandedFunction, MembershipOnRequestValues, PatternClass,
-    RequestValueAbsent, UnclassifiedExpr,
+    BoolOp, ClassifiedExpr, Composite, DeclaredHelper, ExpandedFunction, MembershipOnRequestValues,
+    OutsideSet, PatternClass, RequestValueAbsent, RowInHelperPairs, UnclassifiedExpr,
 };
 use rls2fga::generator::tuple_generator::format_tuples;
 use rls2fga::parser::sql_parser::{Deployment, SessionSetting, SettingValue};
@@ -365,7 +365,25 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
   SELECT b.namespace_id FROM public.namespace_blocks b
 $$;
 ALTER FUNCTION authz.blocked_namespaces() OWNER TO authz_owner;
+CREATE TABLE installation_blocks (
+  namespace_id UUID NOT NULL,
+  id UUID NOT NULL,
+  PRIMARY KEY (namespace_id, id),
+  FOREIGN KEY (namespace_id, id) REFERENCES app_installations (namespace_id, id)
+);
+GRANT SELECT ON installation_blocks TO authz_owner;
+CREATE FUNCTION authz.blocked_installations() RETURNS TABLE (namespace_id UUID, id UUID)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT b.namespace_id, b.id FROM public.installation_blocks b
+$$;
+ALTER FUNCTION authz.blocked_installations() OWNER TO authz_owner;
 ";
+
+const OUTSIDE_NAMESPACES: &str =
+    "NOT (i.namespace_id IN (SELECT * FROM authz.blocked_namespaces()))";
+
+const OUTSIDE_INSTALLATIONS: &str =
+    "NOT ((i.namespace_id, i.id) IN (SELECT * FROM authz.blocked_installations()))";
 
 /// The owned namespace with `exclusion` closing its installation arm.
 fn blocked_lookup(exclusion: &str) -> String {
@@ -373,7 +391,7 @@ fn blocked_lookup(exclusion: &str) -> String {
 }
 
 /// `schema` with `caller_namespace` running `lookup` under `search_path`, and the blocks
-/// helper declared before it.
+/// helpers declared before it.
 fn blocked_schema(lookup: &str, search_path: &str, check: &str) -> String {
     schema(lookup, check)
         .replacen(
@@ -388,15 +406,115 @@ fn blocked_schema(lookup: &str, search_path: &str, check: &str) -> String {
         )
 }
 
-fn classified_blocked(sql: &str) -> ClassifiedExpr {
-    TranslatorBuilder::new(installation_pair())
-        .with_declared_helpers(["authz.blocked_namespaces"])
+/// `blocked_schema` with the owned namespace closed by `exclusion` as the insert check.
+fn owned_outside(exclusion: &str) -> String {
+    blocked_schema(
+        &blocked_lookup(exclusion),
+        "pg_catalog, pg_temp",
+        "namespace_id = (SELECT authz.caller_namespace())",
+    )
+}
+
+fn blocks_translator(deployment: Deployment) -> rls2fga::translator::Translator {
+    TranslatorBuilder::new(deployment)
+        .with_declared_helpers(["authz.blocked_namespaces", "authz.blocked_installations"])
         .build()
+}
+
+fn classified_blocked_under(deployment: Deployment, sql: &str) -> ClassifiedExpr {
+    blocks_translator(deployment)
         .classify(&db(sql))
         .into_iter()
         .find(|policy| policy.table_name() == "objects")
         .and_then(|policy| policy.with_check_classification().cloned())
         .expect("the insert check classifies")
+}
+
+fn classified_blocked(sql: &str) -> ClassifiedExpr {
+    classified_blocked_under(installation_pair(), sql)
+}
+
+/// The helpers whose sets each request-value membership within `classified` stays outside.
+fn outside_helpers(classified: &ClassifiedExpr) -> Vec<&str> {
+    match &classified.pattern {
+        PatternClass::ExpandedFunction(ExpandedFunction { inner, .. }) => outside_helpers(inner),
+        PatternClass::P8Composite(Composite { parts, .. }) => {
+            parts.iter().flat_map(outside_helpers).collect()
+        }
+        PatternClass::P32MembershipOnRequestValues(MembershipOnRequestValues {
+            outside, ..
+        }) => outside
+            .iter()
+            .map(|excluded| match excluded {
+                OutsideSet::Helper(DeclaredHelper { call, .. }) => call.function.as_str(),
+                OutsideSet::Pairs(RowInHelperPairs { pairs, .. }) => pairs.function.as_str(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A set a declared helper returns is read for each request, so the installation row
+/// kept outside it stays a membership keyed by the request's values, whether one column
+/// or the pair is kept outside and whether the identifier names a principal.
+#[test]
+fn a_membership_kept_outside_a_declared_helper_set_reads_as_a_request_value_membership() {
+    for (exclusion, helper) in [
+        (OUTSIDE_NAMESPACES, "authz.blocked_namespaces"),
+        (OUTSIDE_INSTALLATIONS, "authz.blocked_installations"),
+    ] {
+        for deployment in [installation_pair(), principal_pair()] {
+            let classified = classified_blocked_under(deployment, &owned_outside(exclusion));
+            assert_eq!(outside_helpers(&classified), [helper], "{classified:?}");
+            assert_eq!(classified.confidence, ConfidenceLevel::A, "{classified:?}");
+        }
+    }
+}
+
+/// The share gate admits only the rows outside each helper's set, read through the
+/// columns the exclusion compares.
+#[test]
+fn a_membership_kept_outside_both_sets_subtracts_each_from_its_shares() {
+    let sql = owned_outside(&format!("{OUTSIDE_NAMESPACES} AND {OUTSIDE_INSTALLATIONS}"));
+    let outputs = blocks_translator(installation_pair())
+        .translate(&db(&sql))
+        .expect("translation should plan")
+        .outputs_accepting_gaps();
+    let model = outputs.model();
+    let (_, share) = model
+        .split_once("type app_installations_share\n")
+        .expect("the model declares the share type");
+    let gated = share
+        .lines()
+        .take_while(|line| !line.starts_with("type "))
+        .find(|line| line.contains(" but not "))
+        .unwrap_or_else(|| panic!("no share gate subtracts a set\n{model}"));
+    assert!(
+        gated.contains("blocked_namespaces from") && gated.contains("blocked_installations from"),
+        "{model}"
+    );
+}
+
+/// The report names each set the membership row stays outside.
+#[test]
+fn the_report_names_the_set_a_request_value_membership_stays_outside() {
+    let sql = blocked_schema(
+        "SELECT NULL::uuid",
+        "pg_catalog, pg_temp",
+        &format!("namespace_id IN ({INSTALLATIONS} AND {OUTSIDE_NAMESPACES})"),
+    );
+    let report = blocks_translator(installation_pair())
+        .translate(&db(&sql))
+        .expect("translation should plan")
+        .outputs_accepting_gaps()
+        .report();
+    assert!(
+        report.contains(
+            "app_installations on request values in namespace_id, id but not namespace_id in \
+             authz.blocked_namespaces())"
+        ),
+        "{report}"
+    );
 }
 
 /// A call in the accessor's `FROM` is a function the body reads, as it is in a clause, so

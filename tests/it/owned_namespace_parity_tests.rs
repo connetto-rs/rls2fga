@@ -1,6 +1,7 @@
 //! A column compared with the namespace a definer accessor unites from one lookup per
 //! owner table, the user's keyed by the caller and the installation's by the pair of
-//! identifiers the request sets together, compared against `PostgreSQL`.
+//! identifiers the request sets together outside the sets two declared helpers return,
+//! compared against `PostgreSQL`.
 
 #![cfg(all(not(target_os = "windows"), feature = "client"))]
 
@@ -31,7 +32,15 @@ CREATE TABLE app_installations (
   PRIMARY KEY (namespace_id, id)
 );
 CREATE TABLE objects (id TEXT PRIMARY KEY, namespace_id TEXT NOT NULL REFERENCES namespaces (id));
-GRANT SELECT ON namespaces, users, app_installations TO authz_owner;
+CREATE TABLE namespace_blocks (namespace_id TEXT PRIMARY KEY REFERENCES namespaces (id));
+CREATE TABLE installation_blocks (
+  namespace_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  PRIMARY KEY (namespace_id, id),
+  FOREIGN KEY (namespace_id, id) REFERENCES app_installations (namespace_id, id)
+);
+GRANT SELECT ON namespaces, users, app_installations, namespace_blocks, installation_blocks
+  TO authz_owner;
 CREATE FUNCTION authz.caller_id() RETURNS TEXT
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT NULLIF(current_setting('app.user_id', true), '')
@@ -54,6 +63,16 @@ CREATE FUNCTION authz.acting_installation_namespace_id() RETURNS TEXT
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT CASE WHEN id IS NOT NULL THEN namespace_id END FROM authz.acting_installation()
 $$;
+CREATE FUNCTION authz.blocked_namespaces() RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT b.namespace_id FROM public.namespace_blocks b
+$$;
+CREATE FUNCTION authz.blocked_installations() RETURNS TABLE (namespace_id TEXT, id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT b.namespace_id, b.id FROM public.installation_blocks b
+$$;
+ALTER FUNCTION authz.blocked_namespaces() OWNER TO authz_owner;
+ALTER FUNCTION authz.blocked_installations() OWNER TO authz_owner;
 CREATE FUNCTION authz.caller_namespace() RETURNS SETOF TEXT
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT u.owned_namespace_id FROM public.users u
@@ -63,6 +82,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   WHERE i.namespace_id = (SELECT authz.acting_installation_namespace_id())
     AND i.id = (SELECT authz.acting_installation_id())
     AND (SELECT authz.caller_id()) IS NULL
+    AND NOT (i.namespace_id IN (SELECT * FROM authz.blocked_namespaces()))
+    AND NOT ((i.namespace_id, i.id) IN (SELECT * FROM authz.blocked_installations()))
 $$;
 ALTER FUNCTION authz.caller_id() OWNER TO authz_owner;
 ALTER FUNCTION authz.acting_installation() OWNER TO authz_owner;
@@ -73,6 +94,11 @@ ALTER TABLE objects ENABLE ROW LEVEL SECURITY;
 CREATE POLICY objects_insert ON objects FOR INSERT
   WITH CHECK (namespace_id = (SELECT authz.caller_namespace()));
 ";
+
+const HELPERS: &str = r#"{
+    "authz.blocked_namespaces": { "kind": "declared_helper" },
+    "authz.blocked_installations": { "kind": "declared_helper" }
+}"#;
 
 /// A request acting as `subject`, for the caller `caller` where it is set, through the
 /// installation `installation` names.
@@ -111,13 +137,17 @@ fn owned_case(
         ),
         OWNED_NAMESPACES,
         &[
-            "INSERT INTO namespaces VALUES ('users'), ('others'), ('apps'),
-               ('n_alice'), ('n_bob'), ('n_other'), ('n_i1'), ('n_i2');
+            "INSERT INTO namespaces VALUES ('users'), ('others'), ('apps'), ('banned'),
+               ('n_alice'), ('n_bob'), ('n_other'), ('n_i1'), ('n_i2'), ('n_i3'), ('n_i4');
              INSERT INTO users VALUES ('users', 'alice', 'n_alice'), ('users', 'bob', 'n_bob'),
                ('others', 'alice', 'n_other');
-             INSERT INTO app_installations VALUES ('apps', 'i1', 'n_i1'), ('apps', 'i2', 'n_i2');
+             INSERT INTO app_installations VALUES ('apps', 'i1', 'n_i1'), ('apps', 'i2', 'n_i2'),
+               ('apps', 'i3', 'n_i3'), ('banned', 'i4', 'n_i4');
+             INSERT INTO namespace_blocks VALUES ('banned');
+             INSERT INTO installation_blocks VALUES ('apps', 'i3');
              INSERT INTO objects VALUES ('o_alice', 'n_alice'), ('o_bob', 'n_bob'),
-               ('o_other', 'n_other'), ('o_i1', 'n_i1'), ('o_i2', 'n_i2')",
+               ('o_other', 'n_other'), ('o_i1', 'n_i1'), ('o_i2', 'n_i2'), ('o_i3', 'n_i3'),
+               ('o_i4', 'n_i4')",
             "CREATE ROLE app_reader LOGIN;
              GRANT INSERT ON objects TO app_reader;
              GRANT USAGE ON SCHEMA authz TO app_reader",
@@ -129,6 +159,8 @@ fn owned_case(
             acting("i1", None, &installation("apps", "i1")),
             acting("i1_elsewhere", None, &installation("others", "i1")),
             acting("anonymous", None, &[]),
+            acting("i3_blocked", None, &installation("apps", "i3")),
+            acting("i4_in_blocked", None, &installation("banned", "i4")),
         ],
     )
     .with_settings([
@@ -136,15 +168,17 @@ fn owned_case(
         support::deployment::scalar("app.installation_namespace_id").may_be_unset(),
         installation_id.may_be_unset(),
     ])
-    .with_settings_set_together(&["app.installation_namespace_id", "app.installation_id"]);
+    .with_settings_set_together(&["app.installation_namespace_id", "app.installation_id"])
+    .with_registry(HELPERS);
     case.loading_from_rows = loading_from_rows;
     case
 }
 
 /// The caller inserts into the namespace it owns only, an installation request into the
-/// one its pair owns only where no caller is set, and a caller owning no namespace into
-/// none even through an installation, whether the installation's identifier is a plain
-/// value or names the installation the request acts for.
+/// one its pair owns only where no caller is set and neither helper's set holds its row,
+/// and a caller owning no namespace into none even through an installation, whether the
+/// installation's identifier is a plain value or names the installation the request acts
+/// for.
 #[tokio::test]
 #[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
 async fn an_owned_namespace_lookup_agrees_with_postgres() {
@@ -174,8 +208,12 @@ async fn an_owned_namespace_lookup_agrees_with_postgres() {
             ("i1", "o_i1"),
             ("i1_elsewhere", ""),
             ("anonymous", ""),
+            ("i3_blocked", ""),
+            ("i4_in_blocked", ""),
         ] {
-            for object in ["o_alice", "o_bob", "o_other", "o_i1", "o_i2"] {
+            for object in [
+                "o_alice", "o_bob", "o_other", "o_i1", "o_i2", "o_i3", "o_i4",
+            ] {
                 assert_postgres(
                     &case,
                     &run,

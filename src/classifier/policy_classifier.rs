@@ -527,6 +527,7 @@ fn compared_key_refusal<DB: DatabaseLike>(
             join_table,
             pairs,
             compared,
+            outside,
             ..
         }) => compared
             .iter()
@@ -535,6 +536,14 @@ fn compared_key_refusal<DB: DatabaseLike>(
                 pairs.iter().find_map(|pair| {
                     check(join_table, &pair.join_column)
                         .or_else(|| check(guarded, &pair.outer_column))
+                })
+            })
+            .or_else(|| {
+                outside.iter().find_map(|excluded| match excluded {
+                    OutsideSet::Helper(DeclaredHelper { column, call }) => {
+                        check(join_table, column).or_else(|| helper_call_refusal(call, db))
+                    }
+                    OutsideSet::Pairs(pairs) => row_in_pairs_refusal(pairs, join_table, db),
                 })
             }),
         PatternClass::MembershipExclusion(MembershipExclusion { subtract, .. }) => {

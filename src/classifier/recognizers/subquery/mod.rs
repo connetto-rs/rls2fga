@@ -1,7 +1,9 @@
 use super::invariant::query_row_changing_call;
 use super::*;
+use crate::classifier::exclusion;
 use crate::classifier::expansion::ExpansionState;
 use crate::classifier::function_registry::DeclaredSource;
+use crate::classifier::patterns::OutsideSet;
 use crate::generator::db_lookup::{checks_every_row_setting, resolve_row_identity};
 use crate::parser::names::{lookup_table_id, resolve_table_id, table_identity};
 use crate::parser::sql_parser::DataTypeLike;
@@ -1325,7 +1327,7 @@ fn classify_membership_select<'db, DB: DatabaseLike>(
             columns:
                 MembershipColumns {
                     pairs,
-                    member_match: MemberMatch::RequestValues(compared),
+                    member_match: MemberMatch::RequestValues { compared, outside },
                     extra_predicates,
                     ..
                 },
@@ -1342,6 +1344,7 @@ fn classify_membership_select<'db, DB: DatabaseLike>(
                     pairs,
                     compared,
                     extra_predicates,
+                    outside,
                 }),
                 confidence,
             })
@@ -2407,7 +2410,12 @@ pub(super) enum MemberMatch {
         separator: Option<String>,
     },
     /// The columns hold values the request carries, each compared with one of them.
-    RequestValues(Vec<ComparedValue>),
+    RequestValues {
+        /// Each column compared with a value the request carries.
+        compared: Vec<ComparedValue>,
+        /// The sets declared helpers return that the row has to stay outside.
+        outside: Vec<OutsideSet>,
+    },
 }
 
 /// The columns one membership subquery names, once the analysis has read every predicate.
@@ -2711,6 +2719,7 @@ fn extract_membership_columns_with_analysis<'db, DB: DatabaseLike>(
         .chain(&analyzed_predicates.joins)
         .any(|analyzed| matches!(analyzed.analysis, MembershipEqAnalysis::UserColumn(..)));
     let mut request_values: Vec<ComparedValue> = Vec::new();
+    let mut outside: Vec<OutsideSet> = Vec::new();
     // JOIN predicates provide correlation but do not enter the generated filter.
 
     // Process WHERE predicates (with extras).
@@ -2762,12 +2771,19 @@ fn extract_membership_columns_with_analysis<'db, DB: DatabaseLike>(
         if predicate_has_ambiguous_unqualified_column(pred, &unqualified_scope) {
             return None;
         }
-        // Keep additional predicates for tuple filtering.
-        // Strip join-table qualifiers at the AST level before rendering to SQL.
-        // This handles double-quoted identifiers, dollar-quoted strings, and other
-        // SQL literal forms that text-based rewriting would mangle.
+        // Qualifiers are stripped on the AST, which keeps quoted and dollar-quoted forms intact.
         let mut normalized_pred = pred.clone();
         strip_qualifier_from_expr(&mut normalized_pred, join_table, join_alias);
+        // The loader answers a residual once for every request, while a declared helper's set
+        // is read for each one, so a row naming nobody stays outside it through a tuple.
+        if let Some(db) = db.filter(|_| !names_caller) {
+            if let Some(excluded) =
+                exclusion::outside_helper_set(&normalized_pred, db, registry, join_table, state)
+            {
+                outside.push(excluded.ok()?);
+                continue;
+            }
+        }
         let residual = residual_admitted(
             &mut normalized_pred,
             db,
@@ -2833,7 +2849,13 @@ fn extract_membership_columns_with_analysis<'db, DB: DatabaseLike>(
         .map(|compared| compared.value_column.clone());
     let (user_column, member_match) = match (user_col, first_compared) {
         (Some(member), None) => member,
-        (None, Some(first)) => (first, MemberMatch::RequestValues(request_values)),
+        (None, Some(first)) => (
+            first,
+            MemberMatch::RequestValues {
+                compared: request_values,
+                outside,
+            },
+        ),
         _ => return None,
     };
     if correlated.is_empty() {

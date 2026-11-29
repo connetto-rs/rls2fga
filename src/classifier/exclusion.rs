@@ -9,8 +9,8 @@ use crate::classifier::function_registry::FunctionRegistry;
 use crate::classifier::patterns::{
     composite_confidence, exclusion_confidence, flagged_rows, BoolOp, ClassifiedExpr, Composite,
     ConfidenceLevel, ConstantBool, DeclaredHelper, DirectOwnership, ExcludedSet, ExistsMembership,
-    ExpandedFunction, HelperCall, HelperPairs, HelperSetArm, MembershipExclusion, PatternClass,
-    PolicyCommand, RowInHelperPairs,
+    ExpandedFunction, HelperCall, HelperPairs, HelperSetArm, MembershipExclusion, OutsideSet,
+    PatternClass, PolicyCommand, RowInHelperPairs,
 };
 use crate::classifier::recognizers::{
     diagnose_p4_membership_ambiguity, is_current_user_expr, recognize_excluded_helper,
@@ -528,12 +528,8 @@ fn exclusion_conjunct<'db, DB: DatabaseLike>(
     state: &ExpansionState<'_, 'db, DB>,
 ) -> Result<Option<ExcludedSet>, ExclusionError> {
     let conjunct = unparenthesize(conjunct);
-    let helper_sets = state.helper_sets();
-    if let Some(pairs) = recognize_excluded_pairs(conjunct, db, registry, table, helper_sets) {
-        return excluded_pairs(pairs?, db, table).map(|pairs| Some(ExcludedSet::Pairs(pairs)));
-    }
-    if let Some(helper) = recognize_excluded_helper(conjunct, db, registry, table, helper_sets) {
-        return excluded_helper(helper?, db, table).map(|helper| Some(ExcludedSet::Helper(helper)));
+    if let Some(outside) = outside_helper_set(conjunct, db, registry, table, state) {
+        return outside.map(|outside| Some(outside.into()));
     }
     let positive = match conjunct {
         Expr::Exists {
@@ -628,6 +624,35 @@ fn exclusion_conjunct<'db, DB: DatabaseLike>(
             Ok(Some(ExcludedSet::Membership(membership)))
         }
     }
+}
+
+/// The set a declared helper returns that `conjunct` keeps the rows of `table` outside,
+/// refused where `PostgreSQL` would compare a `NULL`. `None` where `conjunct` reads no
+/// declared helper's set.
+pub(crate) fn outside_helper_set<'db, DB: DatabaseLike>(
+    conjunct: &Expr,
+    db: &'db DB,
+    registry: &FunctionRegistry,
+    table: &str,
+    state: &ExpansionState<'_, 'db, DB>,
+) -> Option<Result<OutsideSet, ExclusionError>> {
+    let conjunct = unparenthesize(conjunct);
+    let helper_sets = state.helper_sets();
+    if let Some(pairs) = recognize_excluded_pairs(conjunct, db, registry, table, helper_sets) {
+        return Some(
+            pairs
+                .map_err(ExclusionError::from)
+                .and_then(|pairs| excluded_pairs(pairs, db, table))
+                .map(OutsideSet::Pairs),
+        );
+    }
+    let helper = recognize_excluded_helper(conjunct, db, registry, table, helper_sets)?;
+    Some(
+        helper
+            .map_err(ExclusionError::from)
+            .and_then(|helper| excluded_helper(helper, db, table))
+            .map(OutsideSet::Helper),
+    )
 }
 
 /// The rows `positive` flags as a set to subtract, `None` where it tests no flag.
