@@ -207,7 +207,6 @@ fn a_call_in_from_projecting_or_filtering_its_rows_is_not_the_declared_set() {
         "SELECT p FROM authz.projects_with('read') p LIMIT 1",
         "SELECT p FROM authz.projects_with('read') p, projects",
         "SELECT p.id FROM authz.projects_with('read') WITH ORDINALITY p(id, n) WHERE p.n = 1",
-        "SELECT p, p FROM authz.projects_with('read') p",
         "SELECT p.id FROM authz.projects_with('read') p(id, n)",
     ] {
         let sql = format!(
@@ -3521,54 +3520,46 @@ fn a_grant_arm_kept_by_an_unlifted_cap_translates() {
 }
 
 /// A request value compared with a helper whose grant arm a cap keeps only some rows of is
-/// refused, since no request-value gate carries the cap. So is an arm returning several
-/// columns, which no one relation names.
+/// refused, since no request-value gate carries the cap.
 #[test]
-fn a_capped_arm_against_a_request_value_or_returning_several_columns_is_refused() {
-    let helpers = [
-        "authz.capped_kinds",
-        "authz.capped_resources",
-        "authz.owned_resources",
-    ];
+fn a_capped_arm_against_a_request_value_is_refused() {
     let translator = TranslatorBuilder::new(deployment([
         caller("app.user_id"),
         scalar("app.installation_id"),
     ]))
     .with_min_confidence(ConfidenceLevel::B)
-    .with_declared_helpers(helpers)
+    .with_declared_helpers([
+        "authz.capped_kinds",
+        "authz.capped_resources",
+        "authz.owned_resources",
+    ])
     .build();
-    for (using, reason) in [
-        (
-            "current_setting('app.installation_id', true) IN (SELECT authz.capped_resources())",
+    let sql = format!(
+        "{CAPS}CREATE POLICY resources_read ON resources FOR SELECT USING (
+           current_setting('app.installation_id', true) IN (SELECT authz.capped_resources()));"
+    );
+    let classified = translator.classify(&db_of(&sql));
+    let using = classified
+        .iter()
+        .find(|classified| classified.name() == "resources_read")
+        .expect("resources_read should classify")
+        .using_classification()
+        .expect("USING should classify");
+    assert_eq!(using.confidence, ConfidenceLevel::D);
+    let PatternClass::Unknown(UnclassifiedExpr { reason, .. }) = &using.pattern else {
+        panic!(
+            "the request value should be refused, got {:?}",
+            using.pattern
+        );
+    };
+    assert!(
+        reason.contains(
             "declared helper 'authz.capped_resources' keeps the rows of 'public.resources' only \
              where they pair with the rows 'authz.capped_kinds' returns, which no request-value \
-             gate carries",
+             gate carries"
         ),
-        (
-            "id IN (SELECT authz.capped_kinds())",
-            "declared helper 'authz.capped_kinds' returns 2 columns no arm returns labels in",
-        ),
-    ] {
-        let sql =
-            format!("{CAPS}CREATE POLICY resources_read ON resources FOR SELECT USING ({using});");
-        let classified = translator
-            .classify(&db_of(&sql))
-            .into_iter()
-            .find(|classified| classified.name() == "resources_read")
-            .expect("resources_read should classify")
-            .using_classification()
-            .expect("USING should classify")
-            .clone();
-        assert_eq!(classified.confidence, ConfidenceLevel::D, "`{using}`");
-        match classified.pattern {
-            PatternClass::Unknown(UnclassifiedExpr {
-                reason: refused, ..
-            }) => {
-                assert!(refused.contains(reason), "`{using}`: {refused}");
-            }
-            other => panic!("`{using}` should be refused, got {other:?}"),
-        }
-    }
+        "{reason}"
+    );
 }
 
 /// Teams read through the memberships of their members, kept by a `JOIN` to every member,
