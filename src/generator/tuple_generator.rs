@@ -2492,7 +2492,7 @@ CREATE TABLE 日本(id uuid primary key);
     fn generate_tuple_queries_reads_using_and_with_check() {
         let db = parse_schema(
             r"
-CREATE TABLE public.docs(id uuid primary key, owner_id uuid, is_public boolean);
+CREATE TABLE public.docs(id uuid primary key, owner_id text, is_public boolean);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 -- FOR ALL so the USING clause also grants reads, without which nothing is reachable.
 CREATE POLICY docs_update ON docs FOR ALL
@@ -2823,7 +2823,7 @@ CREATE POLICY docs_select ON "Doc Items" FOR SELECT
     fn tuple_generation_fails_closed_when_object_identifier_column_is_missing() {
         let db = parse_schema(
             r"
-CREATE TABLE docs(doc_uuid uuid, owner_id uuid);
+CREATE TABLE docs(doc_uuid uuid, owner_id text);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_select ON docs FOR SELECT
   USING (owner_id = current_user);

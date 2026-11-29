@@ -46,7 +46,7 @@ fn role_registry(role_levels: &str, include_team: bool) -> FunctionRegistry {
 fn docs_db_with_policy(policy_sql: &str) -> ParserDB {
     let sql = format!(
         "{}
-CREATE TABLE docs(id uuid primary key, owner_id uuid, status text);
+CREATE TABLE docs(id uuid primary key, owner_id text, status text);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 {}
 ",
@@ -784,8 +784,8 @@ fn combine_helpers_cover_empty_and_multi_intersection() {
 fn build_schema_plan_models_non_rls_tables_and_skips_unknown_ones() {
     let db = parse_schema(
         r"
-CREATE TABLE docs(id uuid primary key, owner_id uuid);
-CREATE TABLE rls_docs(id uuid primary key, owner_id uuid);
+CREATE TABLE docs(id uuid primary key, owner_id text);
+CREATE TABLE rls_docs(id uuid primary key, owner_id text);
 ALTER TABLE rls_docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_select ON docs USING (owner_id = current_user);
 CREATE POLICY rls_docs_select ON rls_docs USING (owner_id = current_user);
@@ -866,7 +866,7 @@ fn build_schema_plan_canonicalizes_schema_qualified_table_names() {
     let db = parse_schema(
         r"
 CREATE SCHEMA app;
-CREATE TABLE app.docs(id uuid primary key, owner_id uuid);
+CREATE TABLE app.docs(id uuid primary key, owner_id text);
 ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_select ON app.docs FOR SELECT USING (owner_id = current_user);
 ",
@@ -1733,10 +1733,10 @@ fn build_schema_plan_disambiguates_canonical_name_collision() {
     let db = parse_schema(
         r"
 CREATE SCHEMA app;
-CREATE TABLE app.items(id UUID PRIMARY KEY, owner_id UUID);
+CREATE TABLE app.items(id UUID PRIMARY KEY, owner_id TEXT);
 ALTER TABLE app.items ENABLE ROW LEVEL SECURITY;
 CREATE POLICY items_sel ON app.items FOR SELECT USING (owner_id = current_user);
-CREATE TABLE public.items(id UUID PRIMARY KEY, owner_id UUID);
+CREATE TABLE public.items(id UUID PRIMARY KEY, owner_id TEXT);
 ALTER TABLE public.items ENABLE ROW LEVEL SECURITY;
 CREATE POLICY items_sel2 ON public.items FOR SELECT USING (owner_id = current_user);
 ",

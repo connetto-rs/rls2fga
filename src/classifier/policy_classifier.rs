@@ -2679,7 +2679,7 @@ LANGUAGE sql STABLE AS $$ SELECT holder = current_user $$;
             r"
 CREATE TABLE docs (
   id UUID PRIMARY KEY,
-  owner_id UUID
+  owner_id TEXT
 );
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_update ON docs FOR UPDATE
