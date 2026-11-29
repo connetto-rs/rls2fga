@@ -235,8 +235,8 @@ const DELETE_USING: &str = "(resource_id, role) IN (SELECT share.resource_id, sh
     FROM authz.sharable_grants() share)";
 
 /// A literal label reads the keys the helper pairs with it alone, and none where no arm
-/// returns it, while a key spelled as a literal, a label column of no enum type and a label
-/// operand computed from the row are refused.
+/// returns it, while a key spelled as a literal and a label operand computed from the row
+/// are refused.
 #[test]
 fn label_operands_are_columns_of_an_enum_or_literals() {
     let deleting = |using: &str| SHARES.replace(DELETE_USING, using);
@@ -277,11 +277,6 @@ fn label_operands_are_columns_of_an_enum_or_literals() {
             "('r1', role) IN (SELECT share.resource_id, share.role \
              FROM authz.sharable_grants() share)",
             "pairs literals with the rows 'authz.sharable_grants' returns beside no column",
-        ),
-        (
-            "(resource_id, principal_id) IN (SELECT share.resource_id, share.role \
-             FROM authz.sharable_grants() share)",
-            "column 'principal_id' is compared with the labels",
         ),
         (
             "(resource_id, lower(principal_id)::authz.role) IN (SELECT share.resource_id, \

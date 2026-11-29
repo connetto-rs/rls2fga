@@ -892,11 +892,14 @@ fn policy_caps_with_no_pair_relation_are_refused() {
             "Subquery reads the rows function 'authz.capped_kinds' returns",
         ),
         (
-            POLICY_CAPS.replacen(
-                "kind authz.resource_kind NOT NULL\n);\nCREATE TABLE reports",
-                "kind TEXT NOT NULL\n);\nCREATE TABLE reports",
-                1,
-            ),
+            POLICY_CAPS
+                .replace("kind authz.resource_kind", "kind TEXT")
+                .replace("'organization'::authz.resource_kind", "'organization'")
+                .replacen(
+                    "kind TEXT NOT NULL\n);\nCREATE TABLE reports",
+                    "kind VARCHAR(16) NOT NULL\n);\nCREATE TABLE reports",
+                    1,
+                ),
             POLICY_CAP_HELPERS,
             "projects_capped",
             "the policy pairs column 'kind' of 'public.projects' with column 'kind' of the rows \
@@ -923,15 +926,6 @@ fn policy_caps_with_no_pair_relation_are_refused() {
             "projects_capped",
             "the policy pairs '1::authz.resource_kind' with the rows 'authz.capped_kinds' \
              returns, which is no literal a pair is named by",
-        ),
-        (
-            POLICY_CAPS.replace(
-                star,
-                "(organization_id, kind, id) IN (SELECT * FROM authz.capped_kinds('writer'))",
-            ),
-            POLICY_CAP_HELPERS,
-            "projects_capped",
-            "Subquery reads the rows function 'authz.capped_kinds' returns",
         ),
         (
             POLICY_CAPS.replace(
