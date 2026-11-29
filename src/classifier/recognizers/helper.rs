@@ -348,13 +348,13 @@ pub(crate) enum HelperRefusal {
         /// The helper returning the pairs.
         cap: String,
     },
-    /// A cap returns some of its pairs through a parent or another helper's rows, which no
-    /// row keys.
+    /// A cap returns some of its pairs through a parent arm, the rows of a table whose
+    /// parent another helper returns, which no row keys.
     #[error(
-        "{capped} is capped by '{cap}', which returns pairs through a parent or another \
-         helper's rows, while a pair is read from the row returning it"
+        "{capped} is capped by '{cap}', which returns pairs through a parent, while a pair is \
+         read from the row returning it"
     )]
-    CapByParentOrCalled {
+    CapByParent {
         /// What the cap keeps rows of.
         capped: Capped,
         /// The helper returning the pairs.
@@ -3535,8 +3535,9 @@ fn paired_cap<'db, DB: DatabaseLike, L>(
 }
 
 /// The pairs `called` returns for `arguments`, each read from the arm of `set` returning
-/// it, through each of the arm's rows where the arm joins them, or from the edge row a walk
-/// adds it through, beside the grant arms for the checks pairing operands with their
+/// it, through each of the arm's rows where the arm joins them, from the edge row a walk
+/// adds it through, or from the pairs of a declared helper an arm calls, beside the grant
+/// arms, the called helpers' among them, for the checks pairing operands with their
 /// columns.
 fn helper_pairs<'set, 'db, DB: DatabaseLike>(
     capped: &Capped,
@@ -3545,11 +3546,12 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
     set: &'set HelperSet<'db, DB>,
     db: &DB,
     registry: &FunctionRegistry,
-) -> Result<(HelperPairs, Vec<&'set GrantArm<'db, DB>>), HelperRefusal> {
+) -> Result<(HelperPairs, Vec<PairArm<'set, 'db, DB>>), HelperRefusal> {
     let name = registry.resolved_target_name(&called.target_name());
     let mut arms = Vec::with_capacity(set.arms().len());
     let mut rows = Vec::with_capacity(set.arms().len());
     let mut walked = Vec::new();
+    let mut calls = Vec::new();
     for arm in set.arms() {
         let grant = match arm {
             HelperArm::Grant(grant) => grant,
@@ -3557,8 +3559,12 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
                 walked.push(walk);
                 continue;
             }
-            HelperArm::Parent(_) | HelperArm::Called(_) => {
-                return Err(HelperRefusal::CapByParentOrCalled {
+            HelperArm::Called(call) => {
+                calls.push(call);
+                continue;
+            }
+            HelperArm::Parent(_) => {
+                return Err(HelperRefusal::CapByParent {
                     capped: capped.clone(),
                     cap: name,
                 });
@@ -3587,7 +3593,47 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
             db,
             registry,
         )?);
-        rows.push(grant);
+        rows.push(PairArm {
+            grant,
+            columns: None,
+        });
+    }
+    let mut called_pairs = Vec::with_capacity(calls.len());
+    for call in calls {
+        let helper = call.function();
+        if !registry.declares_helper(helper) {
+            return Err(HelperRefusal::UndeclaredCallee {
+                function: name,
+                called: helper.target_name().to_string(),
+            });
+        }
+        let Some(returned) = call
+            .returned()
+            .iter()
+            .map(|returned| match returned {
+                Returned::Read(position) => Some(*position),
+                Returned::Labels(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Err(HelperRefusal::CapByLabels {
+                capped: capped.clone(),
+                cap: name,
+            });
+        };
+        let (pairs, called_rows) =
+            helper_pairs(capped, helper, call.arguments(), call.set(), db, registry)?;
+        rows.extend(called_rows.into_iter().filter_map(|row| {
+            let columns = returned
+                .iter()
+                .map(|position| row.column(*position))
+                .collect::<Option<Vec<_>>>()?;
+            Some(PairArm {
+                grant: row.grant,
+                columns: Some(columns),
+            })
+        }));
+        called_pairs.push(CalledPairs { pairs, returned });
     }
     let paired = CapArms {
         capped,
@@ -3609,6 +3655,7 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
             arguments: arguments.iter().map(ToString::to_string).collect(),
             arms,
             walks,
+            called: called_pairs,
         },
         rows,
     ))
@@ -3790,6 +3837,25 @@ impl<DB: DatabaseLike> HeldOperands<'_, '_, DB> {
     }
 }
 
+/// A grant arm returning a cap's pairs itself or through the helpers called for them.
+struct PairArm<'set, 'db, DB: DatabaseLike> {
+    /// The arm.
+    grant: &'set GrantArm<'db, DB>,
+    /// The position among the arm's returned columns of each column of the cap's pairs,
+    /// `None` where the arm returns them in their order.
+    columns: Option<Vec<usize>>,
+}
+
+impl<DB: DatabaseLike> PairArm<'_, '_, DB> {
+    /// The position among the arm's returned columns of the pairs' column at `position`.
+    fn column(&self, position: usize) -> Option<usize> {
+        match &self.columns {
+            None => Some(position),
+            Some(columns) => columns.get(position).copied(),
+        }
+    }
+}
+
 /// The arms returning a cap's pairs, for the refusals naming them.
 struct CapArms<'a, 'db, DB: DatabaseLike> {
     /// What the cap keeps rows of.
@@ -3797,7 +3863,7 @@ struct CapArms<'a, 'db, DB: DatabaseLike> {
     /// The helper returning the pairs.
     cap: &'a str,
     /// The cap's arms.
-    pairs: &'a [&'a GrantArm<'db, DB>],
+    pairs: &'a [PairArm<'a, 'db, DB>],
 }
 
 /// A cap's operands beside the arms returning its pairs, for the refusals naming them.
@@ -3961,7 +4027,10 @@ impl<DB: DatabaseLike> CapArms<'_, '_, DB> {
         let declared = column.data_type(db);
         let table = table_identity(table);
         for pairs in self.pairs {
-            let Some(Returned::Read(paired)) = pairs.returned().get(position) else {
+            let Some(Returned::Read(paired)) = pairs
+                .column(position)
+                .and_then(|returned| pairs.grant.returned().get(returned))
+            else {
                 continue;
             };
             let spelled = paired.data_type(db);
