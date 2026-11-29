@@ -1054,19 +1054,12 @@ fn a_cap_excluding_a_set_on_a_pair_column_subtracts_it_from_each_pair() {
     );
 }
 
-/// An exclusion compared on a column no pair carries, or one a `NULL` or an undeclared
-/// helper keeps the model from stating, is refused naming why.
+/// An exclusion a `NULL` or an undeclared helper keeps the model from stating is refused
+/// naming why.
 #[test]
 fn cap_exclusions_the_pairs_cannot_carry_are_refused() {
     let blocked = blocked_caps("permission.organization_id");
     for (schema, helpers, reason) in [
-        (
-            blocked_caps("permission.installation_id"),
-            BLOCKED_CAP_HELPERS,
-            "declared helper 'authz.capped_kinds' keeps the rows of \
-             'public.installation_permissions' only outside the set \
-             'authz.blocking_organizations' returns",
-        ),
         (
             blocked.replace(
                 "  organization_id UUID NOT NULL REFERENCES organizations (id),\n  \
@@ -1405,6 +1398,96 @@ fn a_joined_arm_returning_pairs_holds_them_through_its_rows() {
     let held = relation_definition(&model, "team_members", "team_members_with_memberships")
         .unwrap_or_else(|| panic!("team_members holds its joined grant in\n{model}"));
     assert!(held.ends_with(" from memberships"), "{held}");
+}
+
+const ADMINISTERED_JOIN: &str = "  JOIN public.memberships membership
+    ON membership.organization_namespace_id = member.organization_namespace_id
+      AND membership.organization_id = member.organization_id
+      AND membership.user_namespace_id = member.user_namespace_id
+      AND membership.user_id = member.user_id
+";
+
+/// [`ADMINISTERED_TEAMS`] keeping only the team members outside the organizations blocking
+/// the caller, compared on the member row's organization, which the arm does not return,
+/// and reading the members alone, without their memberships, where `joined` is false.
+pub(crate) fn blocked_administered_teams(joined: bool) -> String {
+    let blocked = ADMINISTERED_TEAMS
+        .replace(
+            "CREATE FUNCTION authz.administered_teams()",
+            "CREATE TABLE organization_blocks (
+  organization_namespace_id UUID NOT NULL, organization_id UUID NOT NULL,
+  user_id UUID NOT NULL,
+  PRIMARY KEY (organization_namespace_id, organization_id, user_id),
+  FOREIGN KEY (organization_namespace_id, organization_id)
+    REFERENCES organizations (namespace_id, id)
+);
+GRANT SELECT ON organization_blocks TO authz_owner;
+CREATE FUNCTION authz.blocking_organizations() RETURNS TABLE (namespace_id UUID, id UUID)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT block.organization_namespace_id, block.organization_id
+  FROM public.organization_blocks block WHERE block.user_id = (SELECT authz.caller_id())
+$$;
+ALTER FUNCTION authz.blocking_organizations() OWNER TO authz_owner;
+CREATE FUNCTION authz.administered_teams()",
+        )
+        .replace(
+            "    AND member.team_role = 'admin' AND membership.state = 'active'\n",
+            "    AND member.team_role = 'admin' AND membership.state = 'active'
+    AND NOT ((member.organization_namespace_id, member.organization_id)
+      IN (SELECT * FROM authz.blocking_organizations()))\n",
+        );
+    assert!(
+        blocked.contains("authz.blocking_organizations()))") && blocked.contains(ADMINISTERED_JOIN),
+        "the exclusion is written beside the join: {blocked}"
+    );
+    if joined {
+        return blocked;
+    }
+    blocked
+        .replace(ADMINISTERED_JOIN, "")
+        .replace(" AND membership.state = 'active'", "")
+}
+
+pub(crate) const BLOCKED_ADMINISTERED_HELPERS: &[&str] =
+    &["authz.administered_teams", "authz.blocking_organizations"];
+
+/// An arm returning pairs from the rows outside a set compared on columns it does not
+/// return holds each of its rows as its own object, which holds the grant but not for the
+/// callers the set holds the row's own pair for, with its join or without one.
+#[test]
+fn an_arm_returning_pairs_outside_a_set_on_other_columns_holds_them_through_its_rows() {
+    for joined in [false, true] {
+        let schema = blocked_administered_teams(joined);
+        let using = using_of(
+            &schema,
+            BLOCKED_ADMINISTERED_HELPERS,
+            "team_notes_administered",
+        );
+        assert_eq!(
+            using.confidence,
+            ConfidenceLevel::A,
+            "joined {joined}: {:?}",
+            using.pattern
+        );
+        let model = installation_translator(BLOCKED_ADMINISTERED_HELPERS)
+            .translate(&db_of(&schema))
+            .expect("the schema plans")
+            .outputs()
+            .expect("the schema translates")
+            .model();
+        let pairs = relation_definition(&model, "administered_teams_pair", "administered_teams")
+            .unwrap_or_else(|| panic!("joined {joined}: the pairs are held in\n{model}"));
+        let (held, table) = pairs
+            .split_once(" from ")
+            .unwrap_or_else(|| panic!("joined {joined}: the pairs reach their rows: {pairs}"));
+        assert_eq!(table, "team_members", "joined {joined}: {pairs}");
+        let kept = relation_definition(&model, "team_members", held)
+            .unwrap_or_else(|| panic!("joined {joined}: team_members holds {held} in\n{model}"));
+        assert!(
+            kept.contains(" but not blocking_organizations from "),
+            "joined {joined}: {kept}"
+        );
+    }
 }
 
 pub(crate) const PAIR_WALK: &str = "

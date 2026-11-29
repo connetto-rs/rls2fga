@@ -516,11 +516,11 @@ pub(crate) enum HelperRefusal {
         /// The table whose rows block the arm's.
         blocking: String,
     },
-    /// A grant arm read where no row link reaches it keeps only the rows outside the set
-    /// another helper returns.
+    /// A grant arm of a request-value set keeps only the rows outside the set another
+    /// helper returns.
     #[error(
         "declared helper '{function}' keeps the rows of '{table}' only outside the set \
-         '{excluded}' returns, which neither a request-value gate nor a cap's pairs carry"
+         '{excluded}' returns, which no request-value gate carries"
     )]
     Excluding {
         /// The helper.
@@ -3114,51 +3114,42 @@ fn uncapped<DB: DatabaseLike>(
     }
 }
 
-/// Refuses an arm keeping only the rows that name a joined row meeting the join, or that
-/// [`unblocked`] refuses.
+/// Refuses an arm keeping only the rows that name a joined row meeting the join, that
+/// [`unblocked`] refuses, or that stay outside another helper's set.
 fn unjoined<DB: DatabaseLike>(
     function: &str,
     grant: &GrantArm<'_, DB>,
 ) -> Result<(), HelperRefusal> {
+    let table = || table_identity(grant.table()).to_string();
     if let Some(joined) = grant.joined_rows().first() {
         return Err(HelperRefusal::Joined {
             function: function.to_string(),
-            table: table_identity(grant.table()).to_string(),
+            table: table(),
             joined: table_identity(joined.table()).to_string(),
         });
     }
-    unblocked(function, grant, &[])
-}
-
-/// Refuses an arm keeping only the rows that no row of another table blocks, or that stay
-/// outside another helper's set compared on a column other than those of `carried`, read
-/// where no link from the arm's own row reaches the other table's row or the set.
-fn unblocked<DB: DatabaseLike>(
-    function: &str,
-    grant: &GrantArm<'_, DB>,
-    carried: &[&DB::Column],
-) -> Result<(), HelperRefusal> {
-    let table = || table_identity(grant.table()).to_string();
-    if let Some(anti_join) = grant.anti_joins().first() {
-        return Err(HelperRefusal::AntiJoined {
-            function: function.to_string(),
-            table: table(),
-            blocking: table_identity(anti_join.table()).to_string(),
-        });
-    }
-    let uncarried = grant.exclusions().iter().find(|excluded| {
-        excluded.columns().iter().any(|column| {
-            !carried
-                .iter()
-                .any(|carried| same_column::<DB>(carried, column))
-        })
-    });
-    match uncarried {
+    unblocked(function, grant)?;
+    match grant.exclusions().first() {
         None => Ok(()),
         Some(excluded) => Err(HelperRefusal::Excluding {
             function: function.to_string(),
             table: table(),
             excluded: excluded.function().target_name().to_string(),
+        }),
+    }
+}
+
+/// Refuses an arm keeping only the rows that no row of another table blocks.
+fn unblocked<DB: DatabaseLike>(
+    function: &str,
+    grant: &GrantArm<'_, DB>,
+) -> Result<(), HelperRefusal> {
+    match grant.anti_joins().first() {
+        None => Ok(()),
+        Some(anti_join) => Err(HelperRefusal::AntiJoined {
+            function: function.to_string(),
+            table: table_identity(grant.table()).to_string(),
+            blocking: table_identity(anti_join.table()).to_string(),
         }),
     }
 }
@@ -3529,7 +3520,7 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
                 cap: name,
             });
         };
-        unblocked(&name, grant, &columns)?;
+        unblocked(&name, grant)?;
         arms.push(helper_grant(
             &name,
             grant,
