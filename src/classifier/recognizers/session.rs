@@ -1126,6 +1126,16 @@ pub(super) fn nullif_read<'r>(
     emptied_read_of(expr, registry, DeclaredSource::is_scalar)
 }
 
+/// The caller a request may leave unset that `expr` reads through `NULLIF(<read>, '')`,
+/// inline or as a call to an accessor whose whole body is the wrap, so the read is `NULL`
+/// exactly where the request carries no caller, as [`nullif_read`] reads a scalar.
+pub(super) fn emptied_caller<'r>(
+    expr: &Expr,
+    registry: &'r FunctionRegistry,
+) -> Option<&'r DeclaredSource> {
+    emptied_read_of(expr, registry, DeclaredSource::is_caller).map(|(source, _)| source)
+}
+
 /// [`nullif_read`] of a source `accepts` admits.
 fn emptied_read_of<'r>(
     expr: &Expr,

@@ -42,6 +42,8 @@ mod owner_expression;
 mod session;
 /// P4/P5 membership and parent-inheritance recognizers (correlated EXISTS / IN subqueries).
 mod subquery;
+/// The caller compared unequal with one column of the row.
+mod unequal_caller;
 /// Comparisons an unset setting's empty reading makes true.
 mod unset;
 
@@ -85,6 +87,7 @@ pub use subquery::{
 };
 pub(crate) use subquery::{resolve_membership_pairing, MembershipPairing};
 pub(crate) use subquery::{single_row_lookup, united_selects};
+pub(crate) use unequal_caller::{recognize_unequal_caller, UnequalCallerRefusal};
 pub(crate) use unset::{empty_readings, fallback_empty_readings};
 
 /// Recognize P1: `role_fn(user, resource) >= N`, in either operand order.

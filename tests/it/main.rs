@@ -8,6 +8,8 @@ mod bare_boolean_column_tests;
 mod blocklist_exclusion_tests;
 mod builtin_shadow_tests;
 mod caller_cast_tests;
+mod caller_inequality_parity_tests;
+mod caller_inequality_tests;
 mod capped_walk_parity_tests;
 mod capped_walk_tests;
 mod char_padding_tests;

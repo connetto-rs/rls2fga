@@ -535,6 +535,7 @@ fn compared_key_refusal<DB: DatabaseLike>(
                 }
                 ExcludedSet::Pairs(pairs) => row_in_pairs_refusal(pairs, guarded, db),
                 ExcludedSet::Flag(flag) => flags_refusal(&flag.pattern, guarded, db),
+                ExcludedSet::Owner(DirectOwnership { column }) => check(guarded, column),
             })
         }
         PatternClass::P29FlaggedRow(_) => flags_refusal(pattern, guarded, db),
