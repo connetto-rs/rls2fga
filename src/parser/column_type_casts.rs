@@ -6,7 +6,7 @@
 
 #[cfg(not(feature = "std"))]
 use crate::no_std_prelude::*;
-use alloc::collections::BTreeSet;
+use alloc::collections::BTreeMap;
 use core::ops::ControlFlow;
 
 use sql_traits::utils::scalar_family::ScalarFamily;
@@ -77,11 +77,11 @@ pub(crate) fn without_column_type_casts<DB: DatabaseLike>(
     let mut query = wrapping_query::<DB>(clause.clone(), table);
     // A scope the catalog cannot build proves no column's type, so every cast stays.
     let marked = ExpressionContext::new(&query, db, IdentifierCase::AsWritten).map_or_else(
-        |_| BTreeSet::new(),
+        |_| BTreeMap::new(),
         |context| {
             let mut finder = Finder {
                 context: &context,
-                marked: BTreeSet::new(),
+                marked: BTreeMap::new(),
             };
             let walk = Visit::visit(&query, &mut finder);
             debug_assert!(walk.is_continue(), "the search never breaks");
@@ -223,7 +223,8 @@ fn wrapping_query<DB: DatabaseLike>(clause: Expr, table: &DB::Table) -> Query {
 /// Finds the literals cast to the type of the column they are compared with.
 struct Finder<'c, 'q, 'db, DB: DatabaseLike> {
     context: &'c ExpressionContext<'q, 'db, DB>,
-    marked: BTreeSet<*const Expr>,
+    /// Each literal typed as its column's type, by the literal it types.
+    marked: BTreeMap<*const Expr, ValueWithSpan>,
 }
 
 impl<DB: DatabaseLike> Finder<'_, '_, '_, DB> {
@@ -251,7 +252,7 @@ impl<DB: DatabaseLike> Finder<'_, '_, '_, DB> {
             .enumeration(database)
             .is_some_and(|enumeration| enumeration.kind() == EnumerationKind::Enum);
         for literal in literals {
-            let Some((data_type, _)) = typed_literal(literal) else {
+            let Some((data_type, value)) = typed_literal(literal) else {
                 continue;
             };
             let column_typed = match temporal {
@@ -259,7 +260,8 @@ impl<DB: DatabaseLike> Finder<'_, '_, '_, DB> {
                 None => enumerated && self.same_type(reference, literal),
             };
             if column_typed {
-                self.marked.insert(core::ptr::from_ref(literal));
+                self.marked
+                    .insert(core::ptr::from_ref(literal), value.clone());
             }
         }
     }
@@ -267,19 +269,8 @@ impl<DB: DatabaseLike> Finder<'_, '_, '_, DB> {
     /// Whether `literal` is cast to the very type `column` holds, which an enum's labels
     /// read as alike whether a cast names it or the comparison takes it from the column.
     fn same_type(&self, column: &Expr, literal: &Expr) -> bool {
-        match (self.context.type_of(column), self.context.type_of(literal)) {
-            (
-                Ok(OperandType::Known {
-                    type_name: held,
-                    typmod: None,
-                }),
-                Ok(OperandType::Known {
-                    type_name: cast,
-                    typmod: None,
-                }),
-            ) => held == cast,
-            _ => false,
-        }
+        matches!(self.context.type_of(column), Ok(held @ OperandType::Known { .. })
+            if self.context.type_of(literal).is_ok_and(|cast| cast == held))
     }
 }
 
@@ -323,17 +314,15 @@ impl<DB: DatabaseLike> Visitor for Finder<'_, '_, '_, DB> {
 
 /// Replaces each marked typed literal with the literal it types.
 struct Uncast<'m> {
-    marked: &'m BTreeSet<*const Expr>,
+    marked: &'m BTreeMap<*const Expr, ValueWithSpan>,
 }
 
 impl VisitorMut for Uncast<'_> {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        if self.marked.contains(&core::ptr::from_ref(&*expr)) {
-            if let Some((_, literal)) = typed_literal(expr) {
-                *expr = Expr::Value(literal.clone());
-            }
+        if let Some(literal) = self.marked.get(&core::ptr::from_ref(&*expr)) {
+            *expr = Expr::Value(literal.clone());
         }
         ControlFlow::Continue(())
     }
