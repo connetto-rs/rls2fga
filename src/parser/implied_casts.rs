@@ -1,25 +1,29 @@
-//! The casts a catalog answers around the date, time and enum literals of a policy clause.
+//! The casts a catalog answers around the date, time and enum literals of a policy clause,
+//! and around the literals it passes to functions.
 //!
 //! `PostgreSQL` reads a literal compared with a column as the column's type when it creates
 //! the policy, and stores it as that value cast to that type. Comparing the column with the
-//! uncast value reads it as the same type again, so the clause means what it did.
+//! uncast value reads it as the same type again, so the clause means what it did. A literal
+//! passed to a function is read and stored as the type of its parameter alike.
 
 #[cfg(not(feature = "std"))]
 use crate::no_std_prelude::*;
 use alloc::collections::BTreeMap;
 use core::ops::ControlFlow;
 
+use sql_traits::errors::LookupError;
 use sql_traits::utils::scalar_family::ScalarFamily;
 use sqlparser::ast::{
-    helpers::attached_token::AttachedToken, BinaryOperator, DataType, Expr, GroupByExpr, Ident,
-    InTarget, ObjectName, Query, Select, SelectFlavor, SetExpr, TableFactor, TableWithJoins,
-    TimezoneInfo, TypedString, Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
+    helpers::attached_token::AttachedToken, ArgMode, BinaryOperator, DataType, Expr, Function,
+    FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, ObjectName,
+    Query, Select, SelectFlavor, SetExpr, TableFactor, TableWithJoins, TimezoneInfo, TypedString,
+    Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
 };
 
 use crate::parser::expr::peel_noting_casts;
 use crate::parser::sql_parser::{
-    ColumnDefinition, ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, ExpressionContext,
-    IdentifierCase, OperandType, TableLike,
+    CallApplication, CallResolution, ColumnDefinition, ColumnLike, DataTypeLike, DatabaseLike,
+    EnumerationKind, ExpressionContext, FunctionLike, IdentifierCase, OperandType, TableLike,
 };
 
 /// The most fractional digits of a second `PostgreSQL` keeps.
@@ -62,11 +66,13 @@ impl Temporal {
 }
 
 /// `clause` on `table` with every quoted literal cast to the type of the column it is
-/// compared with read uncast, as `PostgreSQL` reads it against that column.
+/// compared with read uncast, as `PostgreSQL` reads it against that column, and every
+/// quoted literal or `NULL` cast to the type of the parameter it passes read uncast, as
+/// `PostgreSQL` reads it passed to that function.
 ///
 /// A cast to another type or zone is kept, since `PostgreSQL` converts across those when
 /// the query runs, and so is one whose precision rounds the literal.
-pub(crate) fn without_column_type_casts<DB: DatabaseLike>(
+pub(crate) fn without_implied_casts<DB: DatabaseLike>(
     clause: &Expr,
     table: &DB::Table,
     db: &DB,
@@ -81,6 +87,7 @@ pub(crate) fn without_column_type_casts<DB: DatabaseLike>(
         |context| {
             let mut finder = Finder {
                 context: &context,
+                db,
                 marked: BTreeMap::new(),
             };
             let walk = Visit::visit(&query, &mut finder);
@@ -107,10 +114,8 @@ pub(crate) fn without_column_type_casts<DB: DatabaseLike>(
     rewritten
 }
 
-/// The type a quoted literal is written as, under one cast or as `type 'text'`, and the
-/// literal.
+/// The type a literal is written as, under one cast or as `type 'text'`, and the literal.
 fn typed_literal(expr: &Expr) -> Option<(&DataType, &ValueWithSpan)> {
-    let quoted = |value: &ValueWithSpan| matches!(value.value, Value::SingleQuotedString(_));
     let mut casts = 0_usize;
     let mut outermost = None;
     let peeled = peel_noting_casts(expr, |data_type| {
@@ -118,7 +123,7 @@ fn typed_literal(expr: &Expr) -> Option<(&DataType, &ValueWithSpan)> {
         outermost.get_or_insert(data_type);
     });
     match (peeled, casts) {
-        (Expr::Value(value), 1) if quoted(value) => Some((outermost?, value)),
+        (Expr::Value(value), 1) => Some((outermost?, value)),
         (
             Expr::TypedString(TypedString {
                 data_type,
@@ -126,23 +131,75 @@ fn typed_literal(expr: &Expr) -> Option<(&DataType, &ValueWithSpan)> {
                 uses_odbc_syntax: false,
             }),
             0,
-        ) if quoted(value) => Some((data_type, value)),
+        ) => Some((data_type, value)),
         _ => None,
     }
 }
 
-/// Whether a cast `PostgreSQL` may read as a column's type, a date, a timestamp or a type
-/// the catalog declares, is written around a literal of `clause`.
+/// The type a quoted literal is written as, and the literal.
+fn typed_quoted_literal(expr: &Expr) -> Option<(&DataType, &ValueWithSpan)> {
+    typed_literal(expr).filter(|(_, value)| matches!(value.value, Value::SingleQuotedString(_)))
+}
+
+/// The quoted literal or `NULL` a call passes as `argument` under a cast.
+fn typed_argument(argument: &Expr) -> Option<&ValueWithSpan> {
+    typed_literal(argument)
+        .map(|(_, value)| value)
+        .filter(|value| matches!(value.value, Value::SingleQuotedString(_) | Value::Null))
+}
+
+/// The expressions a call passes, by position or by name.
+fn passed_expressions(arguments: &[FunctionArg]) -> impl Iterator<Item = &Expr> {
+    arguments.iter().filter_map(|argument| match argument {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(passed))
+        | FunctionArg::Named {
+            arg: FunctionArgExpr::Expr(passed),
+            ..
+        }
+        | FunctionArg::ExprNamed {
+            arg: FunctionArgExpr::Expr(passed),
+            ..
+        } => Some(passed),
+        _ => None,
+    })
+}
+
+/// Whether `clause` writes a cast `PostgreSQL` may read as a column's type, a date, a
+/// timestamp or a type the catalog declares, around a quoted literal, or any cast around a
+/// literal a call passes, which may be its parameter's type.
 fn holds_typed_literal(clause: &Expr) -> bool {
     struct Holds;
     impl Visitor for Holds {
         type Break = ();
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-            let column_typed = typed_literal(expr).is_some_and(|(data_type, _)| {
+            let column_typed = typed_quoted_literal(expr).is_some_and(|(data_type, _)| {
                 Temporal::of_cast(data_type).is_some() || matches!(data_type, DataType::Custom(..))
             });
-            if column_typed {
+            let parameter_typed = match expr {
+                Expr::Function(Function {
+                    args: FunctionArguments::List(list),
+                    ..
+                }) => passed_expressions(&list.args).any(|passed| typed_argument(passed).is_some()),
+                _ => false,
+            };
+            if column_typed || parameter_typed {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+            let passed = match factor {
+                TableFactor::Table {
+                    args: Some(arguments),
+                    ..
+                } => arguments.args.as_slice(),
+                TableFactor::Function { args, .. } => args.as_slice(),
+                _ => return ControlFlow::Continue(()),
+            };
+            if passed_expressions(passed).any(|passed| typed_argument(passed).is_some()) {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -220,14 +277,16 @@ fn wrapping_query<DB: DatabaseLike>(clause: Expr, table: &DB::Table) -> Query {
     }
 }
 
-/// Finds the literals cast to the type of the column they are compared with.
+/// Finds the literals cast to the type of the column they are compared with or of the
+/// parameter they pass.
 struct Finder<'c, 'q, 'db, DB: DatabaseLike> {
     context: &'c ExpressionContext<'q, 'db, DB>,
-    /// Each literal typed as its column's type, by the literal it types.
+    db: &'db DB,
+    /// Each literal typed as its column's or its parameter's type, by the literal it types.
     marked: BTreeMap<*const Expr, ValueWithSpan>,
 }
 
-impl<DB: DatabaseLike> Finder<'_, '_, '_, DB> {
+impl<'db, DB: DatabaseLike> Finder<'_, '_, 'db, DB> {
     fn mark_against<'e>(&mut self, column: &Expr, literals: impl IntoIterator<Item = &'e Expr>) {
         let reference = match column {
             Expr::Nested(inner) => inner.as_ref(),
@@ -252,7 +311,7 @@ impl<DB: DatabaseLike> Finder<'_, '_, '_, DB> {
             .enumeration(database)
             .is_some_and(|enumeration| enumeration.kind() == EnumerationKind::Enum);
         for literal in literals {
-            let Some((data_type, value)) = typed_literal(literal) else {
+            let Some((data_type, value)) = typed_quoted_literal(literal) else {
                 continue;
             };
             let column_typed = match temporal {
@@ -271,6 +330,60 @@ impl<DB: DatabaseLike> Finder<'_, '_, '_, DB> {
     fn same_type(&self, column: &Expr, literal: &Expr) -> bool {
         matches!(self.context.type_of(column), Ok(held @ OperandType::Known { .. })
             if self.context.type_of(literal).is_ok_and(|cast| cast == held))
+    }
+
+    /// Marks each literal `call` passes cast to the very type its parameter declares, which
+    /// `PostgreSQL` reads alike uncast.
+    ///
+    /// Only a call of the one function of its name proves it, since an uncast literal may
+    /// select another of that name. A cast to a domain, one carrying a modifier, and one
+    /// passed to a polymorphic or `VARIADIC` parameter stay.
+    fn mark_arguments(&mut self, call: Result<Option<CallApplication<'_, 'db, DB>>, LookupError>) {
+        let Ok(Some(call)) = call else {
+            return;
+        };
+        let CallResolution::Selected(selected) = call.resolution() else {
+            return;
+        };
+        let function = selected.function();
+        if selected.variadic().is_some() || !self.only_of_its_name(function) {
+            return;
+        }
+        let parameters: Vec<_> = function
+            .argument_modes()
+            .zip(function.argument_types(self.db))
+            .filter(|(mode, _)| *mode != ArgMode::Out)
+            .map(|(_, declared)| declared)
+            .collect();
+        for (argument, passed) in call.arguments().iter().zip(selected.arguments()) {
+            let Some(value) = typed_argument(argument) else {
+                continue;
+            };
+            let target = passed.evidence().target();
+            let parameter_typed = !passed.evidence().is_polymorphic_binding()
+                && parameters
+                    .get(passed.parameter())
+                    .is_some_and(|declared| declared.domain(self.db).is_none())
+                && matches!(self.context.type_of(argument),
+                    Ok(OperandType::Known { type_name, typmod: None }) if type_name == *target);
+            if parameter_typed {
+                self.marked
+                    .insert(core::ptr::from_ref(*argument), value.clone());
+            }
+        }
+    }
+
+    /// Whether `function` is the only function the database declares under its name, in
+    /// any schema and of any arity.
+    fn only_of_its_name(&self, function: &DB::Function) -> bool {
+        let name = function.target_name();
+        let mut named = self.db.functions().filter(|declared| {
+            declared
+                .target_name()
+                .name()
+                .eq_ignore_ascii_case(name.name())
+        });
+        matches!((named.next(), named.next()), (Some(only), None) if core::ptr::eq(only, function))
     }
 }
 
@@ -306,8 +419,18 @@ impl<DB: DatabaseLike> Visitor for Finder<'_, '_, '_, DB> {
                 target: InTarget::List(list),
                 ..
             } => self.mark_against(subject, list),
+            Expr::Function(_) => {
+                let call = self.context.call(expr);
+                self.mark_arguments(call);
+            }
             _ => {}
         }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+        let call = self.context.relation_call(factor);
+        self.mark_arguments(call);
         ControlFlow::Continue(())
     }
 }
@@ -370,7 +493,7 @@ mod tests {
             .resolve_target_table(TargetName::new("docs", false), IdentifierCase::AsWritten)
             .expect("docs resolves")
             .expect("docs exists");
-        let rewritten = without_column_type_casts(clause, table, &db).to_string();
+        let rewritten = without_implied_casts(clause, table, &db).to_string();
         assert!(
             rewritten.contains("m.joined_on > '2026-01-01'::DATE")
                 && rewritten.contains("docs.day_on > '2026-01-01'")
@@ -399,7 +522,7 @@ mod tests {
             .resolve_target_table(TargetName::new("docs", false), IdentifierCase::AsWritten)
             .expect("docs resolves")
             .expect("docs exists");
-        let rewritten = without_column_type_casts(clause, table, &db).to_string();
+        let rewritten = without_implied_casts(clause, table, &db).to_string();
         assert!(
             rewritten.contains("day_on > '2026-01-01'::DATE"),
             "{rewritten}"
