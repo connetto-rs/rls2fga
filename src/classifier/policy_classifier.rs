@@ -791,7 +791,7 @@ fn helper_grant_refusal<DB: DatabaseLike>(grant: &HelperGrant, db: &DB) -> Optio
 }
 
 /// Why a column the rows returning `pairs` name a pair by, or an edge column a walk adding
-/// pairs follows, cannot be compared in `OpenFGA`.
+/// pairs follows, here or in a helper called for pairs, cannot be compared in `OpenFGA`.
 fn helper_pairs_refusal<DB: DatabaseLike>(pairs: &HelperPairs, db: &DB) -> Option<String> {
     pairs
         .arms
@@ -802,6 +802,12 @@ fn helper_pairs_refusal<DB: DatabaseLike>(pairs: &HelperPairs, db: &DB) -> Optio
                 .walks
                 .iter()
                 .find_map(|walk| helper_walk_refusal(walk, db))
+        })
+        .or_else(|| {
+            pairs
+                .called
+                .iter()
+                .find_map(|called| helper_pairs_refusal(&called.pairs, db))
         })
 }
 

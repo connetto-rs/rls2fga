@@ -3390,8 +3390,11 @@ fn level_request_gate<DB: DatabaseLike>(
 }
 
 /// The relation on the type of the pairs `pairs` returns holding whoever its arms return
-/// each pair to, or return a pair its walks reach the pair from, `None` where they return
-/// none.
+/// each pair to, or the helpers it calls hold the pair for, or return a pair its walks
+/// reach the pair from, `None` where they return none.
+///
+/// A pair a called helper returns links to the pair of the called helper's own type that
+/// the called helper's rows return it from, which holds whoever that helper holds it for.
 fn pairs_holder<DB: DatabaseLike>(
     pairs: &HelperPairs,
     ctx: &PatternCtx<'_, DB>,
@@ -3404,6 +3407,22 @@ fn pairs_holder<DB: DatabaseLike>(
         held.extend(pair_grant_parts(
             arm, &pair_type, ctx, table_plan, all_types,
         ));
+    }
+    for called in &pairs.called {
+        let Some(holder) = pairs_holder(&called.pairs, ctx, table_plan, all_types) else {
+            continue;
+        };
+        let called_type = cap_type_name(&called.pairs, "pair", ctx.table_types);
+        let plan = helper_level_plan(&pair_type, None, table_plan, all_types);
+        held.push(UsersetExpr::TupleToUserset {
+            tupleset: cap_link(
+                &called_type,
+                literal_links(&called.pairs, &called.returned, &[]),
+                plan,
+                ctx.db,
+            ),
+            computed: holder,
+        });
     }
     // Next to nothing is nothing, so a walk alone returns no pair.
     if held.is_empty() {
@@ -3588,30 +3607,23 @@ type CapLinkRows<'a> = (
     ResidualPredicates,
 );
 
-/// The rows of the arms of `pairs` linking the object their columns at `positions` name to
-/// the pair they return, kept where their columns hold `literals` at those literals'
-/// positions, beside the edge rows each walk adds a pair through, linked the same way by
-/// the columns naming the pair added.
+/// The rows returning the pairs of `pairs` linking the object their columns at `positions`
+/// name to the pair they return, kept where their columns hold `literals` at those
+/// literals' positions, each as [`HelperPairs::returning_rows`] reads it.
 fn literal_links<'a>(
     pairs: &'a HelperPairs,
     positions: &[usize],
     literals: &[(usize, AttributeLiteral)],
 ) -> Vec<CapLinkRows<'a>> {
-    let arms = pairs
-        .arms
-        .iter()
-        .map(|arm| (&arm.table, arm.object_columns.as_slice()));
-    let walks = pairs
-        .walks
-        .iter()
-        .map(|walk| (&walk.edges.table, walk.returned_columns()));
-    arms.chain(walks)
+    pairs
+        .returning_rows()
+        .into_iter()
         .filter_map(|(table, columns)| {
             let held = literals
                 .iter()
                 .map(|(position, value)| {
                     Some(AttributePredicate {
-                        column: columns.get(*position)?.clone(),
+                        column: (*columns.get(*position)?).clone(),
                         test: AttributeTest::Compare {
                             operator: AttributeOperator::Eq,
                             value: value.clone(),
@@ -3621,12 +3633,12 @@ fn literal_links<'a>(
                 .collect::<Option<Vec<_>>>()?;
             let keys = positions
                 .iter()
-                .map(|position| columns.get(*position).cloned())
+                .map(|position| columns.get(*position).map(|column| (*column).clone()))
                 .collect::<Option<Vec<_>>>()?;
             Some((
                 table,
                 keys,
-                columns.to_vec(),
+                columns.into_iter().cloned().collect(),
                 grant_row_conjuncts(&held, &[], 0)?,
             ))
         })

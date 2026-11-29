@@ -24,9 +24,9 @@ use crate::labelled_helper_tests::SHARES;
 use crate::request_principal_tests::{principal_blocks, CALLER_OR_INSTALLATION};
 use crate::request_value_list_tests::INSTALLATION_PAIRS;
 use crate::row_cap_tests::{
-    blocked_administered_teams, blocked_caps, nested_caps, pair_walk, scoped_nested_caps,
-    ADMINISTERED_TEAMS, FOUNDED_PAIRS, INSTALLATION_CAPS, PAIR_WALK, PERSONAL_RESOURCES,
-    POLICY_CAPS,
+    blocked_administered_teams, blocked_caps, called_pair_walk, nested_caps, pair_walk,
+    scoped_nested_caps, ADMINISTERED_TEAMS, FOUNDED_PAIRS, INSTALLATION_CAPS, PAIR_WALK,
+    PERSONAL_RESOURCES, POLICY_CAPS,
 };
 use crate::support;
 use crate::support::parity::{
@@ -3430,6 +3430,12 @@ const PAIR_WALK_HELPERS: &str = r#"{
     "authz.granted_resources": { "kind": "declared_helper" }
 }"#;
 
+const CALLED_PAIR_WALK_HELPERS: &str = r#"{
+    "authz.caller_grantees": { "kind": "declared_helper" },
+    "authz.granted_resources": { "kind": "declared_helper" },
+    "authz.member_teams": { "kind": "declared_helper" }
+}"#;
+
 const NAMESPACES: [&str; 2] = [
     "0a000000-0000-4000-8000-000000000001",
     "0a000000-0000-4000-8000-000000000002",
@@ -3459,7 +3465,7 @@ fn pair_resource(namespace: usize, local: usize) -> String {
 /// third and the third's the first. Every grantee has a resource granted to it, so a walk
 /// following an edge of the other namespace that shares a local id grants a resource
 /// `PostgreSQL` denies.
-fn pair_walk_case(name: &str, schema: &str, loading_from_rows: bool) -> ParityCase {
+fn pair_walk_case(name: &str, schema: &str, registry: &str, loading_from_rows: bool) -> ParityCase {
     let [first, second] = NAMESPACES;
     let mut seed = String::new();
     for (index, walker) in PAIR_WALKERS.iter().enumerate() {
@@ -3526,7 +3532,7 @@ fn pair_walk_case(name: &str, schema: &str, loading_from_rows: bool) -> ParityCa
         "app.user_id",
         DataType::Uuid,
     )])
-    .with_registry(PAIR_WALK_HELPERS);
+    .with_registry(registry);
     case.loading_from_rows = loading_from_rows;
     case
 }
@@ -3536,6 +3542,52 @@ fn team_note(local: usize) -> String {
     format!("0d000000-0000-4000-8000-00000000000{local}")
 }
 
+/// Each walker reads, in `schema` read through `registry`, the resources granted to the
+/// grantees `readable` lists for it by namespace and local id, and the notes on the teams
+/// of the first namespace among them, as `PostgreSQL` reads them, with both tuple loaders.
+async fn assert_pair_walk_reads(
+    cluster: &Cluster,
+    (name, schema, registry): (&str, &str, &str),
+    readable: &[Vec<(usize, usize)>; 2],
+) {
+    for loading_from_rows in [false, true] {
+        let case = pair_walk_case(name, schema, registry, loading_from_rows);
+        let run = support::parity::run_before(cluster, &case, Duration::from_secs(180)).await;
+        for (walker, readable) in PAIR_WALKERS.iter().zip(readable) {
+            for namespace in 0..=2 {
+                for local in 1..=5 {
+                    if (namespace == 0) != (local > 3) {
+                        continue;
+                    }
+                    assert_postgres(
+                        &case,
+                        &run,
+                        walker,
+                        &format!("resources:{}", pair_resource(namespace, local)),
+                        ActionStatement::Select,
+                        readable.contains(&(namespace, local)),
+                    );
+                }
+            }
+            for local in 1..=3 {
+                assert_postgres(
+                    &case,
+                    &run,
+                    walker,
+                    &format!("team_notes:{}", team_note(local)),
+                    ActionStatement::Select,
+                    readable.contains(&(1, local)),
+                );
+            }
+        }
+        assert_agrees(&case, &run);
+    }
+}
+
+const PAIR_WALK_DOWN: &str = "SELECT parent.child_namespace_id, parent.child_id \
+     FROM public.team_parents parent
+    JOIN reached ON (parent.parent_namespace_id, parent.parent_id) = (reached.namespace_id, reached.id)";
+
 /// A walk over the teams a caller reaches, each named by its namespace and its local id,
 /// follows only the edges whose two columns both name a team reached, up, down, and down
 /// only along the edges not yet expired, so a team of another namespace sharing a local id
@@ -3544,10 +3596,9 @@ fn team_note(local: usize) -> String {
 #[tokio::test]
 #[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
 async fn a_walk_over_namespaced_pairs_agrees_with_postgres() {
-    let down = "SELECT parent.child_namespace_id, parent.child_id FROM public.team_parents parent
-    JOIN reached ON (parent.parent_namespace_id, parent.parent_id) = (reached.namespace_id, reached.id)";
-    let down_live =
-        format!("{down}\n    WHERE parent.expires_at IS NULL OR parent.expires_at > now()");
+    let down_live = format!(
+        "{PAIR_WALK_DOWN}\n    WHERE parent.expires_at IS NULL OR parent.expires_at > now()"
+    );
     // The resources each walker reads, by the namespace and local id granted: the user's
     // own at namespace 0, then each team.
     let cases = [
@@ -3561,7 +3612,7 @@ async fn a_walk_over_namespaced_pairs_agrees_with_postgres() {
         ),
         (
             "down",
-            pair_walk(down),
+            pair_walk(PAIR_WALK_DOWN),
             [vec![(0, 4), (1, 1), (1, 2)], vec![(0, 5), (2, 2)]],
         ),
         (
@@ -3572,38 +3623,39 @@ async fn a_walk_over_namespaced_pairs_agrees_with_postgres() {
     ];
     let cluster = Cluster::start().await;
     for (name, schema, readable) in cases {
-        for loading_from_rows in [false, true] {
-            let case = pair_walk_case(name, &schema, loading_from_rows);
-            let run = support::parity::run_before(&cluster, &case, Duration::from_secs(180)).await;
-            for (walker, readable) in PAIR_WALKERS.iter().zip(&readable) {
-                for namespace in 0..=2 {
-                    for local in 1..=5 {
-                        if (namespace == 0) != (local > 3) {
-                            continue;
-                        }
-                        assert_postgres(
-                            &case,
-                            &run,
-                            walker,
-                            &format!("resources:{}", pair_resource(namespace, local)),
-                            ActionStatement::Select,
-                            readable.contains(&(namespace, local)),
-                        );
-                    }
-                }
-                for local in 1..=3 {
-                    assert_postgres(
-                        &case,
-                        &run,
-                        walker,
-                        &format!("team_notes:{}", team_note(local)),
-                        ActionStatement::Select,
-                        readable.contains(&(1, local)),
-                    );
-                }
-            }
-            assert_agrees(&case, &run);
-        }
+        assert_pair_walk_reads(&cluster, (name, &schema, PAIR_WALK_HELPERS), &readable).await;
+    }
+}
+
+/// The teams a caller belongs to, returned through another helper, in the order it
+/// returns them or in another, seed the walk as the caller's own team rows do, so the
+/// teams it reaches up and down, and only those, grant their resources and notes.
+#[tokio::test]
+#[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
+async fn pairs_returned_through_another_helper_agree_with_postgres() {
+    let cases = [
+        (
+            "called-up",
+            called_pair_walk(PAIR_WALK, false),
+            [
+                vec![(0, 4), (1, 1), (1, 2)],
+                vec![(0, 5), (2, 1), (2, 2), (2, 3)],
+            ],
+        ),
+        (
+            "called-swapped-down",
+            called_pair_walk(&pair_walk(PAIR_WALK_DOWN), true),
+            [vec![(0, 4), (1, 1), (1, 2)], vec![(0, 5), (2, 2)]],
+        ),
+    ];
+    let cluster = Cluster::start().await;
+    for (name, schema, readable) in cases {
+        assert_pair_walk_reads(
+            &cluster,
+            (name, &schema, CALLED_PAIR_WALK_HELPERS),
+            &readable,
+        )
+        .await;
     }
 }
 

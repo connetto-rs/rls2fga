@@ -884,10 +884,54 @@ pub struct HelperPairs {
     /// The rows returning the pairs, each keyed by its columns in the order the helper
     /// returns them, none where the helper returns nothing.
     pub arms: Vec<HelperGrant>,
-    /// The recursive terms adding to the pairs `arms` return the pairs next to them, each
-    /// edge naming its child and its parent by columns in the order the helper returns
-    /// them.
+    /// The recursive terms adding to the pairs `arms` and `called` return the pairs next to
+    /// them, each edge naming its child and its parent by columns in the order the helper
+    /// returns them.
     pub walks: Vec<HelperWalk>,
+    /// The pairs the helper returns through other declared helpers, one call each.
+    pub called: Vec<CalledPairs>,
+}
+
+/// `SELECT <columns> FROM <function>(<arguments>) <alias>` in a helper returning `TABLE
+/// (...)`, the pairs another declared helper returns, each returned as a pair of the
+/// calling helper.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalledPairs {
+    /// The pairs the called helper returns.
+    pub pairs: HelperPairs,
+    /// The position among the called helper's columns of each column the calling helper
+    /// returns, in the order it returns them.
+    pub returned: Vec<usize>,
+}
+
+impl HelperPairs {
+    /// Each table whose rows return a pair, beside its columns holding the pair in the
+    /// order the helper returns it, the arms' rows, the edge rows each walk adds a pair
+    /// through and the rows returning a pair to each helper called.
+    pub(crate) fn returning_rows(&self) -> Vec<(&TableId, Vec<&ColumnName>)> {
+        let arms = self
+            .arms
+            .iter()
+            .map(|arm| (&arm.table, arm.object_columns.iter().collect()));
+        let walks = self
+            .walks
+            .iter()
+            .map(|walk| (&walk.edges.table, walk.returned_columns().iter().collect()));
+        let called = self.called.iter().flat_map(|called| {
+            called
+                .pairs
+                .returning_rows()
+                .into_iter()
+                .filter_map(move |(table, columns)| {
+                    let returned = called.returned.iter();
+                    let returned = returned.map(|position| columns.get(*position).copied());
+                    returned
+                        .collect::<Option<Vec<_>>>()
+                        .map(|returned| (table, returned))
+                })
+        });
+        arms.chain(walks).chain(called).collect()
+    }
 }
 
 /// `(<operands>) IN (SELECT * FROM <function>(<arguments>))` in a policy clause, keeping a

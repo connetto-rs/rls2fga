@@ -394,7 +394,7 @@ fn labels_read_off_rows_and_called_helpers_follow_the_label() {
 }
 
 /// A called or capping helper left undeclared, and a cap pairing a row with labelled rows,
-/// are refused naming why.
+/// its own or another helper's, are refused naming why.
 #[test]
 fn undeclared_callees_and_caps_by_labelled_rows_are_refused() {
     let sharable_only = &["authz.sharable_grants"][..];
@@ -411,13 +411,23 @@ fn undeclared_callees_and_caps_by_labelled_rows_are_refused() {
         let refused = refusal_of(&schema, sharable_only, "grants_delete");
         assert!(refused.contains(reason), "{refused}");
     }
-    let capped = SHARES.replace(
-        "ALTER TABLE grants ENABLE",
-        "CREATE FUNCTION authz.own_grants() RETURNS TABLE (resource_id TEXT, role authz.role)
-         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
-           SELECT g.resource_id, allowed.role FROM public.grants g
+    let own_rows = "SELECT g.resource_id, allowed.role FROM public.grants g
            CROSS JOIN (VALUES ('reader'::authz.role)) allowed(role)
+           WHERE g.principal_id = current_setting('app.user_id', true)";
+    let called_rows = "SELECT owned.id, allowed.role FROM authz.owned_resource_ids() owned (id)
+           CROSS JOIN (VALUES ('reader'::authz.role)) allowed(role)";
+    for labelled in [own_rows, called_rows] {
+        let capped = SHARES.replace(
+            "ALTER TABLE grants ENABLE",
+            &format!(
+                "CREATE FUNCTION authz.owned_resource_ids() RETURNS SETOF TEXT
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+           SELECT g.resource_id FROM public.grants g
            WHERE g.principal_id = current_setting('app.user_id', true)
+         $$;
+         CREATE FUNCTION authz.own_grants() RETURNS TABLE (resource_id TEXT, role authz.role)
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+           {labelled}
          $$;
          CREATE FUNCTION authz.own_grant_resources() RETURNS SETOF TEXT
          LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
@@ -425,25 +435,32 @@ fn undeclared_callees_and_caps_by_labelled_rows_are_refused() {
            WHERE g.principal_id = current_setting('app.user_id', true)
              AND (g.resource_id, g.role) IN (SELECT * FROM authz.own_grants())
          $$;
+         ALTER FUNCTION authz.owned_resource_ids() OWNER TO authz_owner;
          ALTER FUNCTION authz.own_grants() OWNER TO authz_owner;
          ALTER FUNCTION authz.own_grant_resources() OWNER TO authz_owner;
          CREATE POLICY grants_capped ON grants FOR UPDATE
            USING (resource_id IN (SELECT authz.own_grant_resources()));
-         ALTER TABLE grants ENABLE",
-    );
-    let refused = refusal_of(
-        &capped,
-        &[
-            SHARE_HELPERS,
-            &["authz.own_grants", "authz.own_grant_resources"],
-        ]
-        .concat(),
-        "grants_capped",
-    );
-    assert!(
-        refused.contains("which returns labels beside its rows"),
-        "{refused}"
-    );
+         ALTER TABLE grants ENABLE"
+            ),
+        );
+        let refused = refusal_of(
+            &capped,
+            &[
+                SHARE_HELPERS,
+                &[
+                    "authz.owned_resource_ids",
+                    "authz.own_grants",
+                    "authz.own_grant_resources",
+                ],
+            ]
+            .concat(),
+            "grants_capped",
+        );
+        assert!(
+            refused.contains("which returns labels beside its rows"),
+            "{labelled}: {refused}"
+        );
+    }
 }
 
 /// A key outside the keys of every label reads through each arm the helper calls, whose

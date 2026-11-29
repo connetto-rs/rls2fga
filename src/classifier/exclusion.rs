@@ -907,22 +907,15 @@ fn excluded_pairs<DB: DatabaseLike>(
     Ok(pairs)
 }
 
-/// The first column an arm or a walk of `pairs` returns without a proof it holds no `NULL`,
-/// as [`nullable_projection`] reads a call's.
+/// The first column an arm, a walk or a called helper of `pairs` returns without a proof
+/// it holds no `NULL`, as [`nullable_projection`] reads a call's.
 pub(crate) fn nullable_pairs<DB: DatabaseLike>(
     pairs: &HelperPairs,
     db: &DB,
 ) -> Option<NullableExclusion> {
     pairs
-        .arms
-        .iter()
-        .map(|arm| (&arm.table, arm.object_columns.as_slice()))
-        .chain(
-            pairs
-                .walks
-                .iter()
-                .map(|walk| (&walk.edges.table, walk.returned_columns())),
-        )
+        .returning_rows()
+        .into_iter()
         .find_map(|(returned_from, returned)| unproven_projection(returned_from, returned, db))
 }
 
@@ -966,13 +959,13 @@ pub(crate) fn nullable_projection<DB: DatabaseLike>(
 }
 
 /// The first of `returned` of `returned_from` without a proof it holds no `NULL`.
-fn unproven_projection<DB: DatabaseLike>(
+fn unproven_projection<'c, DB: DatabaseLike>(
     returned_from: &TableId,
-    returned: &[ColumnName],
+    returned: impl IntoIterator<Item = &'c ColumnName>,
     db: &DB,
 ) -> Option<NullableExclusion> {
     returned
-        .iter()
+        .into_iter()
         .find(|returned| !column_proven_not_null(db, returned_from, returned.as_str()))
         .map(|returned| NullableExclusion::Projection {
             table: returned_from.clone(),
