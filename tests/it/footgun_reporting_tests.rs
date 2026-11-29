@@ -758,17 +758,17 @@ CREATE POLICY docs_opaque ON docs FOR SELECT USING (opaque_gate(id));
     );
 }
 
-/// A dropped clause names why each of its dropped arms graded low: the refusal hidden
-/// inside a call expanded to its body, and the pattern of an arm nothing refused.
+/// A dropped clause names each refusal once, however many arms repeat it, and the pattern
+/// of an arm nothing refused.
 #[test]
-fn a_dropped_clause_names_nested_refusals_and_low_graded_arms() {
+fn a_dropped_clause_names_each_refusal_once_and_low_graded_arms() {
     let db = db_of(
-        "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, status TEXT);
+        "CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID, owner_id TEXT, status TEXT);
 CREATE FUNCTION opaque_gate(UUID) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
-CREATE FUNCTION wrapped_gate(UUID) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$ SELECT opaque_gate($1) $$;
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_mixed ON docs FOR SELECT USING (
-  wrapped_gate(id)
+  opaque_gate(id)
+  OR opaque_gate(parent_id)
   OR (owner_id = current_setting('app.user_id', true) AND status = 'published'));
 ",
     );

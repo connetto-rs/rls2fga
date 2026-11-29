@@ -1978,6 +1978,62 @@ mod tests {
         ClassifiedPolicy::from_policy(policy, &db).expect("the policy is in its database")
     }
 
+    /// Every refused part is named, however deep a recognised pattern holds it.
+    #[test]
+    fn refusals_name_every_nested_refused_part_in_written_order() {
+        let refused = |reason: &str| ClassifiedExpr {
+            pattern: PatternClass::Unknown(UnclassifiedExpr {
+                sql_text: String::new(),
+                reason: reason.to_string(),
+            }),
+            confidence: ConfidenceLevel::D,
+        };
+        let graded = |pattern| ClassifiedExpr {
+            pattern,
+            confidence: ConfidenceLevel::D,
+        };
+        let table = || TableId::from_stored(None, "t".to_string());
+        let tree = graded(PatternClass::P8Composite(Composite {
+            op: BoolOp::And,
+            parts: vec![
+                graded(PatternClass::P7AbacAnd(AbacAnd {
+                    relationship_part: Box::new(refused("abac")),
+                    attribute_part: "status".to_string(),
+                })),
+                graded(PatternClass::ExpandedFunction(ExpandedFunction {
+                    function: "f".to_string(),
+                    reads_bypass_rls: false,
+                    presence_columns: Vec::new(),
+                    inner: Box::new(refused("body")),
+                })),
+                graded(PatternClass::P5ParentInheritance(ParentInheritance {
+                    parent_table: table(),
+                    fk_columns: Vec::new(),
+                    inner_pattern: Box::new(refused("parent")),
+                })),
+                graded(PatternClass::P31ReferringRows(ReferringRows {
+                    referring_table: table(),
+                    referring_columns: Vec::new(),
+                    inner_pattern: Box::new(refused("referring")),
+                })),
+                graded(PatternClass::MembershipExclusion(MembershipExclusion {
+                    base: Some(Box::new(refused("base"))),
+                    subtract: vec![
+                        ExcludedSet::Owner(DirectOwnership {
+                            column: ColumnName::from_stored("owner"),
+                        }),
+                        ExcludedSet::Flag(Box::new(refused("flag"))),
+                    ],
+                })),
+                graded(PatternClass::P10ConstantBool(ConstantBool { value: true })),
+            ],
+        }));
+        assert_eq!(
+            refusals(&tree),
+            ["abac", "body", "parent", "referring", "base", "flag"]
+        );
+    }
+
     #[test]
     fn policy_mode_and_command_format_and_conversion() {
         assert_eq!(

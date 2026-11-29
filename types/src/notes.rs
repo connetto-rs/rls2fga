@@ -891,17 +891,19 @@ impl fmt::Display for TranslationNote {
                 commands,
                 relations,
                 causes,
-            } => {
-                write!(
-                    f,
-                    "The {clause} clause of {mode} policy '{policy}' on '{table}' classified \
-                     at confidence {confidence}, below the threshold, so the model no longer \
-                     answers as the database does for {} through {}",
-                    commands.join(", "),
-                    relations.join(", ")
-                )?;
-                causes.iter().try_for_each(|cause| write!(f, ". {cause}"))
-            }
+            } => write!(
+                f,
+                "The {clause} clause of {mode} policy '{policy}' on '{table}' classified at \
+                 confidence {confidence}, below the threshold, so the model no longer answers \
+                 as the database does for {} through {}{}",
+                commands.join(", "),
+                relations.join(", "),
+                causes
+                    .iter()
+                    .map(|cause| format!(". {cause}"))
+                    .collect::<Vec<_>>()
+                    .concat()
+            ),
             Self::PolicyClauseAbsent {
                 policy,
                 commands,
