@@ -288,6 +288,87 @@ fn a_united_lookup_reads_as_either_membership() {
     );
 }
 
+const BLOCKED_NAMESPACES: &str = "
+CREATE TABLE namespace_blocks (namespace_id UUID PRIMARY KEY REFERENCES namespaces (id));
+GRANT SELECT ON namespace_blocks TO authz_owner;
+CREATE FUNCTION authz.blocked_namespaces() RETURNS SETOF UUID
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT b.namespace_id FROM public.namespace_blocks b
+$$;
+ALTER FUNCTION authz.blocked_namespaces() OWNER TO authz_owner;
+";
+
+/// The owned namespace with `exclusion` closing its installation arm.
+fn blocked_lookup(exclusion: &str) -> String {
+    format!("{} AND {exclusion}", owned_namespace())
+}
+
+/// `schema` with `caller_namespace` running `lookup` under `search_path`, and the blocks
+/// helper declared before it.
+fn blocked_schema(lookup: &str, search_path: &str, check: &str) -> String {
+    schema(lookup, check)
+        .replacen(
+            "CREATE FUNCTION authz.caller_namespace()",
+            &format!("{BLOCKED_NAMESPACES}CREATE FUNCTION authz.caller_namespace()"),
+            1,
+        )
+        .replacen(
+            "SETOF UUID\nLANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp",
+            &format!("SETOF UUID\nLANGUAGE sql STABLE SECURITY DEFINER SET search_path = {search_path}"),
+            1,
+        )
+}
+
+fn classified_blocked(sql: &str) -> ClassifiedExpr {
+    TranslatorBuilder::new(installation_pair())
+        .with_declared_helpers(["authz.blocked_namespaces"])
+        .build()
+        .classify(&db(sql))
+        .into_iter()
+        .find(|policy| policy.table_name() == "objects")
+        .and_then(|policy| policy.with_check_classification().cloned())
+        .expect("the insert check classifies")
+}
+
+/// A call in the accessor's `FROM` is a function the body reads, as it is in a clause, so
+/// the accessor reads as the lookup written in its place.
+#[test]
+fn a_function_called_in_the_accessor_from_reads_as_written_inline() {
+    let lookup =
+        blocked_lookup("NOT (i.namespace_id IN (SELECT * FROM authz.blocked_namespaces()))");
+    let path = "pg_catalog, pg_temp";
+    let accessor = classified_blocked(&blocked_schema(
+        &lookup,
+        path,
+        "namespace_id = (SELECT authz.caller_namespace())",
+    ));
+    let PatternClass::ExpandedFunction(ExpandedFunction { inner, .. }) = &accessor.pattern else {
+        panic!("expected the expanded accessor, got {accessor:?}");
+    };
+    let inline = classified_blocked(&blocked_schema(
+        &lookup,
+        path,
+        &format!("namespace_id = ({lookup})"),
+    ));
+    assert_eq!(&inline, inner.as_ref());
+}
+
+/// The accessor's `search_path` picks the function an unqualified call in its `FROM`
+/// runs, which the clause the call expands into does not carry.
+#[test]
+fn an_unqualified_function_called_in_the_accessor_from_is_refused_by_name() {
+    let classified = classified_blocked(&blocked_schema(
+        &blocked_lookup("NOT (i.namespace_id IN (SELECT * FROM blocked_namespaces()))"),
+        "authz, pg_catalog, pg_temp",
+        "namespace_id = (SELECT authz.caller_namespace())",
+    ));
+    let reason = refusal(&classified);
+    assert!(
+        reason.contains("calls 'blocked_namespaces' in FROM without a schema"),
+        "{reason}"
+    );
+}
+
 /// Without the caller test both lookups select a row for a request carrying a caller and
 /// an installation, and the call hands over only the first.
 #[test]

@@ -766,13 +766,23 @@ impl<DB: DatabaseLike> VisitorMut for QualifyStringBodyTables<'_, '_, DB> {
     type Break = ();
 
     fn pre_visit_table_factor(&mut self, table_factor: &mut TableFactor) -> ControlFlow<()> {
-        let TableFactor::Table { name, .. } = table_factor else {
+        let TableFactor::Table { name, args, .. } = table_factor else {
             return ControlFlow::Continue(());
         };
-        if name.0.len() != 1 || reads_binding(self.bound, name) {
+        if name.0.len() != 1 {
             return ControlFlow::Continue(());
         }
         let spelling = name.to_string();
+        if args.is_some() {
+            self.failed = Some(format!(
+                "calls '{spelling}' in FROM without a schema, which the expansion does not \
+                 resolve through its search_path"
+            ));
+            return ControlFlow::Break(());
+        }
+        if reads_binding(self.bound, name) {
+            return ControlFlow::Continue(());
+        }
         let table = match self.search_path {
             FunctionSearchPath::Missing => {
                 self.failed = Some(format!(
@@ -1048,7 +1058,9 @@ fn owner_bypasses_rls<DB: DatabaseLike>(db: &DB, owner: Option<&str>) -> bool {
 struct BodyScan {
     /// Names the body's `WITH` clauses bind, which a reference reads instead of a table.
     bound: Vec<String>,
-    /// Relation spellings the body reads, for the ownership gate.
+    /// Table spellings the body reads, for the ownership gate. A call in `FROM` reads a
+    /// function, which the classification of the expanded body reads as it does a call in a
+    /// clause.
     tables: Vec<String>,
     /// Normalized table and alias names in scope, which claim a qualifier.
     scope_names: Vec<String>,
@@ -1063,7 +1075,9 @@ impl Visitor for BodyScan {
 
     fn pre_visit_table_factor(&mut self, table_factor: &TableFactor) -> ControlFlow<()> {
         match table_factor {
-            TableFactor::Table { name, alias, .. } => {
+            TableFactor::Table {
+                name, alias, args, ..
+            } => {
                 let spelling = name.to_string();
                 // An alias hides the table's own name for that scope, so only
                 // the name a qualifier can actually resolve against is held.
@@ -1073,7 +1087,7 @@ impl Visitor for BodyScan {
                         .push(stored_ident_name(&alias.name).into_owned()),
                     None => self.scope_names.push(stored_relation_name(&spelling)),
                 }
-                if !reads_binding(&self.bound, name) {
+                if args.is_none() && !reads_binding(&self.bound, name) {
                     self.tables.push(spelling);
                 }
             }
