@@ -1133,15 +1133,20 @@ fn helper_compared_with<DB: DatabaseLike>(
 }
 
 /// The declared helper `query` calls with its arguments, and whether another declaration
-/// takes the same number of them. `None` where `query` calls no declared helper.
+/// takes the same number of them. `None` where `query` calls no declared helper, or reads
+/// a call returning several columns through `*`.
 fn declared_call<'query, 'db, DB: DatabaseLike>(
     query: &'query Query,
     db: &'db DB,
     registry: &FunctionRegistry,
 ) -> Option<(&'db DB::Function, &'query [FunctionArg], bool)> {
-    let (name, arguments) = called_helper(query)?;
-    let (function, overloaded) = declared_function(name, arguments.len(), db, registry)?;
-    Some((function, arguments, overloaded))
+    let called = called_helper(query)?;
+    let (function, overloaded) =
+        declared_function(called.name, called.arguments.len(), db, registry)?;
+    if called.every_column && function.returned_columns(db).count() > 1 {
+        return None;
+    }
+    Some((function, called.arguments, overloaded))
 }
 
 /// The declared helper `name` calls with `arguments` arguments, and whether another
@@ -1206,9 +1211,20 @@ fn excluded_set_operands(expr: &Expr) -> Option<(&Expr, &Query)> {
     }
 }
 
-/// The one call a set query reads and its arguments, `None` where the query reads
-/// anything else or keeps fewer rows than the call returns.
-fn called_helper(query: &Query) -> Option<(&ObjectName, &[FunctionArg])> {
+/// The one call a set query reads.
+struct CalledHelper<'query> {
+    /// The function called.
+    name: &'query ObjectName,
+    /// Its arguments.
+    arguments: &'query [FunctionArg],
+    /// Whether the query reads every column the call returns through `*`, which is its one
+    /// value only where the call returns one column.
+    every_column: bool,
+}
+
+/// The one call a set query reads, `None` where the query reads anything else or keeps
+/// fewer rows than the call returns.
+fn called_helper(query: &Query) -> Option<CalledHelper<'_>> {
     match projected_select(query) {
         Some(select) => projected_call(select),
         None => call_read_in_from(query),
@@ -1216,7 +1232,7 @@ fn called_helper(query: &Query) -> Option<(&ObjectName, &[FunctionArg])> {
 }
 
 /// The call `SELECT h(...)` makes, reading no table and keeping its one row.
-fn projected_call(select: &Select) -> Option<(&ObjectName, &[FunctionArg])> {
+fn projected_call(select: &Select) -> Option<CalledHelper<'_>> {
     let [SelectItem::UnnamedExpr(Expr::Function(call))
     | SelectItem::ExprWithAlias {
         expr: Expr::Function(call),
@@ -1235,28 +1251,30 @@ fn projected_call(select: &Select) -> Option<(&ObjectName, &[FunctionArg])> {
         && matches!(call.parameters, FunctionArguments::None)
         && list.duplicate_treatment.is_none()
         && list.clauses.is_empty();
-    plain_call.then_some((&call.name, list.args.as_slice()))
+    plain_call.then_some(CalledHelper {
+        name: &call.name,
+        arguments: list.args.as_slice(),
+        every_column: false,
+    })
 }
 
-/// The call `SELECT c FROM h(...) a(c)` reads as its only relation, projecting the one
-/// column a set-returning function of a base type returns and keeping every row.
-fn call_read_in_from(query: &Query) -> Option<(&ObjectName, &[FunctionArg])> {
+/// The call `SELECT c FROM h(...) a(c)` or `SELECT * FROM h(...)` reads as its only
+/// relation, projecting the one column a set-returning function of a base type returns
+/// and keeping every row.
+fn call_read_in_from(query: &Query) -> Option<CalledHelper<'_>> {
     let read = function_read(query)?;
-    let [SelectItem::UnnamedExpr(projected)
-    | SelectItem::ExprWithAlias {
-        expr: projected, ..
-    }] = read.select.projection.as_slice()
-    else {
-        return None;
-    };
     let function = read.name.0.last()?.as_ident()?;
     let (relation, column) = returned_column(function, read.alias)?;
-    projects_column(
-        unparenthesize(projected),
-        relation,
-        &stored_ident_name(column),
-    )
-    .then_some((read.name, read.arguments))
+    let every_column = reads_every_column(&read.select.projection, relation);
+    let reads_column = every_column
+        || matches!(read.select.projection.as_slice(), [SelectItem::UnnamedExpr(projected)
+            | SelectItem::ExprWithAlias { expr: projected, .. }]
+            if projects_column(unparenthesize(projected), relation, &stored_ident_name(column)));
+    reads_column.then_some(CalledHelper {
+        name: read.name,
+        arguments: read.arguments,
+        every_column,
+    })
 }
 
 /// One function call a query reads as its only relation, keeping every row it returns.
@@ -1396,7 +1414,25 @@ fn pairs_read_in_from<'query, 'db, DB: DatabaseLike>(
         relation,
         names,
     } = table_read(query, db, registry)?;
-    let reads_every = match read.select.projection.as_slice() {
+    let reads_every = reads_every_column(&read.select.projection, relation)
+        || (read.select.projection.len() == names.len()
+            && read
+                .select
+                .projection
+                .iter()
+                .zip(&names)
+                .all(|(item, column)| {
+                    matches!(item, SelectItem::UnnamedExpr(projected)
+                    | SelectItem::ExprWithAlias { expr: projected, .. }
+                    if projects_column(unparenthesize(projected), relation, column))
+                }));
+    reads_every.then_some((function, read.arguments, overloaded))
+}
+
+/// Whether `projection` is a lone `*`, or `relation.*`, keeping every column `relation`
+/// returns as it returns them.
+fn reads_every_column(projection: &[SelectItem], relation: &Ident) -> bool {
+    match projection {
         [SelectItem::Wildcard(options)] => adds_nothing(options),
         [SelectItem::QualifiedWildcard(
             SelectItemQualifiedWildcardKind::ObjectName(qualifier),
@@ -1407,16 +1443,8 @@ fn pairs_read_in_from<'query, 'db, DB: DatabaseLike>(
                 .is_some_and(|part| stored_ident_name(part) == stored_ident_name(relation)))
                 && adds_nothing(options)
         }
-        items => {
-            items.len() == names.len()
-                && items.iter().zip(&names).all(|(item, column)| {
-                    matches!(item, SelectItem::UnnamedExpr(projected)
-                        | SelectItem::ExprWithAlias { expr: projected, .. }
-                        if projects_column(unparenthesize(projected), relation, column))
-                })
-        }
-    };
-    reads_every.then_some((function, read.arguments, overloaded))
+        _ => false,
+    }
 }
 
 /// The declared helper returning `TABLE (...)` one of whose columns `query` reads alone from

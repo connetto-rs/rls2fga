@@ -162,6 +162,18 @@ fn every_spelling_of_set_membership_reads_alike() {
         spelled("project_id IN (SELECT projects_with FROM authz.projects_with('read'))"),
         array
     );
+    assert_eq!(
+        spelled("project_id IN (SELECT * FROM authz.projects_with('read'))"),
+        array
+    );
+    assert_eq!(
+        spelled("project_id IN (SELECT p.* FROM authz.projects_with('read') p)"),
+        array
+    );
+    assert_eq!(
+        spelled("project_id = ANY (ARRAY(SELECT * FROM authz.projects_with('read') AS p (id)))"),
+        array
+    );
 }
 
 /// A call in `FROM` is the set it returns, so the helper's own table is no rescan of the
@@ -191,6 +203,7 @@ fn a_call_in_from_projecting_or_filtering_its_rows_is_not_the_declared_set() {
         "SELECT lower(p) FROM authz.projects_with('read') p",
         "SELECT 'read' FROM authz.projects_with('read') p",
         "SELECT p FROM authz.projects_with('read') p WHERE p <> 'archived'",
+        "SELECT * FROM authz.projects_with('read') p WHERE p <> 'archived'",
         "SELECT p FROM authz.projects_with('read') p LIMIT 1",
         "SELECT p FROM authz.projects_with('read') p, projects",
         "SELECT p.id FROM authz.projects_with('read') WITH ORDINALITY p(id, n) WHERE p.n = 1",
