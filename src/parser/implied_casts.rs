@@ -528,4 +528,46 @@ mod tests {
             "{rewritten}"
         );
     }
+
+    /// The `USING` clause of the one policy `schema` declares, on `docs`, without the casts
+    /// its literals imply.
+    fn rewritten_using(schema: &str) -> String {
+        let db = parse_schema(schema).expect("the schema parses");
+        let policy = db.policies().next().expect("the schema declares a policy");
+        let clause = policy
+            .using_expression(&db)
+            .expect("the literals read")
+            .expect("the policy stores a USING clause");
+        let table = db
+            .resolve_target_table(TargetName::new("docs", false), IdentifierCase::AsWritten)
+            .expect("docs resolves")
+            .expect("docs exists");
+        without_implied_casts(clause, table, &db).to_string()
+    }
+
+    /// A call written as a `LATERAL` item passes its arguments as any other call does, so
+    /// `NULL` cast to its parameter's type reads uncast there too.
+    #[test]
+    fn a_lateral_call_reads_its_parameter_typed_null_uncast() {
+        let rewritten = rewritten_using(
+            "CREATE TYPE doc_role AS ENUM ('read', 'write');
+             CREATE TABLE docs (id TEXT PRIMARY KEY);
+             CREATE FUNCTION docs_with(min_role doc_role) RETURNS SETOF TEXT
+             LANGUAGE sql STABLE AS $$ SELECT NULL::text $$;
+             CREATE POLICY p ON docs USING (
+               id IN (SELECT d FROM LATERAL docs_with(NULL::doc_role) AS d));",
+        );
+        assert!(rewritten.contains("docs_with(NULL)"), "{rewritten}");
+    }
+
+    /// A call into a schema the catalog does not hold reaches no declared parameter, so
+    /// the cast on its argument stays.
+    #[test]
+    fn an_unresolved_call_keeps_its_argument_casts() {
+        let rewritten = rewritten_using(
+            "CREATE TABLE docs (id TEXT PRIMARY KEY);
+             CREATE POLICY p ON docs USING (id = auth.label_of('write'::text));",
+        );
+        assert!(rewritten.contains("'write'::TEXT"), "{rewritten}");
+    }
 }
