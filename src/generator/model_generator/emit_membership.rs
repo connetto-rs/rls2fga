@@ -4294,6 +4294,7 @@ pub(crate) fn emit_membership_on_request_values<DB: DatabaseLike>(
         pairs,
         compared,
         extra_predicates,
+        outside,
     } = membership;
     // The subquery reads `join_table` as the caller, so its own RLS decides which rows
     // count, and no column of it holds the caller.
@@ -4337,6 +4338,14 @@ pub(crate) fn emit_membership_on_request_values<DB: DatabaseLike>(
         });
         return deny_expr(table_plan);
     };
+    let gate = gate_outside(
+        gate,
+        outside,
+        (join_table, &identity_cols, &share_type),
+        ctx,
+        table_plan,
+        all_types,
+    );
     announce_residual(
         extra_predicates,
         extra_predicates.has_requests(),
@@ -4370,6 +4379,75 @@ pub(crate) fn emit_membership_on_request_values<DB: DatabaseLike>(
         table_plan,
         all_types,
         notes,
+    )
+}
+
+/// `gate` on the share rows of `join_table` less those naming a member of a set `outside`
+/// lists, each row linked to the member its columns name, where the set is read.
+fn gate_outside<DB: DatabaseLike>(
+    gate: RelationName,
+    outside: &[OutsideSet],
+    (join_table, identity_cols, share_type): (&TableId, &[ColumnName], &TypeName),
+    ctx: &PatternCtx<'_, DB>,
+    table_plan: &mut TypePlan,
+    all_types: &mut BTreeMap<TypeName, TypePlan>,
+) -> RelationName {
+    let mut name = gate.to_string();
+    let mut subtract = Vec::with_capacity(outside.len());
+    for excluded in outside {
+        // A call returning no row takes nothing away.
+        let (relation, reach) = match excluded {
+            OutsideSet::Helper(DeclaredHelper { column, call }) => {
+                let Some(relation) = helper_call_relation(call, ctx, table_plan, all_types) else {
+                    continue;
+                };
+                let named_type = ctx.table_types.resolve(&call.level);
+                let plan = helper_level_plan(share_type, None, table_plan, all_types);
+                let rows = vec![(
+                    join_table,
+                    identity_cols.to_vec(),
+                    vec![column.clone()],
+                    ResidualPredicates::default(),
+                )];
+                let reach = UsersetExpr::TupleToUserset {
+                    tupleset: cap_link(&named_type, rows, plan, ctx.db),
+                    computed: relation.clone(),
+                };
+                (relation, reach)
+            }
+            OutsideSet::Pairs(RowInHelperPairs {
+                columns,
+                literals,
+                pairs,
+            }) => {
+                let Some(holder) = pairs_holder(pairs, ctx, table_plan, all_types) else {
+                    continue;
+                };
+                let rows = held_reach(join_table, identity_cols, columns, literals);
+                let reach = reached_pairs(
+                    (pairs, holder.clone()),
+                    rows,
+                    (None, share_type),
+                    ctx,
+                    table_plan,
+                    all_types,
+                );
+                (holder, reach)
+            }
+        };
+        name.push_str("_outside_");
+        name.push_str(relation.as_str());
+        subtract.push(reach);
+    }
+    let Some(subtract) = combine_union(subtract) else {
+        return gate;
+    };
+    helper_level_plan(share_type, None, table_plan, all_types).ensure_computed(
+        name,
+        UsersetExpr::Exclusion {
+            base: Box::new(UsersetExpr::Computed(gate)),
+            subtract: Box::new(subtract),
+        },
     )
 }
 

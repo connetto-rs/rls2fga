@@ -636,6 +636,29 @@ pub struct MembershipOnRequestValues {
     /// Residual filter such as `revoked_at IS NULL`, structured where a row image alone
     /// decides it.
     pub extra_predicates: ResidualPredicates,
+    /// The sets declared helpers return that the row has to stay outside, all of them, each
+    /// read for the request a check carries.
+    pub outside: Vec<OutsideSet>,
+}
+
+/// A set of rows a declared helper returns that a row stays outside, the row's columns
+/// and every value the helper can return proven non-null.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutsideSet {
+    /// `NOT (<column> IN (SELECT h(...)))`, in any spelling [`ExcludedSet::Helper`] reads.
+    Helper(DeclaredHelper),
+    /// `NOT ((<operands>) IN (SELECT * FROM h(...)))`, in any spelling
+    /// [`ExcludedSet::Pairs`] reads.
+    Pairs(RowInHelperPairs),
+}
+
+impl From<OutsideSet> for ExcludedSet {
+    fn from(outside: OutsideSet) -> Self {
+        match outside {
+            OutsideSet::Helper(helper) => Self::Helper(helper),
+            OutsideSet::Pairs(pairs) => Self::Pairs(pairs),
+        }
+    }
 }
 
 /// Membership reached through a closure table sharing the far table's declared owner key.

@@ -9,10 +9,10 @@ use crate::classifier::patterns::{
     ConstantInCallerSet, DeclaredHelper, DirectOwnership, ExcludedSet, ExistsMembership,
     ExpandedFunction, FallbackScalarEqualsConstant, FallbackScalarInConstantList,
     FallbackScalarUnequalsConstant, FlaggedRow, JsonbFieldOwnership, MembershipExclusion,
-    MembershipInCallerSet, MembershipOnRequestValues, NumericThreshold, OwnerExpression,
-    ParentInheritance, PolicyMode, ReferringRows, RequestValueAbsent, RequestValueInHelperSet,
-    RoleNameInList, RowInHelperPairs, RowValueEqualsCallerScalar, RowValueInCallerSet,
-    UnclassifiedExpr, UncorrelatedMembership,
+    MembershipInCallerSet, MembershipOnRequestValues, NumericThreshold, OutsideSet,
+    OwnerExpression, ParentInheritance, PolicyMode, ReferringRows, RequestValueAbsent,
+    RequestValueInHelperSet, RoleNameInList, RowInHelperPairs, RowValueEqualsCallerScalar,
+    RowValueInCallerSet, UnclassifiedExpr, UncorrelatedMembership,
 };
 use crate::generator::tuple_generator::{render_attribute_literal, render_attribute_test};
 use crate::types::TranslationNote;
@@ -248,16 +248,29 @@ fn format_pattern(pattern: &crate::classifier::patterns::PatternClass) -> String
         PatternClass::P32MembershipOnRequestValues(MembershipOnRequestValues {
             join_table,
             compared,
+            outside,
             ..
         }) => {
             let columns: Vec<&str> = compared
                 .iter()
                 .map(|compared| compared.value_column.as_str())
                 .collect();
-            format!(
-                "P32 (EXISTS {join_table} on request values in {})",
+            let mut rendered = format!(
+                "P32 (EXISTS {join_table} on request values in {}",
                 columns.join(", ")
-            )
+            );
+            for excluded in outside {
+                let _ = match excluded {
+                    OutsideSet::Helper(DeclaredHelper { column, call }) => {
+                        write!(rendered, " but not {column} in {}", helper_call_text(call))
+                    }
+                    OutsideSet::Pairs(pattern) => {
+                        write!(rendered, " but not {}", row_in_pairs_text(pattern))
+                    }
+                };
+            }
+            rendered.push(')');
+            rendered
         }
         PatternClass::P19IndirectMembership(membership) => {
             format!("P19 (membership through {})", membership.link_table)
