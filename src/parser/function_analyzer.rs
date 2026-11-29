@@ -357,18 +357,16 @@ pub(crate) fn current_setting_literal_key(expr: &Expr) -> Option<String> {
 /// Whether `expr`, a `current_setting` call, raises `42704` where the setting was never
 /// set, its `missing_ok` argument absent or no literal `true`.
 pub(crate) fn current_setting_raises_when_unset(expr: &Expr) -> bool {
-    let Expr::Function(func) = expr else {
-        return false;
-    };
-    let FunctionArguments::List(arg_list) = &func.args else {
-        return false;
-    };
     !matches!(
-        arg_list.args.as_slice(),
-        [_, missing_ok] if matches!(
-            function_arg_expr(missing_ok),
-            Some(Expr::Value(value)) if value.value == Value::Boolean(true)
-        )
+        expr,
+        Expr::Function(Function { args: FunctionArguments::List(arg_list), .. })
+            if matches!(
+                arg_list.args.as_slice(),
+                [_, missing_ok] if matches!(
+                    function_arg_expr(missing_ok),
+                    Some(Expr::Value(value)) if value.value == Value::Boolean(true)
+                )
+            )
     )
 }
 
