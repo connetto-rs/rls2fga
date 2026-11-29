@@ -16,7 +16,7 @@ use crate::support::footgun::{db_of, relation_definition, translation, translato
 
 fn schema(clause: &str) -> String {
     format!(
-        "CREATE TABLE docs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);\n\
+        "CREATE TABLE docs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ, opens_at TIME);\n\
          ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
          CREATE POLICY docs_sel ON docs FOR SELECT USING ({clause});\n"
     )
@@ -526,14 +526,14 @@ fn a_configured_request_parameter_keeps_the_name_a_threshold_would_take() {
     assert!(dsl.contains(&format!("expires_at > {name}")), "{dsl}");
 }
 
-/// `localtime` and `current_time` are times of day, which `PostgreSQL` does not compare
-/// with a `timestamptz` (`operator does not exist`), and no timestamp parameter carries.
+/// `localtime` and `current_time` are times of day, which no timestamp parameter carries,
+/// so a `time` column compared with one falls closed.
 #[test]
 fn a_time_of_day_clock_falls_closed_naming_why() {
     for clause in [
-        "expires_at > localtime",
-        "expires_at > current_time",
-        "expires_at > current_time - interval '1 hour'",
+        "opens_at > localtime",
+        "opens_at > current_time",
+        "opens_at > current_time - interval '1 hour'",
     ] {
         let outputs = translated(clause).outputs_accepting_gaps();
         let dsl = outputs.model();
