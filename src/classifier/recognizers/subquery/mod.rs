@@ -2594,7 +2594,6 @@ fn analyze_membership_eq_predicate(
         if let Some((source, _)) =
             session::declared_scalar(value, registry).filter(|(source, _)| {
                 source.is_scalar()
-                    && source.principal_kind().is_none()
                     && (!source.may_be_unset() || session::nullif_read(value, registry).is_some())
             })
         {
@@ -2820,6 +2819,14 @@ fn extract_membership_columns_with_analysis<'db, DB: DatabaseLike>(
             .any(|analyzed| matches!(analyzed.analysis, MembershipEqAnalysis::RequestValue(_)))
     {
         return None;
+    }
+    // A principal compared alone is a subject a tuple names, which a row naming nobody
+    // does not model, so the value the request carries for it keys the row only beside
+    // another such value.
+    if let [only] = request_values.as_slice() {
+        if only.source.principal_kind().is_some() {
+            return None;
+        }
     }
     let first_compared = request_values
         .first()

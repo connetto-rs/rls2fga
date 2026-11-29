@@ -12,7 +12,7 @@ use rls2fga::translator::{Outputs, TranslatorBuilder};
 use rls2fga::types::{ConfidenceLevel, TranslationNote};
 use sqlparser::ast::DataType;
 
-use crate::support::deployment::{db, json_setting, typed_caller, typed_scalar};
+use crate::support::deployment::{db, json_setting, principal, typed_caller, typed_scalar};
 
 const RESERVED: &str = "'bc3cf2e2-768c-4af9-bf86-65f23378a212'";
 
@@ -117,19 +117,33 @@ fn owned_namespace() -> String {
     format!("{} UNION ALL {}", users(), installations_without_caller())
 }
 
-fn settings() -> Vec<SessionSetting> {
+fn settings(installation_id: SessionSetting) -> Vec<SessionSetting> {
     vec![
         typed_caller("app.user_id", DataType::Uuid).may_be_unset(),
         typed_scalar("app.installation_namespace_id", DataType::Uuid).may_be_unset(),
-        typed_scalar("app.installation_id", DataType::Uuid).may_be_unset(),
+        installation_id.may_be_unset(),
     ]
 }
 
-fn installation_pair() -> Deployment {
-    Deployment::new("app", ["app"], settings())
+/// The installation pair set together, its identifier declared as `installation_id`.
+fn pair_declaring(installation_id: SessionSetting) -> Deployment {
+    Deployment::new("app", ["app"], settings(installation_id))
         .expect("a valid deployment")
         .with_settings_set_together(["app.installation_namespace_id", "app.installation_id"])
         .expect("both settings are declared")
+}
+
+fn installation_pair() -> Deployment {
+    pair_declaring(typed_scalar("app.installation_id", DataType::Uuid))
+}
+
+/// The pair whose identifier names the installation the request acts for.
+fn principal_pair() -> Deployment {
+    pair_declaring(principal(
+        "app.installation_id",
+        "installation",
+        DataType::Uuid,
+    ))
 }
 
 /// The insert check on `objects`.
@@ -209,6 +223,61 @@ fn a_membership_keyed_by_the_request_pair_reads_as_a_request_value_membership() 
             "{installation}: {classified:?}"
         );
     }
+}
+
+/// The installation the request acts for, compared beside its namespace, is the value the
+/// request carries for it, so the pair keys the row as two plain values do.
+#[test]
+fn a_principal_beside_another_request_value_keys_a_request_value_membership() {
+    let inline = classified_under(
+        principal_pair(),
+        &schema(
+            "SELECT NULL::uuid",
+            &format!("namespace_id IN ({INSTALLATIONS})"),
+        ),
+    );
+    assert_eq!(inline.confidence, ConfidenceLevel::A, "{inline:?}");
+    assert_eq!(
+        installation_membership(&inline.pattern),
+        Some(vec![
+            ("namespace_id", "app.installation_namespace_id"),
+            ("id", "app.installation_id"),
+        ]),
+        "{inline:?}"
+    );
+    let accessor = classified_under(
+        principal_pair(),
+        &schema(
+            &owned_namespace(),
+            "namespace_id = (SELECT authz.caller_namespace())",
+        ),
+    );
+    assert_eq!(accessor.confidence, ConfidenceLevel::A, "{accessor:?}");
+}
+
+/// A principal compared alone is a subject a tuple names, which a row naming nobody does
+/// not model, while the same comparison with a plain value keys the row.
+#[test]
+fn a_principal_compared_alone_is_no_request_value_membership() {
+    let check = "namespace_id IN (SELECT i.owned_namespace_id FROM public.app_installations i \
+                 WHERE i.id = (SELECT authz.acting_installation_id()))";
+    let plain = classified(&schema("SELECT NULL::uuid", check));
+    assert_eq!(
+        installation_membership(&plain.pattern),
+        Some(vec![("id", "app.installation_id")]),
+        "{plain:?}"
+    );
+    let principal = classified_under(principal_pair(), &schema("SELECT NULL::uuid", check));
+    assert_eq!(principal.confidence, ConfidenceLevel::D, "{principal:?}");
+    // The accessor is registered under its schema, which the refusal looks it up by.
+    let reason = refusal(&principal);
+    assert!(
+        reason.contains(
+            "Function 'authz.acting_installation_id' did not match any recognized translation \
+             pattern"
+        ),
+        "{reason}"
+    );
 }
 
 /// The caller compared beside a request value is a subject a tuple names, which the
@@ -409,7 +478,12 @@ fn a_united_lookup_that_may_select_several_rows_is_refused() {
 #[test]
 fn a_pair_not_set_together_is_refused() {
     let classified = classified_under(
-        Deployment::new("app", ["app"], settings()).expect("a valid deployment"),
+        Deployment::new(
+            "app",
+            ["app"],
+            settings(typed_scalar("app.installation_id", DataType::Uuid)),
+        )
+        .expect("a valid deployment"),
         &schema(
             &owned_namespace(),
             "namespace_id = (SELECT authz.caller_namespace())",

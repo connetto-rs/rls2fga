@@ -6,7 +6,9 @@
 
 use core::time::Duration;
 
+use rls2fga::parser::sql_parser::SessionSetting;
 use rls2fga::types::ActionStatement;
+use sqlparser::ast::DataType;
 
 use crate::support;
 use crate::support::parity::{assert_agrees, assert_postgres, Cluster, ParityCase, Principal};
@@ -95,10 +97,16 @@ fn installation<'a>(namespace: &'a str, id: &'a str) -> [(&'a str, &'a str); 2] 
     ]
 }
 
-fn owned_case(loading_from_rows: bool) -> ParityCase {
+/// The case declaring the installation's identifier as `installation_id`, named with
+/// `declared` beside whether the tuples load from rows.
+fn owned_case(
+    loading_from_rows: bool,
+    declared: &str,
+    installation_id: SessionSetting,
+) -> ParityCase {
     let mut case = ParityCase::reading(
         &format!(
-            "owned-namespace{}",
+            "owned-namespace-{declared}{}",
             if loading_from_rows { "-rows" } else { "" }
         ),
         OWNED_NAMESPACES,
@@ -126,7 +134,7 @@ fn owned_case(loading_from_rows: bool) -> ParityCase {
     .with_settings([
         support::deployment::caller("app.user_id").may_be_unset(),
         support::deployment::scalar("app.installation_namespace_id").may_be_unset(),
-        support::deployment::scalar("app.installation_id").may_be_unset(),
+        installation_id.may_be_unset(),
     ])
     .with_settings_set_together(&["app.installation_namespace_id", "app.installation_id"]);
     case.loading_from_rows = loading_from_rows;
@@ -135,13 +143,29 @@ fn owned_case(loading_from_rows: bool) -> ParityCase {
 
 /// The caller inserts into the namespace it owns only, an installation request into the
 /// one its pair owns only where no caller is set, and a caller owning no namespace into
-/// none even through an installation.
+/// none even through an installation, whether the installation's identifier is a plain
+/// value or names the installation the request acts for.
 #[tokio::test]
 #[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
 async fn an_owned_namespace_lookup_agrees_with_postgres() {
     let cluster = Cluster::start().await;
-    for loading_from_rows in [false, true] {
-        let case = owned_case(loading_from_rows);
+    for (loading_from_rows, (declared, installation_id)) in
+        [false, true].into_iter().flat_map(|loading_from_rows| {
+            [
+                ("scalar", support::deployment::scalar("app.installation_id")),
+                (
+                    "principal",
+                    support::deployment::principal(
+                        "app.installation_id",
+                        "installation",
+                        DataType::Text,
+                    ),
+                ),
+            ]
+            .map(|declaration| (loading_from_rows, declaration))
+        })
+    {
+        let case = owned_case(loading_from_rows, declared, installation_id);
         let run = support::parity::run_before(&cluster, &case, Duration::from_secs(180)).await;
         for (subject, allowed) in [
             ("alice", "o_alice"),
