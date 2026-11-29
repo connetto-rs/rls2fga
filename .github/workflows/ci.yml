@@ -64,6 +64,28 @@ jobs:
       - name: Build lib without std for a bare-metal target
         run: cargo build --lib --no-default-features --target thumbv7em-none-eabi
 
+  msrv:
+    name: Minimum supported Rust (1.92)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Matches `rust-version` in both manifests.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@3334128f4a3bea6d0d6718ee50ff473f7f275e31 # 1.92
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check both libraries on the declared rust-version
+        run: |
+          cargo check --workspace --lib --all-features
+          cargo check --workspace --lib --no-default-features
+
   docs:
     name: Rustdoc (warnings denied)
     runs-on: ubuntu-26.04
