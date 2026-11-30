@@ -225,7 +225,10 @@ fn assert_alter_table_spelling_identifies_rows([inline, altered]: [(&str, &str);
         "guard precondition: the inline spelling must emit an ownership query:\n{inline_tuples}"
     );
     let (dsl, tuples) = translation(&keyed_schema("TEXT", altered));
-    assert_eq!(dsl, inline_dsl, "a key declared by ALTER TABLE is the same key");
+    assert_eq!(
+        dsl, inline_dsl,
+        "a key declared by ALTER TABLE is the same key"
+    );
     assert_eq!(
         tuples, inline_tuples,
         "a key declared by ALTER TABLE still identifies the object"
@@ -727,7 +730,10 @@ fn keyed_schema(owner_type: &str, (key, constraint): (&str, &str)) -> String {
 
 #[test]
 fn a_uuid_owner_rejects_the_policy_under_every_key_spelling() {
-    for spelling in PRIMARY_KEY_SPELLINGS.into_iter().chain(UNIQUE_KEY_SPELLINGS) {
+    for spelling in PRIMARY_KEY_SPELLINGS
+        .into_iter()
+        .chain(UNIQUE_KEY_SPELLINGS)
+    {
         assert_unresolved_operator(&keyed_schema("UUID", spelling));
     }
 }

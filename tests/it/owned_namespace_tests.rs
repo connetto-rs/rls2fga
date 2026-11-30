@@ -13,8 +13,8 @@ use rls2fga::types::{ConfidenceLevel, TranslationNote};
 use sqlparser::ast::DataType;
 
 use crate::support::catalog::CatalogCase;
-use crate::support::objects_insert_check;
 use crate::support::deployment::{db, json_setting, principal, typed_caller, typed_scalar, ROLES};
+use crate::support::objects_insert_check;
 
 const RESERVED: &str = "'bc3cf2e2-768c-4af9-bf86-65f23378a212'";
 

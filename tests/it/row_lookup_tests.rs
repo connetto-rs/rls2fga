@@ -13,8 +13,8 @@ use rls2fga::types::{ColumnName, ConfidenceLevel};
 use sqlparser::ast::DataType;
 
 use crate::support::catalog::CatalogCase;
-use crate::support::objects_insert_check;
 use crate::support::deployment::{typed_caller, typed_scalar, ROLES};
+use crate::support::objects_insert_check;
 
 const USER_ARM: &str = "(SELECT authz.caller_id()) IS NOT NULL \
     AND (n.user_namespace_id, n.user_id) = \

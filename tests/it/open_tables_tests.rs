@@ -114,7 +114,8 @@ fn translate(db: &ParserDB) -> Translation {
 /// Whether every statement on the type is the local grant.
 fn unrestricted_everywhere(planned: &Translation, type_name: &str) -> bool {
     EVERY_STATEMENT.iter().all(|statement| {
-        support::footgun::action_answer(planned, type_name, *statement) == Some(&ActionAnswer::Unrestricted)
+        support::footgun::action_answer(planned, type_name, *statement)
+            == Some(&ActionAnswer::Unrestricted)
     })
 }
 
@@ -217,7 +218,10 @@ fn a_table_answered_by_grants_and_refusals_alone_loads_no_facts() {
         } else {
             ActionAnswer::Denied
         };
-        assert_eq!(support::footgun::action_answer(&planned, "notes", statement), Some(&expected));
+        assert_eq!(
+            support::footgun::action_answer(&planned, "notes", statement),
+            Some(&expected)
+        );
     }
     let outputs = outputs(&db);
     for needle in [r#"FROM "public"."notes""#, "'request_gate:notes'"] {
