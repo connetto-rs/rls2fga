@@ -346,7 +346,7 @@ fn guarded_read(expr: &Expr) -> Option<(&Expr, &Expr)> {
         return None;
     };
     let [CaseWhen {
-        condition: Expr::IsNotNull(tested),
+        condition: Expr::IsNotNull { expr: tested, .. },
         result,
     }] = conditions.as_slice()
     else {

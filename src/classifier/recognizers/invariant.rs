@@ -333,8 +333,8 @@ fn answer_depends_on_the_asker(
                 Expr::CompoundIdentifier(_)
                 | Expr::UnaryOp { .. }
                 | Expr::BinaryOp { .. }
-                | Expr::IsNull(_)
-                | Expr::IsNotNull(_)
+                | Expr::IsNull { .. }
+                | Expr::IsNotNull { .. }
                 | Expr::IsTrue(_)
                 | Expr::IsNotTrue(_)
                 | Expr::IsFalse(_)

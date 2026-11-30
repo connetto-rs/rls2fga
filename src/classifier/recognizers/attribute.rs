@@ -488,8 +488,8 @@ pub fn attribute_literal_predicate(expr: &Expr) -> Option<AttributePredicate> {
         return literal_list_predicate(column, list, as_text, &array_literal_targets(expr)?);
     }
     let null_test = match expr {
-        Expr::IsNull(operand) => Some((operand, AttributeTest::IsNull)),
-        Expr::IsNotNull(operand) => Some((operand, AttributeTest::IsNotNull)),
+        Expr::IsNull { expr: operand, .. } => Some((operand, AttributeTest::IsNull)),
+        Expr::IsNotNull { expr: operand, .. } => Some((operand, AttributeTest::IsNotNull)),
         _ => None,
     };
     if let Some((operand, test)) = null_test {
@@ -731,8 +731,8 @@ pub(crate) fn conjunct_reads_only_the_row(
             !zoned_literal_value_uses_session(&typed.data_type, &typed.value.value)
         }
         Expr::UnaryOp { expr: inner, .. }
-        | Expr::IsNull(inner)
-        | Expr::IsNotNull(inner)
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::IsNotNull { expr: inner, .. }
         | Expr::IsTrue(inner)
         | Expr::IsNotTrue(inner)
         | Expr::IsFalse(inner)
@@ -1495,7 +1495,7 @@ fn has_explicit_utc_offset(value: &str) -> bool {
 
 fn residual_guard(expr: &Expr) -> Option<ResidualGuard> {
     let inner = unparenthesize(expr);
-    if let Expr::IsNotNull(operand) = inner {
+    if let Expr::IsNotNull { expr: operand, .. } = inner {
         return extract_column_name(operand).map(ResidualGuard::NotNull);
     }
     if let Some(column) = extract_column_name(inner) {
@@ -1792,7 +1792,7 @@ pub fn is_attribute_check(expr: &Expr) -> Option<ColumnName> {
         }
     }
     // `col IS NULL` / `col IS NOT NULL`
-    if let Expr::IsNull(col_expr) | Expr::IsNotNull(col_expr) = expr {
+    if let Expr::IsNull { expr: col_expr, .. } | Expr::IsNotNull { expr: col_expr, .. } = expr {
         if let Some(col) = extract_column_name(col_expr) {
             return Some(col);
         }
