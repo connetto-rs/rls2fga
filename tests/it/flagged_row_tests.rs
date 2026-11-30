@@ -152,15 +152,15 @@ fn a_permissive_negated_flag_alone_grants_every_row_but_the_flagged_ones() {
 
 #[test]
 fn the_flag_gate_loads_the_rows_its_columns_flag() {
-    let outputs = translator(ConfidenceLevel::B, &[])
-        .translate(&db_of(&format!(
-            "{OBJECTS}
+    let outputs = db_of(&format!(
+        "{OBJECTS}
              CREATE POLICY archived ON objects AS RESTRICTIVE FOR SELECT
                USING (NOT authz.is_archived(id));"
-        )))
-        .expect("the schema should plan")
-        .outputs()
-        .expect("every clause should translate");
+    ))
+    .translate(&translator(ConfidenceLevel::B, &[]))
+    .expect("the schema should plan")
+    .outputs()
+    .expect("every clause should translate");
     let gate = outputs
         .tuple_queries()
         .iter()
@@ -235,8 +235,8 @@ fn a_flag_on_rows_no_key_names_grants_none() {
             "CREATE TABLE grants (id TEXT,",
         )
     );
-    let dsl = translator(ConfidenceLevel::B, &[])
-        .translate(&db_of(&sql))
+    let dsl = db_of(&sql)
+        .translate(&translator(ConfidenceLevel::B, &[]))
         .expect("the schema should plan")
         .outputs_accepting_gaps()
         .model()
@@ -252,15 +252,15 @@ fn a_flag_on_rows_no_key_names_grants_none() {
 /// child and never the reverse.
 #[test]
 fn the_edge_links_load_each_edge_row_from_child_to_parent() {
-    let outputs = translator(ConfidenceLevel::B, &[])
-        .translate(&db_of(&format!(
-            "{RESOURCES}
+    let outputs = db_of(&format!(
+        "{RESOURCES}
              CREATE POLICY resources_archived ON resources AS RESTRICTIVE FOR SELECT
                USING (NOT authz.is_archived(id));"
-        )))
-        .expect("the schema should plan")
-        .outputs()
-        .expect("every clause should translate");
+    ))
+    .translate(&translator(ConfidenceLevel::B, &[]))
+    .expect("the schema should plan")
+    .outputs()
+    .expect("every clause should translate");
     let link = outputs
         .tuple_queries()
         .iter()
@@ -828,8 +828,8 @@ fn a_negated_flag_inside_an_or_takes_away_the_flagged_rows_outside_the_other_arm
 #[test]
 fn the_report_names_the_flag_and_the_walk_depth() {
     let report_of = |schema: String| {
-        translator(ConfidenceLevel::B, &[])
-            .translate(&db_of(&schema))
+        db_of(&schema)
+            .translate(&translator(ConfidenceLevel::B, &[]))
             .expect("the schema should plan")
             .outputs()
             .expect("every clause should translate")
@@ -997,26 +997,28 @@ fn a_flag_over_confirmed_attribute_columns_grades_a() {
         if confirm {
             registry.register_attribute_column("objects", "archived");
         }
-        TranslatorBuilder::new(deployment([caller("app.user_id")]))
-            .with_registry(registry)
-            .build()
-            .classify(&db_of(&format!(
-                "{OBJECTS}{NEGATED_KEYED}
+        db_of(&format!(
+            "{OBJECTS}{NEGATED_KEYED}
                  CREATE POLICY archive_positive ON objects FOR SELECT
                    USING (authz.is_archived(id));"
-            )))
-            .into_iter()
-            .filter(|policy| policy.name() != "objects_owner")
-            .map(|policy| {
-                (
-                    policy.name().to_string(),
-                    policy
-                        .using_classification()
-                        .expect("USING classifies")
-                        .confidence,
-                )
-            })
-            .collect::<Vec<_>>()
+        ))
+        .classify(
+            &TranslatorBuilder::new(deployment([caller("app.user_id")]))
+                .with_registry(registry)
+                .build(),
+        )
+        .into_iter()
+        .filter(|policy| policy.name() != "objects_owner")
+        .map(|policy| {
+            (
+                policy.name().to_string(),
+                policy
+                    .using_classification()
+                    .expect("USING classifies")
+                    .confidence,
+            )
+        })
+        .collect::<Vec<_>>()
     };
     let expected = |grade| {
         vec![

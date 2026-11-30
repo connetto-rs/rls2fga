@@ -61,8 +61,8 @@ pub(crate) fn principal_translator() -> Translator {
 }
 
 fn model(sql: &str) -> String {
-    principal_translator()
-        .translate(&db_of(sql))
+    db_of(sql)
+        .translate(&principal_translator())
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate")
@@ -102,8 +102,8 @@ fn a_grant_to_a_request_principal_reaches_the_caller_acting_for_it() {
 /// arm the same rows as users, each from its own query.
 #[test]
 fn each_arm_loads_its_principal_type() {
-    let outputs = principal_translator()
-        .translate(&db_of(&principal_blocks(CALLER_OR_INSTALLATION)))
+    let outputs = db_of(&principal_blocks(CALLER_OR_INSTALLATION))
+        .translate(&principal_translator())
         .expect("the schema should plan")
         .outputs_accepting_gaps();
     let queries: Vec<&str> = outputs
@@ -129,8 +129,8 @@ fn each_arm_loads_its_principal_type() {
 /// by the parameter its identity travels under.
 #[test]
 fn the_translation_names_the_principals_a_check_states() {
-    let translation = principal_translator()
-        .translate(&db_of(&principal_blocks(CALLER_OR_INSTALLATION)))
+    let translation = db_of(&principal_blocks(CALLER_OR_INSTALLATION))
+        .translate(&principal_translator())
         .expect("the schema should plan");
     assert_eq!(
         translation.request_principals(),
@@ -153,8 +153,8 @@ fn the_translation_names_the_principals_a_check_states() {
 #[test]
 fn a_principal_reads_as_the_request_value_a_scalar_reads_as() {
     let read = |installation| {
-        absent_installation_translator(installation)
-            .translate(&db_of(ABSENT_INSTALLATION))
+        db_of(ABSENT_INSTALLATION)
+            .translate(&absent_installation_translator(installation))
             .expect("the schema should plan")
             .outputs()
             .expect("every clause should translate")
@@ -183,7 +183,7 @@ fn a_caller_gate_on_a_principal_arm_is_refused() {
     .with_min_confidence(ConfidenceLevel::B)
     .with_declared_helpers(BLOCK_HELPERS)
     .build();
-    let classified = translator.classify(&db_of(&sql));
+    let classified = db_of(&sql).classify(&translator);
     let shown = format!(
         "{:?}",
         classified
@@ -206,13 +206,15 @@ fn a_caller_gate_on_a_principal_arm_is_refused() {
 #[test]
 fn a_principal_type_claimed_twice_or_unspellable_is_refused() {
     let plan = |kind: &str, sql: &str| {
-        TranslatorBuilder::new(deployment([
-            caller("app.user_id"),
-            principal("app.installation_id", kind, DataType::Text),
-        ]))
-        .build()
-        .translate(&db_of(sql))
-        .err()
+        db_of(sql)
+            .translate(
+                &TranslatorBuilder::new(deployment([
+                    caller("app.user_id"),
+                    principal("app.installation_id", kind, DataType::Text),
+                ]))
+                .build(),
+            )
+            .err()
     };
     let schema = principal_blocks(CALLER_OR_INSTALLATION);
     assert!(

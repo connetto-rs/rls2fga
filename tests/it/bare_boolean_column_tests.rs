@@ -22,8 +22,8 @@ fn schema_guarded_by(clause: &str) -> String {
 /// The outputs for `t0` guarded by `clause`, or the notes refusing it, below `B` as a
 /// deployment refuses.
 fn translated(clause: &str) -> Result<Outputs, DivergentTranslation> {
-    translator(ConfidenceLevel::B)
-        .translate(&db_of(&schema_guarded_by(clause)))
+    db_of(&schema_guarded_by(clause))
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs()
 }
@@ -98,7 +98,7 @@ fn a_bare_domain_over_boolean_column_translates_as_its_comparison() {
 fn a_bare_text_column_stays_unclassified() {
     for clause in ["team", "NOT team"] {
         let classified =
-            translator(ConfidenceLevel::B).classify(&db_of(&schema_guarded_by(clause)));
+            db_of(&schema_guarded_by(clause)).classify(&translator(ConfidenceLevel::B));
         let using = classified[0]
             .using_classification()
             .expect("the policy carries a USING clause");

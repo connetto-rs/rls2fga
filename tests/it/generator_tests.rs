@@ -1,88 +1,16 @@
 use rls2fga::classifier::function_registry::FunctionRegistry;
 use rls2fga::classifier::patterns::{ConstantBool, PatternClass};
-use rls2fga::classifier::policy_classifier;
 use rls2fga::generator::tuple_generator;
 use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::{ActionAnswer, ActionStatement};
 
 use crate::support;
-use crate::support::catalog::CatalogCase;
+use crate::support::catalog::Schema;
 
-const ROLE_PRIVILEGES: [(&str, &str, bool); 13] = [
-    ("MEMBER", "", true),
-    ("USAGE", "", true),
-    ("SET", "", true),
-    ("MEMBER WITH ADMIN OPTION", "", false),
-    ("MEMBER WITH ADMIN OPTION", " WITH ADMIN OPTION", true),
-    ("USAGE WITH ADMIN OPTION", " WITH ADMIN OPTION", true),
-    ("SET WITH ADMIN OPTION", " WITH ADMIN OPTION", true),
-    ("MEMBER", " WITH INHERIT FALSE", true),
-    ("USAGE", " WITH INHERIT FALSE", false),
-    ("SET", " WITH SET FALSE", false),
-    ("usage", "", true),
-    (" MEMBER ", "", true),
-    ("member with admin option", " WITH ADMIN OPTION", true),
-];
-const UNKNOWN_PRIVILEGES: [&str; 3] = ["'MEMBER WITH GRANT OPTION'", "'nonsense'", "some_column"];
-
-fn generation_case(name: &str, schema: &str) -> CatalogCase {
-    CatalogCase {
-        name: format!("generator/{name}"),
-        schema: format!("{}{schema}", support::deployment::ROLES),
-        translator: support::deployment::translator_builder()
-            .with_min_confidence(ConfidenceLevel::B)
-            .build(),
-        session_time_zone: None,
-    }
-}
-
-fn membership_privilege_case(privilege: &str, grant_options: &str) -> CatalogCase {
-    generation_case(
-        &format!("privilege/{privilege}/{grant_options}"),
-        &format!(
-            r"
-CREATE ROLE editor NOLOGIN;
-GRANT editor TO app_user{grant_options};
-CREATE TABLE docs (id TEXT PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_select ON docs FOR SELECT
-    USING (pg_has_role(current_user, 'editor', '{privilege}'));
-"
-        ),
-    )
-}
-
-fn unknown_privilege_case(privilege: &str) -> CatalogCase {
-    generation_case(
-        &format!("unknown_privilege/{privilege}"),
-        &format!(
-            r"
-CREATE TABLE docs (id TEXT PRIMARY KEY, some_column TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_select ON docs FOR SELECT
-    USING (pg_has_role(current_user, 'editor', {privilege}));
-"
-        ),
-    )
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    let mut cases = vec![
-        schema_collision_tables_get_disambiguated_type_names_case(),
-        role_membership_case(),
-        missing_role_case(),
-        two_privileges_case(),
-    ];
-    cases.extend(
-        ROLE_PRIVILEGES
-            .into_iter()
-            .map(|(privilege, grant_options, _)| {
-                membership_privilege_case(privilege, grant_options)
-            }),
-    );
-    cases.extend(UNKNOWN_PRIVILEGES.into_iter().map(unknown_privilege_case));
-    cases
+fn generation_translator() -> rls2fga::translator::Translator {
+    support::deployment::translator_builder()
+        .with_min_confidence(ConfidenceLevel::B)
+        .build()
 }
 
 fn fixture_model_and_tuples(
@@ -91,8 +19,8 @@ fn fixture_model_and_tuples(
     confidence: ConfidenceLevel,
 ) {
     let db = support::parse_fixture_db(fixture);
-    let (classified, registry) = policy_classifier::classify_policies_with_effective_registry(
-        &db,
+    let (classified, db, registry) = support::classify_schema(
+        db,
         registry,
         &support::deployment::fixture_deployment(fixture),
     );
@@ -111,14 +39,27 @@ fn schema_collision_tables_get_disambiguated_type_names() {
     // Two schema-qualified tables that canonicalize to the same base name must receive
     // distinct OpenFGA type names.  The generator should append a stable hex suffix to
     // the colliding entry and emit a TranslationNote describing the collision.
-    let case = schema_collision_tables_get_disambiguated_type_names_case();
-    let db = case.source().expect("schema parses");
+    let db = Schema::parse(&format!(
+        "{}{}",
+        support::deployment::ROLES,
+        r"
+CREATE SCHEMA app;
+CREATE SCHEMA auth;
+CREATE TABLE app.users (id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE app.users ENABLE ROW LEVEL SECURITY;
+CREATE POLICY app_users_select ON app.users FOR SELECT
+    USING (owner_id = current_setting('app.user_id', true));
+
+CREATE TABLE auth.users (id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE auth.users ENABLE ROW LEVEL SECURITY;
+CREATE POLICY auth_users_select ON auth.users FOR SELECT
+    USING (owner_id = current_setting('app.user_id', true));
+"
+    ))
+    .expect("schema parses");
     let registry = FunctionRegistry::new();
-    let (classified, registry) = policy_classifier::classify_policies_with_effective_registry(
-        &db,
-        &registry,
-        &support::deployment::caller_deployment(),
-    );
+    let (classified, db, registry) =
+        support::classify_schema(db, &registry, &support::deployment::caller_deployment());
     let model = support::plan_at(classified.clone(), &db, &registry, ConfidenceLevel::B);
 
     // Both tables must have a type in the DSL. They should NOT be merged.
@@ -174,23 +115,20 @@ fn constant_fixtures_answer_their_reads_locally() {
 // ── Gap 1: the role gate, a constant for `pg_has_role` and a walked scope for
 // the role accessor ────────────────────────────────────────────────────────────
 
-fn role_membership_case() -> CatalogCase {
-    let sql = r"
+#[test]
+fn pg_has_role_is_the_constant_the_memberships_decide() {
+    let db = support::deployment::db(
+        r"
 CREATE ROLE editor NOLOGIN;
 GRANT editor TO app_user;
 CREATE TABLE docs (id UUID PRIMARY KEY, title TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_select ON docs FOR SELECT
     USING (pg_has_role(current_user, 'editor', 'MEMBER'));
-";
-    generation_case("role_membership", sql)
-}
-
-#[test]
-fn pg_has_role_is_the_constant_the_memberships_decide() {
-    let case = role_membership_case();
-    let db = case.source().expect("schema parses");
-    let (classified, registry) = case.translator.classify_with_effective_registry(&db);
+",
+    );
+    let db = db.checked(&generation_translator());
+    let (classified, registry) = generation_translator().classify_with_effective_registry(&db);
     let pattern = &classified[0]
         .using_classification()
         .expect("USING classifies")
@@ -210,21 +148,18 @@ fn pg_has_role_is_the_constant_the_memberships_decide() {
     );
 }
 
-fn missing_role_case() -> CatalogCase {
-    let sql = r"
+#[test]
+fn a_pg_has_role_about_a_role_the_schema_never_creates_refuses() {
+    let db = support::deployment::db(
+        r"
 CREATE TABLE docs (id UUID PRIMARY KEY, title TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_select ON docs FOR SELECT
     USING (pg_has_role(current_user, 'editor', 'MEMBER'));
-";
-    generation_case("missing_role", sql)
-}
-
-#[test]
-fn a_pg_has_role_about_a_role_the_schema_never_creates_refuses() {
-    let case = missing_role_case();
-    let db = case.source().expect("schema parses");
-    let (classified, registry) = case.translator.classify_with_effective_registry(&db);
+",
+    );
+    let db = db.checked(&generation_translator());
+    let (classified, registry) = generation_translator().classify_with_effective_registry(&db);
     let pattern = &classified[0]
         .using_classification()
         .expect("USING classifies")
@@ -251,10 +186,34 @@ fn a_pg_has_role_about_a_role_the_schema_never_creates_refuses() {
 #[test]
 fn each_pg_has_role_privilege_answers_from_its_own_membership() {
     let mut complaints = Vec::new();
-    for (privilege, grant_options, expected) in ROLE_PRIVILEGES {
-        let case = membership_privilege_case(privilege, grant_options);
-        let database = case.source().expect("schema parses");
-        let classified = case.translator.classify(&database);
+    for (privilege, grant_options, expected) in [
+        ("MEMBER", "", true),
+        ("USAGE", "", true),
+        ("SET", "", true),
+        ("MEMBER WITH ADMIN OPTION", "", false),
+        ("MEMBER WITH ADMIN OPTION", " WITH ADMIN OPTION", true),
+        ("USAGE WITH ADMIN OPTION", " WITH ADMIN OPTION", true),
+        ("SET WITH ADMIN OPTION", " WITH ADMIN OPTION", true),
+        ("MEMBER", " WITH INHERIT FALSE", true),
+        ("USAGE", " WITH INHERIT FALSE", false),
+        ("SET", " WITH SET FALSE", false),
+        ("usage", "", true),
+        (" MEMBER ", "", true),
+        ("member with admin option", " WITH ADMIN OPTION", true),
+    ] {
+        let database = {
+            support::deployment::db(&format!(
+                r"
+CREATE ROLE editor NOLOGIN;
+GRANT editor TO app_user{grant_options};
+CREATE TABLE docs (id TEXT PRIMARY KEY);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_select ON docs FOR SELECT
+    USING (pg_has_role(current_user, 'editor', '{privilege}'));
+"
+            ))
+        };
+        let classified = database.classify(&generation_translator());
         let pattern = &classified[0]
             .using_classification()
             .expect("USING classifies")
@@ -277,8 +236,10 @@ fn each_pg_has_role_privilege_answers_from_its_own_membership() {
     assert!(complaints.is_empty(), "{}", complaints.join("\n"));
 }
 
-fn two_privileges_case() -> CatalogCase {
-    let sql = r"
+#[test]
+fn two_privileges_of_one_role_each_decide_their_own_constant() {
+    let database = support::deployment::db(
+        r"
 CREATE ROLE editor NOLOGIN;
 GRANT editor TO app_user;
 CREATE TABLE docs (id TEXT PRIMARY KEY);
@@ -287,17 +248,10 @@ CREATE POLICY docs_read ON docs FOR SELECT
     USING (pg_has_role(current_user, 'editor', 'MEMBER'));
 CREATE POLICY docs_admin ON docs FOR DELETE
     USING (pg_has_role(current_user, 'editor', 'MEMBER WITH ADMIN OPTION'));
-";
-    generation_case("two_privileges", sql)
-}
-
-#[test]
-fn two_privileges_of_one_role_each_decide_their_own_constant() {
-    let case = two_privileges_case();
-    let database = case.source().expect("schema parses");
-    let dsl = case
-        .translator
-        .translate(&database)
+",
+    );
+    let dsl = database
+        .translate(&generation_translator())
         .expect("translation plans")
         .outputs_accepting_gaps()
         .model();
@@ -319,12 +273,19 @@ fn two_privileges_of_one_role_each_decide_their_own_constant() {
 /// literal cannot be known at all.
 #[test]
 fn a_pg_has_role_privilege_the_crate_cannot_read_falls_closed() {
-    for privilege in UNKNOWN_PRIVILEGES {
-        let case = unknown_privilege_case(privilege);
-        let database = case.source().expect("schema parses");
-        let dsl = case
-            .translator
-            .translate(&database)
+    for privilege in ["'MEMBER WITH GRANT OPTION'", "'nonsense'", "some_column"] {
+        let database = {
+            support::deployment::db(&format!(
+                r"
+CREATE TABLE docs (id TEXT PRIMARY KEY, some_column TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_select ON docs FOR SELECT
+    USING (pg_has_role(current_user, 'editor', {privilege}));
+"
+            ))
+        };
+        let dsl = database
+            .translate(&generation_translator())
             .expect("translation plans")
             .outputs_accepting_gaps()
             .model();
@@ -371,8 +332,8 @@ fn generate_shared_policy_name_model_and_tuples() {
 fn generate_shared_owner_grants_model_and_tuples() {
     let db = support::parse_fixture_db("shared_owner_grants");
     let registry = support::load_fixture_registry("shared_owner_grants");
-    let (classified, registry) = policy_classifier::classify_policies_with_effective_registry(
-        &db,
+    let (classified, db, registry) = support::classify_schema(
+        db,
         &registry,
         &support::deployment::fixture_deployment("shared_owner_grants"),
     );
@@ -422,8 +383,8 @@ fn generate_shared_owner_grants_model_and_tuples() {
 fn generate_two_owner_columns_model_and_tuples() {
     let db = support::parse_fixture_db("two_owner_columns");
     let registry = support::load_fixture_registry("two_owner_columns");
-    let (classified, registry) = policy_classifier::classify_policies_with_effective_registry(
-        &db,
+    let (classified, db, registry) = support::classify_schema(
+        db,
         &registry,
         &support::deployment::fixture_deployment("two_owner_columns"),
     );
@@ -465,8 +426,8 @@ fn generate_two_owner_columns_model_and_tuples() {
 #[test]
 fn generate_two_role_functions_keeps_their_ladders_apart() {
     let (db, registry) = support::load_fixture_db_and_registry("two_role_functions");
-    let (classified, registry) = policy_classifier::classify_policies_with_effective_registry(
-        &db,
+    let (classified, db, registry) = support::classify_schema(
+        db,
         &registry,
         &support::deployment::fixture_deployment("two_role_functions"),
     );
@@ -526,31 +487,4 @@ fn generate_connetto_capability_model_and_tuples() {
         &support::try_load_fixture_registry("connetto_capability"),
         ConfidenceLevel::B,
     );
-}
-
-fn schema_collision_tables_get_disambiguated_type_names_case() -> CatalogCase {
-    CatalogCase {
-        name: "generator_tests/schema_collision_tables_get_disambiguated_type_names".into(),
-        schema: format!(
-            "{}{}",
-            support::deployment::ROLES,
-            r"
-CREATE SCHEMA app;
-CREATE SCHEMA auth;
-CREATE TABLE app.users (id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE app.users ENABLE ROW LEVEL SECURITY;
-CREATE POLICY app_users_select ON app.users FOR SELECT
-    USING (owner_id = current_setting('app.user_id', true));
-
-CREATE TABLE auth.users (id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE auth.users ENABLE ROW LEVEL SECURITY;
-CREATE POLICY auth_users_select ON auth.users FOR SELECT
-    USING (owner_id = current_setting('app.user_id', true));
-"
-        ),
-        translator: support::deployment::translator_builder()
-            .with_min_confidence(ConfidenceLevel::B)
-            .build(),
-        session_time_zone: None,
-    }
 }

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use diesel::{connection::SimpleConnection, Connection, PgConnection, RunQueryDsl};
 use pg_diesel::{database::PgDieselDatabaseBuilder, PgDieselDatabase};
+use rls2fga::classifier::patterns::ClassifiedPolicy;
 use rls2fga::generator::tuple_generator::TupleQuery;
 use rls2fga::parser::sql_parser::{
     parse_schema, parse_schema_in_time_zone, AccessResolution, ParseOptions, ParserDB, SchemaError,
@@ -27,32 +28,14 @@ const SERVERS: &str = "RLS2FGA_LIVE_CATALOG";
 /// How long a schema waits for a free server before its test fails.
 const ACQUIRE_BOUND: Duration = Duration::from_mins(15);
 
-pub(crate) struct CatalogCase {
-    pub(crate) name: String,
-    pub(crate) schema: String,
-    pub(crate) translator: Translator,
-    pub(crate) session_time_zone: Option<String>,
-}
-
-impl CatalogCase {
-    pub(crate) fn source(&self) -> Result<ParserDB, SchemaError> {
-        self.schema().map(|schema| schema.db)
-    }
-
-    /// The case's schema, parsed in its creation time zone where it names one.
-    pub(crate) fn schema(&self) -> Result<Schema, SchemaError> {
-        match &self.session_time_zone {
-            Some(time_zone) => Schema::parse_in_time_zone(&self.schema, time_zone),
-            None => Schema::parse(&self.schema),
-        }
-    }
-}
-
 /// A parsed schema kept with the text it was parsed from, so its translation can be
 /// checked against the catalog PostgreSQL builds from the same text.
 pub(crate) struct Schema {
     sql: String,
     time_zone: Option<String>,
+    /// Why PostgreSQL refuses `sql`, for a schema whose translation is read from the parsed
+    /// database alone.
+    parser_only: Option<&'static str>,
     db: ParserDB,
 }
 
@@ -63,6 +46,7 @@ impl Schema {
             db: parse_schema(sql)?,
             sql: sql.to_owned(),
             time_zone: None,
+            parser_only: None,
         })
     }
 
@@ -72,15 +56,63 @@ impl Schema {
             db: parse_schema_in_time_zone(sql, time_zone)?,
             sql: sql.to_owned(),
             time_zone: Some(time_zone.to_owned()),
+            parser_only: None,
         })
+    }
+
+    /// The schema marked as one PostgreSQL refuses for `reason`, so no server ever sees it.
+    pub(crate) fn parser_only(self, reason: &'static str) -> Self {
+        Self {
+            parser_only: Some(reason),
+            ..self
+        }
+    }
+
+    /// The parsed database, for inspecting its tables, columns and constraints.
+    pub(crate) fn db(&self) -> &ParserDB {
+        &self.db
     }
 
     /// Translate the schema, after checking `translator` reads it as it reads the catalog
     /// PostgreSQL builds from it.
     pub(crate) fn translate(&self, translator: &Translator) -> Result<Translation, PlanningError> {
-        check_against_live_catalog(self, translator);
+        self.check(translator);
         translator.translate(&self.db)
     }
+
+    /// Classify the schema's policies, after the check [`Self::translate`] runs.
+    pub(crate) fn classify(&self, translator: &Translator) -> Vec<ClassifiedPolicy> {
+        self.check(translator);
+        translator.classify(&self.db)
+    }
+
+    /// Run the check [`Self::translate`] runs, then hand back the parsed database for a test
+    /// that changes it in memory.
+    pub(crate) fn checked(self, translator: &Translator) -> ParserDB {
+        self.check(translator);
+        self.db
+    }
+
+    fn check(&self, translator: &Translator) {
+        if self.parser_only.is_none() {
+            check_against_live_catalog(self, translator);
+        }
+    }
+}
+
+/// The error the parser gives `sql`, a schema it must refuse. Where servers are named,
+/// PostgreSQL must refuse it too.
+pub(crate) fn rejected(sql: &str) -> SchemaError {
+    let Err(error) = parse_schema(sql) else {
+        panic!("the parser accepts a schema it must refuse\n{sql}");
+    };
+    if let Some(pool) = Pool::from_environment() {
+        let outcome = memoized(("rejected", sql), || pool.run(|server| server.refuses(sql)));
+        if let Err(failure) = outcome {
+            panic!("{failure}\n{error:#?}\n{sql}");
+        }
+    }
+    error
 }
 
 /// Parse `schema` in the context the test containers create it in, as their bootstrap
@@ -116,7 +148,9 @@ diesel::define_sql_function! {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ComparisonError {
-    #[error("PostgreSQL refused the schema or catalog query")]
+    #[error("PostgreSQL refuses DDL the parser accepts, so the test needs a valid counterpart or Schema::parser_only with the reason")]
+    Refused(diesel::result::Error),
+    #[error("PostgreSQL refused the catalog query")]
     Database(#[from] diesel::result::Error),
     #[error("ParserDB refused the schema")]
     Parse(#[from] SchemaError),
@@ -271,24 +305,36 @@ pub(crate) fn compare_catalog_outputs(
 /// PostgreSQL builds from it. Does nothing while no server is named, and checks each
 /// schema and translator pair once per process.
 fn check_against_live_catalog(schema: &Schema, translator: &Translator) {
-    static OUTCOMES: Mutex<BTreeMap<u64, Result<(), String>>> = Mutex::new(BTreeMap::new());
     let Some(pool) = Pool::from_environment() else {
         return;
     };
-    let mut hasher = DefaultHasher::new();
-    (&schema.sql, &schema.time_zone, format!("{translator:?}")).hash(&mut hasher);
-    let key = hasher.finish();
-    let known = locked(&OUTCOMES).get(&key).cloned();
-    let outcome = known.unwrap_or_else(|| {
-        let outcome = pool
-            .run(|server| server.compare(schema, translator))
-            .map_err(|error| format!("live catalog differential\n{error:#?}"));
-        locked(&OUTCOMES).insert(key, outcome.clone());
-        outcome
+    let key = (
+        "translated",
+        &schema.sql,
+        &schema.time_zone,
+        format!("{translator:?}"),
+    );
+    let outcome = memoized(key, || {
+        pool.run(|server| server.compare(schema, translator))
+            .map_err(|error| format!("live catalog differential\n{error}\n{error:#?}"))
     });
     if let Err(failure) = outcome {
         panic!("{failure}");
     }
+}
+
+/// The outcome `check` gives for `key`, computed once per process.
+fn memoized(key: impl Hash, check: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    static OUTCOMES: Mutex<BTreeMap<u64, Result<(), String>>> = Mutex::new(BTreeMap::new());
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    let key = hasher.finish();
+    let known = locked(&OUTCOMES).get(&key).cloned();
+    known.unwrap_or_else(|| {
+        let outcome = check();
+        locked(&OUTCOMES).insert(key, outcome.clone());
+        outcome
+    })
 }
 
 /// `mutex` locked, whether or not a test panicked while holding it.
@@ -335,11 +381,11 @@ impl Server {
 
     /// Create `schema` on the server and compare the two translations `translator` gives.
     fn compare(&mut self, schema: &Schema, translator: &Translator) -> Result<(), ComparisonError> {
+        self.begin(schema.time_zone.as_deref())?;
         let time_zone = schema.time_zone.as_deref().unwrap_or("UTC");
-        self.connection.batch_execute("BEGIN")?;
-        diesel::select(set_config("TimeZone", time_zone, true))
-            .get_result::<String>(&mut self.connection)?;
-        self.connection.batch_execute(&schema.sql)?;
+        self.connection
+            .batch_execute(&schema.sql)
+            .map_err(ComparisonError::Refused)?;
         let source = parse_as_creator(&schema.sql, &self.creator, time_zone)?;
         let live = load_catalog(&mut self.connection, &self.database)?;
         match (translator.translate(&source), translator.translate(&live)) {
@@ -352,6 +398,23 @@ impl Server {
                 "planning\nDDL {source:#?}\nlive {live:#?}"
             ))),
         }
+    }
+
+    /// `Ok` where PostgreSQL refuses `sql`, which the next [`Self::reset`] rolls back.
+    fn refuses(&mut self, sql: &str) -> Result<(), String> {
+        self.begin(None).map_err(|error| error.to_string())?;
+        match self.connection.batch_execute(sql) {
+            Err(_) => Ok(()),
+            Ok(()) => Err("PostgreSQL accepts DDL the parser refuses".to_owned()),
+        }
+    }
+
+    /// Open the transaction a schema runs in, in `time_zone` or else in UTC.
+    fn begin(&mut self, time_zone: Option<&str>) -> Result<(), diesel::result::Error> {
+        self.connection.batch_execute("BEGIN")?;
+        diesel::select(set_config("TimeZone", time_zone.unwrap_or("UTC"), true))
+            .get_result::<String>(&mut self.connection)
+            .map(drop)
     }
 
     /// Roll back what the last schema created, reconnecting once where that fails.

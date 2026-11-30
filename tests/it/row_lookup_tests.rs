@@ -12,7 +12,7 @@ use rls2fga::translator::{Translator, TranslatorBuilder};
 use rls2fga::types::{ColumnName, ConfidenceLevel};
 use sqlparser::ast::DataType;
 
-use crate::support::catalog::CatalogCase;
+use crate::support::catalog::Schema;
 use crate::support::deployment::{typed_caller, typed_scalar, ROLES};
 use crate::support::objects_insert_check;
 
@@ -173,177 +173,18 @@ fn variant_schema(variant: &str) -> String {
     }
 }
 
-fn accessor_checks() -> [&'static str; 3] {
-    [
-        "namespace_id = (SELECT authz.caller_namespace())",
-        "namespace_id = authz.caller_namespace()",
-        "(SELECT authz.caller_namespace()) = namespace_id",
-    ]
-}
-
-fn absence_checks() -> [(&'static str, bool); 3] {
-    [
-        ("(SELECT authz.caller_id()) IS NULL", false),
-        (
-            "NULLIF(current_setting('app.user_id', true), '') IS NULL",
-            false,
-        ),
-        ("(SELECT authz.caller_id()) IS NOT NULL", true),
-    ]
-}
-
-fn unpinned_arms() -> [(String, &'static str); 2] {
-    [
-        (
-            "(SELECT authz.caller_id()) IS NOT NULL AND n.user_id = (SELECT authz.caller_id())"
-                .to_string(),
-            "pins no unique key",
-        ),
-        (
-            format!(
-                "({USER_ARM}) OR ((n.installation_namespace_id, n.installation_id) = \
-                 (NULLIF(current_setting('app.installation_namespace_id', true), '')::uuid, \
-                  NULLIF(current_setting('app.installation_id', true), '')::uuid))"
-            ),
-            "can both hold",
-        ),
-    ]
-}
-
-fn same_row_filters() -> [&'static str; 4] {
-    [
-        "id = user_id",
-        "namespaces.id = namespaces.user_id",
-        "namespaces.id = public.namespaces.user_id",
-        "id = (namespaces).user_id",
-    ]
-}
-
-fn non_single_column_lookups() -> [String; 4] {
-    [
-        format!("SELECT n.id FROM public.namespaces n, public.objects o WHERE {USER_ARM}"),
-        format!("SELECT n.id FROM public.namespaces n JOIN public.objects o ON o.namespace_id = n.id WHERE {USER_ARM}"),
-        format!("SELECT n.id FROM public.namespaces n (user_id, id, user_namespace_id) WHERE {USER_ARM}"),
-        format!("SELECT n.id, n.user_id FROM public.namespaces n WHERE {USER_ARM}"),
-    ]
-}
-
-fn shaped_lookups() -> [(String, &'static str); 2] {
-    [
-        (format!("{} LIMIT 1", namespace_lookup(USER_ARM)), "LIMIT"),
-        (
-            format!("{} GROUP BY n.id", namespace_lookup(USER_ARM)),
-            "GROUP BY",
-        ),
-    ]
-}
-
-fn non_lookup_bodies() -> [String; 2] {
-    [
-        format!(
-            "{} INTERSECT {}",
-            namespace_lookup(USER_ARM),
-            namespace_lookup(INSTALLATION_ARM)
-        ),
-        format!("SELECT 1; {}", namespace_lookup(USER_ARM)),
-    ]
-}
-
-fn unreadable_check_schema(declaration: &str) -> String {
-    schema("SELECT NULL::uuid", "authz.allowed()").replace(
-        "ALTER TABLE objects ENABLE ROW LEVEL SECURITY;",
-        &format!("{declaration}\nALTER TABLE objects ENABLE ROW LEVEL SECURITY;"),
-    )
-}
-
-const ATOMIC_CHECK: &str = "CREATE FUNCTION authz.allowed() RETURNS BOOLEAN LANGUAGE sql STABLE \
-    BEGIN ATOMIC SELECT true; END;";
-
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    let mut schemas = Vec::new();
-    for check in accessor_checks() {
-        schemas.push(schema(&namespace_lookup(&both_arms()), check));
-    }
-    let lookup = namespace_lookup(&both_arms());
-    for check in [
-        format!("namespace_id IN ({lookup})"),
-        format!("namespace_id = ({lookup})"),
-        format!("({lookup}) = namespace_id"),
-    ] {
-        schemas.push(schema("SELECT NULL::uuid", &check));
-    }
-    for (check, _) in absence_checks() {
-        schemas.push(schema("SELECT NULL::uuid", check));
-    }
-    for (arms, _) in unpinned_arms() {
-        let lookup = namespace_lookup(&arms);
-        for check in [
-            accessor_checks()[0].to_string(),
-            format!("namespace_id = ({lookup})"),
-        ] {
-            schemas.push(schema(&lookup, &check));
-        }
-    }
-    for filter in same_row_filters() {
-        schemas.push(schema(
-            "SELECT NULL::uuid",
-            &format!("namespace_id = (SELECT id FROM public.namespaces WHERE {filter})"),
-        ));
-    }
-    for variant in [
-        "deferrable",
-        "inherited",
-        "renamed",
-        "return_type",
-        "strict_lookup",
-        "derived",
-        "strict_check",
-    ] {
-        schemas.push(variant_schema(variant));
-    }
-    // The two-column body cannot return the declared scalar UUID.
-    for lookup in non_single_column_lookups()
-        .into_iter()
-        .take(3)
-        .chain(shaped_lookups().into_iter().map(|(lookup, _)| lookup))
-        .chain(non_lookup_bodies())
-        .chain([
-            format!("WITH unused AS (SELECT 1) {}", namespace_lookup(USER_ARM)),
-            "SELECT n.id FROM public.namespaces n".to_string(),
-        ])
-    {
-        schemas.push(schema(&lookup, accessor_checks()[0]));
-    }
-    // A function without a language remains parser-only.
-    schemas.push(unreadable_check_schema(ATOMIC_CHECK));
-    let mut cases: Vec<_> = schemas
-        .into_iter()
-        .enumerate()
-        .map(|(index, sql)| CatalogCase {
-            name: format!("row_lookup/{index}"),
-            schema: format!("{ROLES}{sql}"),
-            translator: translator(settings(false)),
-            session_time_zone: None,
-        })
-        .collect();
-    cases.push(CatalogCase {
-        name: "row_lookup/always_set".into(),
-        schema: format!(
-            "{ROLES}{}",
-            schema("SELECT NULL::uuid", absence_checks()[0].0)
-        ),
-        translator: translator(settings(true)),
-        session_time_zone: None,
-    });
-    cases
-}
-
 /// The lookup selects the caller's namespace where the request carries a caller, and the
 /// installation's only where it carries none, each arm pinning one unique key, so the
 /// accessor returns the one namespace the insert may name.
 #[test]
 fn a_lookup_accessor_compared_with_a_column_inherits_from_the_selected_row() {
-    for check in accessor_checks() {
+    for check in {
+        [
+            "namespace_id = (SELECT authz.caller_namespace())",
+            "namespace_id = authz.caller_namespace()",
+            "(SELECT authz.caller_namespace()) = namespace_id",
+        ]
+    } {
         let classified = classified(&schema(&namespace_lookup(&both_arms()), check));
         assert_eq!(
             classified.confidence,
@@ -393,7 +234,16 @@ fn an_inline_lookup_reads_as_membership_in_the_rows_it_selects() {
 /// `IS NOT NULL` the request carrying one.
 #[test]
 fn a_caller_absence_test_reads_as_the_request_omitting_the_caller() {
-    for (check, negated) in absence_checks() {
+    for (check, negated) in {
+        [
+            ("(SELECT authz.caller_id()) IS NULL", false),
+            (
+                "NULLIF(current_setting('app.user_id', true), '') IS NULL",
+                false,
+            ),
+            ("(SELECT authz.caller_id()) IS NOT NULL", true),
+        ]
+    } {
         let classified = classified(&schema("SELECT NULL::uuid", check));
         assert_eq!(classified.confidence, ConfidenceLevel::A, "{check}");
         match &classified.pattern {
@@ -421,7 +271,23 @@ fn a_caller_absence_test_reads_as_the_request_omitting_the_caller() {
 /// returns or an error where a scalar subquery reads it, while membership grants both.
 #[test]
 fn a_lookup_that_may_select_several_rows_is_refused() {
-    for (arms, named) in unpinned_arms() {
+    for (arms, named) in {
+        [
+            (
+                "(SELECT authz.caller_id()) IS NOT NULL AND n.user_id = (SELECT authz.caller_id())"
+                    .to_string(),
+                "pins no unique key",
+            ),
+            (
+                format!(
+                    "({USER_ARM}) OR ((n.installation_namespace_id, n.installation_id) = \
+                 (NULLIF(current_setting('app.installation_namespace_id', true), '')::uuid, \
+                  NULLIF(current_setting('app.installation_id', true), '')::uuid))"
+                ),
+                "can both hold",
+            ),
+        ]
+    } {
         let lookup = namespace_lookup(&arms);
         for check in [
             "namespace_id = (SELECT authz.caller_namespace())".to_string(),
@@ -460,7 +326,14 @@ fn a_lookup_over_an_inherited_table_is_refused() {
 /// spelling names that column.
 #[test]
 fn a_key_compared_with_its_own_row_pins_no_row() {
-    for filter in same_row_filters() {
+    for filter in {
+        [
+            "id = user_id",
+            "namespaces.id = namespaces.user_id",
+            "namespaces.id = public.namespaces.user_id",
+            "id = (namespaces).user_id",
+        ]
+    } {
         let check = format!("namespace_id = (SELECT id FROM public.namespaces WHERE {filter})");
         let reason = refusal(&classified(&schema("SELECT NULL::uuid", &check))).to_string();
         assert!(reason.contains("pins no unique key"), "{filter}: {reason}");
@@ -497,7 +370,14 @@ fn accessor_refusal(lookup: &str) -> String {
 /// column of one table read under its own names is proven.
 #[test]
 fn a_lookup_reading_anything_but_one_column_of_one_table_is_not_proven() {
-    for lookup in non_single_column_lookups() {
+    for lookup in {
+        [
+        format!("SELECT n.id FROM public.namespaces n, public.objects o WHERE {USER_ARM}"),
+        format!("SELECT n.id FROM public.namespaces n JOIN public.objects o ON o.namespace_id = n.id WHERE {USER_ARM}"),
+        format!("SELECT n.id FROM public.namespaces n (user_id, id, user_namespace_id) WHERE {USER_ARM}"),
+        format!("SELECT n.id, n.user_id FROM public.namespaces n WHERE {USER_ARM}"),
+    ]
+    } {
         let reason = accessor_refusal(&lookup);
         assert!(
             reason.contains("selects no single column of one table"),
@@ -520,7 +400,15 @@ fn a_lookup_binding_names_in_with_is_refused() {
 /// selects, which a membership in them does not read.
 #[test]
 fn a_lookup_shaping_its_rows_is_refused() {
-    for (lookup, clause) in shaped_lookups() {
+    for (lookup, clause) in {
+        [
+            (format!("{} LIMIT 1", namespace_lookup(USER_ARM)), "LIMIT"),
+            (
+                format!("{} GROUP BY n.id", namespace_lookup(USER_ARM)),
+                "GROUP BY",
+            ),
+        ]
+    } {
         let reason = accessor_refusal(&lookup);
         assert!(reason.contains(&format!("through {clause}")), "{reason}");
     }
@@ -538,7 +426,16 @@ fn a_lookup_without_a_filter_is_refused() {
 /// read as a lookup.
 #[test]
 fn an_intersection_or_a_body_of_several_statements_is_no_lookup() {
-    for lookup in non_lookup_bodies() {
+    for lookup in {
+        [
+            format!(
+                "{} INTERSECT {}",
+                namespace_lookup(USER_ARM),
+                namespace_lookup(INSTALLATION_ARM)
+            ),
+            format!("SELECT 1; {}", namespace_lookup(USER_ARM)),
+        ]
+    } {
         let classified = classified(&schema(
             &lookup,
             "namespace_id = (SELECT authz.caller_namespace())",
@@ -573,15 +470,37 @@ fn an_inline_lookup_over_a_derived_table_is_not_read() {
 /// `LANGUAGE sql` expression, and names what keeps any other body unread.
 #[test]
 fn a_check_calling_a_body_it_cannot_read_names_why() {
+    fn unreadable_check_schema(declaration: &str) -> String {
+        schema("SELECT NULL::uuid", "authz.allowed()").replace(
+            "ALTER TABLE objects ENABLE ROW LEVEL SECURITY;",
+            &format!("{declaration}\nALTER TABLE objects ENABLE ROW LEVEL SECURITY;"),
+        )
+    }
+
     for (declaration, reason) in [
         (
             "CREATE FUNCTION authz.allowed() RETURNS BOOLEAN STABLE AS $$ SELECT true $$;",
             "declares no language",
         ),
-        (ATOMIC_CHECK, "has no readable body"),
+        (
+            "CREATE FUNCTION authz.allowed() RETURNS BOOLEAN LANGUAGE sql STABLE \
+    BEGIN ATOMIC SELECT true; END;",
+            "has no readable body",
+        ),
     ] {
         let schema = unreadable_check_schema(declaration);
-        let classified = classified(&schema);
+        let schema = Schema::parse(&format!("{ROLES}{schema}")).expect("schema parses");
+        let schema = if reason == "declares no language" {
+            schema.parser_only("A function without a language remains parser-only")
+        } else {
+            schema
+        };
+        let classified = schema
+            .classify(&translator(settings(false)))
+            .into_iter()
+            .find(|policy| policy.table_name() == "objects")
+            .and_then(|policy| policy.with_check_classification().cloned())
+            .expect("the insert check classifies");
         assert!(refusal(&classified).contains(reason), "{classified:?}");
     }
 }

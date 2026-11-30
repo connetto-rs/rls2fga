@@ -5,16 +5,14 @@
 //! counts whether or not the model translated it.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use rls2fga::parser::sql_parser::ParserDB;
 use rls2fga::translator::Translation;
 use rls2fga::types::{NoteSeverity, PolicyCommand, PolicyReads};
 
 use crate::support;
 
 fn translate(sql: &str) -> Translation {
-    let db: ParserDB = support::deployment::db(sql);
-    translator()
-        .translate(&db)
+    let db = support::deployment::db(sql);
+    db.translate(&translator())
         .expect("translation should plan")
 }
 
@@ -38,7 +36,11 @@ fn columns(entry: &PolicyReads) -> Vec<&str> {
 }
 
 /// The request's reproduction, a membership subquery in the shape share policies take.
-const MEMBERSHIP: &str = "
+
+#[test]
+fn a_membership_policy_reads_its_table_and_the_membership_table() {
+    let translation = translate(
+        "
 CREATE TABLE docs (id uuid PRIMARY KEY, owner_id uuid, title text);
 CREATE TABLE members (doc_id uuid, user_id uuid, role text);
 CREATE TABLE unrelated (id uuid PRIMARY KEY);
@@ -49,11 +51,8 @@ CREATE POLICY docs_member ON docs FOR SELECT TO public
     WHERE members.doc_id = docs.id
       AND members.user_id = current_setting('app.user_id')::uuid
   ));
-";
-
-#[test]
-fn a_membership_policy_reads_its_table_and_the_membership_table() {
-    let translation = translate(MEMBERSHIP);
+",
+    );
     let entry = entry(&translation, "docs_member");
     assert_eq!(entry.table.to_string(), "public.docs");
     assert_eq!(entry.command, PolicyCommand::Select);
@@ -67,7 +66,18 @@ fn a_membership_policy_reads_its_table_and_the_membership_table() {
 
 #[test]
 fn each_policy_on_one_table_reports_its_own_clauses() {
-    let translation = translate(OWN_CLAUSES);
+    let translation = translate(
+        "
+CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+CREATE TABLE members (doc_id INT, user_id TEXT);
+CREATE TABLE editors (doc_id INT, user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY readers ON docs FOR SELECT
+  USING (id IN (SELECT doc_id FROM members WHERE user_id = current_setting('app.user_id')));
+CREATE POLICY writers ON docs FOR INSERT
+  WITH CHECK (id IN (SELECT doc_id FROM editors WHERE user_id = current_setting('app.user_id')));
+",
+    );
     let readers = entry(&translation, "readers");
     assert_eq!(readers.command, PolicyCommand::Select);
     assert_eq!(reads(readers), ["public.docs", "public.members"]);
@@ -82,7 +92,18 @@ fn each_policy_on_one_table_reports_its_own_clauses() {
 
 #[test]
 fn reads_resolve_through_the_search_path_to_the_schema_that_holds_them() {
-    let translation = translate(SEARCH_PATH);
+    let translation = translate(
+        "
+CREATE SCHEMA app;
+SET search_path TO app, public;
+CREATE TABLE app.docs (id INT PRIMARY KEY);
+CREATE TABLE app.members (doc_id INT, user_id TEXT);
+CREATE TABLE public.members (doc_id INT, user_id TEXT);
+ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON docs
+  USING (id IN (SELECT doc_id FROM members WHERE user_id = current_setting('app.user_id')));
+",
+    );
     let entry = entry(&translation, "d");
     assert_eq!(entry.table.to_string(), "app.docs");
     assert_eq!(reads(entry), ["app.docs", "app.members"]);
@@ -91,7 +112,19 @@ fn reads_resolve_through_the_search_path_to_the_schema_that_holds_them() {
 /// A body the classifier never inlines still runs when the database evaluates the clause.
 #[test]
 fn a_plpgsql_body_the_clause_calls_counts_as_read() {
-    let translation = translate(PLPGSQL_BODY);
+    let translation = translate(
+        "
+CREATE TABLE docs (id INT PRIMARY KEY, owner_id INT);
+CREATE TABLE roles (user_id INT, lvl INT);
+CREATE FUNCTION lvl(u INT) RETURNS INT LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  RETURN (SELECT roles.lvl FROM roles WHERE roles.user_id = u);
+END
+$$;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON docs USING (lvl(owner_id) > 2);
+",
+    );
     let entry = entry(&translation, "d");
     assert_eq!(reads(entry), ["public.docs", "public.roles"]);
     assert!(entry.unresolved.is_empty(), "{:?}", entry.unresolved);
@@ -99,7 +132,16 @@ fn a_plpgsql_body_the_clause_calls_counts_as_read() {
 
 #[test]
 fn a_function_reached_through_another_counts_as_read() {
-    let translation = translate(NESTED_FUNCTION);
+    let translation = translate("
+CREATE TABLE docs (id TEXT PRIMARY KEY);
+CREATE TABLE members (doc_id TEXT, user_id TEXT);
+CREATE FUNCTION is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE
+  AS $$ SELECT EXISTS (SELECT 1 FROM members WHERE doc_id = d AND user_id = current_setting('app.user_id')) $$;
+CREATE FUNCTION can_read(d TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE
+  AS $$ SELECT is_member(d) $$;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON docs USING (can_read(id));
+");
     assert_eq!(
         reads(entry(&translation, "d")),
         ["public.docs", "public.members"]
@@ -132,7 +174,15 @@ CREATE POLICY d ON docs USING (allowed(owner_id));
 /// value is unknown still names every table it reads.
 #[test]
 fn a_clause_whose_literal_cannot_be_read_still_counts_what_it_reads() {
-    let translation = translate(UNKNOWN_LITERAL);
+    let translation = translate(
+        "
+CREATE TABLE docs (id uuid PRIMARY KEY, expires TIMESTAMPTZ);
+CREATE TABLE members (doc_id uuid, user_id uuid);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON docs USING (expires > '2026-01-01 09:00' AND EXISTS (
+  SELECT 1 FROM members WHERE members.doc_id = docs.id));
+",
+    );
     let entry = entry(&translation, "d");
     assert_eq!(reads(entry), ["public.docs", "public.members"]);
     assert!(entry.unresolved.is_empty(), "{:?}", entry.unresolved);
@@ -141,7 +191,15 @@ fn a_clause_whose_literal_cannot_be_read_still_counts_what_it_reads() {
 /// Confidence decides what the model enforces, never what the database reads.
 #[test]
 fn a_clause_the_translation_dropped_still_counts() {
-    let translation = translate(DROPPED_CLAUSE);
+    let translation = translate(
+        "
+CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+CREATE TABLE audit (doc_id INT, seen INT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON docs
+  USING ((SELECT sum(seen) FROM audit WHERE audit.doc_id = docs.id) * 7 % 3 = 1);
+",
+    );
     assert!(
         translation
             .notes()
@@ -157,7 +215,16 @@ fn a_clause_the_translation_dropped_still_counts() {
 
 #[test]
 fn a_view_the_clause_reads_counts_as_its_base_tables() {
-    let translation = translate(VIEW_READS);
+    let translation = translate(
+        "
+CREATE TABLE docs (id INT PRIMARY KEY);
+CREATE TABLE members (doc_id INT, user_id TEXT, active BOOLEAN);
+CREATE VIEW active_members AS SELECT doc_id, user_id FROM members WHERE active;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON docs
+  USING (id IN (SELECT doc_id FROM active_members WHERE user_id = current_setting('app.user_id')));
+",
+    );
     assert_eq!(
         reads(entry(&translation, "d")),
         ["public.docs", "public.members"]
@@ -168,7 +235,17 @@ fn a_view_the_clause_reads_counts_as_its_base_tables() {
 /// subquery reading a parent without `ONLY` reads its children.
 #[test]
 fn partitions_and_children_below_a_read_table_count_as_read() {
-    let translation = translate(PARTITIONS);
+    let translation = translate(
+        "
+CREATE TABLE events (id INT, tenant TEXT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
+CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+CREATE TABLE tenants (name TEXT, user_id TEXT);
+CREATE TABLE vip_tenants (tier INT) INHERITS (tenants);
+ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+CREATE POLICY e ON events
+  USING (tenant IN (SELECT name FROM tenants WHERE user_id = current_setting('app.user_id')));
+",
+    );
     assert_eq!(
         reads(entry(&translation, "e")),
         [
@@ -183,7 +260,17 @@ fn partitions_and_children_below_a_read_table_count_as_read() {
 /// A foreign partition holds no rows of its own, so no change stream carries it.
 #[test]
 fn a_foreign_partition_below_the_guarded_table_is_not_read() {
-    let translation = translate(FOREIGN_PARTITION);
+    let translation = translate(
+        "
+CREATE EXTENSION postgres_fdw;
+CREATE SERVER remote FOREIGN DATA WRAPPER postgres_fdw;
+CREATE TABLE events (id INT, tenant TEXT, region TEXT) PARTITION BY LIST (region);
+CREATE TABLE events_eu PARTITION OF events FOR VALUES IN ('eu');
+CREATE FOREIGN TABLE events_us PARTITION OF events FOR VALUES IN ('us') SERVER remote;
+ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+CREATE POLICY e ON events USING (tenant = current_setting('app.user_id'));
+",
+    );
     let entry = entry(&translation, "e");
     assert_eq!(reads(entry), ["public.events", "public.events_eu"]);
     assert!(entry.unresolved.is_empty(), "{:?}", entry.unresolved);
@@ -192,7 +279,16 @@ fn a_foreign_partition_below_the_guarded_table_is_not_read() {
 /// A child inheriting from two tables below the guarded one is one read.
 #[test]
 fn a_child_reached_through_two_parents_is_read_once() {
-    let translation = translate(DIAMOND_INHERITANCE);
+    let translation = translate(
+        "
+CREATE TABLE docs (id INT, owner TEXT);
+CREATE TABLE drafts (draft_note TEXT) INHERITS (docs);
+CREATE TABLE shared (share_note TEXT) INHERITS (docs);
+CREATE TABLE shared_drafts () INHERITS (drafts, shared);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON docs USING (owner = current_setting('app.user_id'));
+",
+    );
     assert_eq!(
         reads(entry(&translation, "d")),
         [
@@ -474,96 +570,6 @@ CREATE POLICY d ON orders USING (
     assert_eq!(columns(entry(&translation, "d")), ["id", "status"]);
 }
 
-const OWN_CLAUSES: &str = "
-CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
-CREATE TABLE members (doc_id INT, user_id TEXT);
-CREATE TABLE editors (doc_id INT, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY readers ON docs FOR SELECT
-  USING (id IN (SELECT doc_id FROM members WHERE user_id = current_setting('app.user_id')));
-CREATE POLICY writers ON docs FOR INSERT
-  WITH CHECK (id IN (SELECT doc_id FROM editors WHERE user_id = current_setting('app.user_id')));
-";
-
-const SEARCH_PATH: &str = "
-CREATE SCHEMA app;
-SET search_path TO app, public;
-CREATE TABLE app.docs (id INT PRIMARY KEY);
-CREATE TABLE app.members (doc_id INT, user_id TEXT);
-CREATE TABLE public.members (doc_id INT, user_id TEXT);
-ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY d ON docs
-  USING (id IN (SELECT doc_id FROM members WHERE user_id = current_setting('app.user_id')));
-";
-
-const PLPGSQL_BODY: &str = "
-CREATE TABLE docs (id INT PRIMARY KEY, owner_id INT);
-CREATE TABLE roles (user_id INT, lvl INT);
-CREATE FUNCTION lvl(u INT) RETURNS INT LANGUAGE plpgsql STABLE AS $$
-BEGIN
-  RETURN (SELECT roles.lvl FROM roles WHERE roles.user_id = u);
-END
-$$;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY d ON docs USING (lvl(owner_id) > 2);
-";
-
-const NESTED_FUNCTION: &str = "
-CREATE TABLE docs (id TEXT PRIMARY KEY);
-CREATE TABLE members (doc_id TEXT, user_id TEXT);
-CREATE FUNCTION is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE
-  AS $$ SELECT EXISTS (SELECT 1 FROM members WHERE doc_id = d AND user_id = current_setting('app.user_id')) $$;
-CREATE FUNCTION can_read(d TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE
-  AS $$ SELECT is_member(d) $$;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY d ON docs USING (can_read(id));
-";
-
-const UNKNOWN_LITERAL: &str = "
-CREATE TABLE docs (id uuid PRIMARY KEY, expires TIMESTAMPTZ);
-CREATE TABLE members (doc_id uuid, user_id uuid);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY d ON docs USING (expires > '2026-01-01 09:00' AND EXISTS (
-  SELECT 1 FROM members WHERE members.doc_id = docs.id));
-";
-
-const DROPPED_CLAUSE: &str = "
-CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
-CREATE TABLE audit (doc_id INT, seen INT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY d ON docs
-  USING ((SELECT sum(seen) FROM audit WHERE audit.doc_id = docs.id) * 7 % 3 = 1);
-";
-
-const VIEW_READS: &str = "
-CREATE TABLE docs (id INT PRIMARY KEY);
-CREATE TABLE members (doc_id INT, user_id TEXT, active BOOLEAN);
-CREATE VIEW active_members AS SELECT doc_id, user_id FROM members WHERE active;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY d ON docs
-  USING (id IN (SELECT doc_id FROM active_members WHERE user_id = current_setting('app.user_id')));
-";
-
-const PARTITIONS: &str = "
-CREATE TABLE events (id INT, tenant TEXT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
-CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
-CREATE TABLE tenants (name TEXT, user_id TEXT);
-CREATE TABLE vip_tenants (tier INT) INHERITS (tenants);
-ALTER TABLE events ENABLE ROW LEVEL SECURITY;
-CREATE POLICY e ON events
-  USING (tenant IN (SELECT name FROM tenants WHERE user_id = current_setting('app.user_id')));
-";
-
-const FOREIGN_PARTITION: &str = "
-CREATE EXTENSION postgres_fdw;
-CREATE SERVER remote FOREIGN DATA WRAPPER postgres_fdw;
-CREATE TABLE events (id INT, tenant TEXT, region TEXT) PARTITION BY LIST (region);
-CREATE TABLE events_eu PARTITION OF events FOR VALUES IN ('eu');
-CREATE FOREIGN TABLE events_us PARTITION OF events FOR VALUES IN ('us') SERVER remote;
-ALTER TABLE events ENABLE ROW LEVEL SECURITY;
-CREATE POLICY e ON events USING (tenant = current_setting('app.user_id'));
-";
-
 const DIAMOND_INHERITANCE: &str = "
 CREATE TABLE docs (id INT, owner TEXT);
 CREATE TABLE drafts (draft_note TEXT) INHERITS (docs);
@@ -667,37 +673,4 @@ CREATE POLICY d ON app.docs USING (app.is_open(1));
 
 fn translator() -> rls2fga::translator::Translator {
     support::deployment::translator_builder().build()
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
-    [
-        ("membership", MEMBERSHIP),
-        ("own_clauses", OWN_CLAUSES),
-        ("search_path", SEARCH_PATH),
-        ("plpgsql_body", PLPGSQL_BODY),
-        ("nested_function", NESTED_FUNCTION),
-        ("unknown_literal", UNKNOWN_LITERAL),
-        ("dropped_clause", DROPPED_CLAUSE),
-        ("view_reads", VIEW_READS),
-        ("partitions", PARTITIONS),
-        ("foreign_partition", FOREIGN_PARTITION),
-        ("diamond_inheritance", DIAMOND_INHERITANCE),
-        ("guarded_columns", GUARDED_COLUMNS),
-        ("shadowed_names", SHADOWED_NAMES),
-        ("self_reads", SELF_READS),
-        ("guarded_view", GUARDED_VIEW),
-        ("guarded_plpgsql", GUARDED_PLPGSQL),
-        ("generated", GENERATED),
-        ("child_columns", CHILD_COLUMNS),
-        ("own_path_body", OWN_PATH_BODY),
-    ]
-    .into_iter()
-    .map(|(name, sql)| support::catalog::CatalogCase {
-        name: format!("policy_reads::{name}"),
-        schema: format!("{}{sql}", support::deployment::ROLES),
-        translator: translator(),
-        session_time_zone: None,
-    })
-    .collect()
 }

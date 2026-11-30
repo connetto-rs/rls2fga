@@ -41,14 +41,29 @@ fn model_generation_respects_min_confidence_threshold() {
 
 #[test]
 fn tuple_generation_respects_min_confidence_threshold() {
-    let sql = ATTRIBUTE_OWNERSHIP;
+    let sql = r"
+CREATE TABLE users (id UUID PRIMARY KEY);
+CREATE TABLE docs (
+  id UUID PRIMARY KEY,
+  owner_id UUID REFERENCES users(id),
+  status TEXT NOT NULL
+);
+CREATE FUNCTION auth_current_user_id() RETURNS UUID
+  LANGUAGE sql STABLE
+  AS 'SELECT current_setting(''app.current_user_id'')::uuid';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_select ON docs FOR SELECT TO PUBLIC
+  USING (status = 'published' AND owner_id = auth_current_user_id());
+";
     let db = support::deployment::db(sql);
     let tuples_a = tuple_generator::format_tuples(
-        translator(Some(support::ACCESSOR_REGISTRY), ConfidenceLevel::A)
-            .translate(&db)
-            .expect("translation should plan")
-            .outputs_accepting_gaps()
-            .tuple_queries(),
+        db.translate(&translator(
+            Some(support::ACCESSOR_REGISTRY),
+            ConfidenceLevel::A,
+        ))
+        .expect("translation should plan")
+        .outputs_accepting_gaps()
+        .tuple_queries(),
     );
 
     assert!(
@@ -57,11 +72,13 @@ fn tuple_generation_respects_min_confidence_threshold() {
     );
 
     let tuples_d = tuple_generator::format_tuples(
-        translator(Some(support::ACCESSOR_REGISTRY), ConfidenceLevel::D)
-            .translate(&db)
-            .expect("translation should plan")
-            .outputs_accepting_gaps()
-            .tuple_queries(),
+        db.translate(&translator(
+            Some(support::ACCESSOR_REGISTRY),
+            ConfidenceLevel::D,
+        ))
+        .expect("translation should plan")
+        .outputs_accepting_gaps()
+        .tuple_queries(),
     );
 
     assert!(
@@ -99,16 +116,6 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (owner_a = auth_uid() OR owner_b = auth_uid());
 ";
 
-const TWO_POLICIES: &str = "
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE docs (id TEXT PRIMARY KEY, owner_a TEXT, owner_b TEXT);
-CREATE FUNCTION auth_uid() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.user_id'')';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pa ON docs FOR SELECT USING (owner_a = auth_uid());
-CREATE POLICY pb ON docs FOR SELECT USING (owner_b = auth_uid());
-";
-
 /// An arm nothing can read, beside an arm at the top grade.
 const OR_WITH_UNKNOWN_ARM: &str = "
 
@@ -137,8 +144,8 @@ CREATE POLICY pb ON docs FOR SELECT USING (unreadable(owner_b));
 
 fn can_select_of(sql: &str, min: ConfidenceLevel) -> String {
     let db = support::deployment::db(sql);
-    let outputs = translator(None, min)
-        .translate(&db)
+    let outputs = db
+        .translate(&translator(None, min))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     outputs
@@ -170,7 +177,18 @@ fn a_weak_arm_does_not_drag_the_strong_one_out_of_the_model() {
 fn two_strong_arms_survive_the_strictest_bar() {
     assert_eq!(
         can_select_of(OR_INSIDE, ConfidenceLevel::A),
-        can_select_of(TWO_POLICIES, ConfidenceLevel::A),
+        can_select_of(
+            "
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_a TEXT, owner_b TEXT);
+CREATE FUNCTION auth_uid() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pa ON docs FOR SELECT USING (owner_a = auth_uid());
+CREATE POLICY pb ON docs FOR SELECT USING (owner_b = auth_uid());
+",
+            ConfidenceLevel::A
+        ),
         "the same database written two ways must land in the same behaviour"
     );
     assert_eq!(
@@ -211,7 +229,15 @@ CREATE POLICY open ON docs FOR SELECT USING (true);
 /// goes, exactly as its lowest arm's grade already said.
 #[test]
 fn a_weak_arm_of_a_conjunction_takes_the_whole_conjunction() {
-    let sql = CONJUNCTION;
+    let sql = "CREATE FUNCTION unreadable(value TEXT) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
+
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_a TEXT, owner_b TEXT);
+CREATE FUNCTION auth_uid() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner_a = auth_uid() AND unreadable(owner_b));
+";
     assert_eq!(
         can_select_of(sql, ConfidenceLevel::B),
         "define can_select: no_access",
@@ -247,8 +273,7 @@ fn one_surviving_arm_keeps_its_own_grade() {
 /// The grades the report says are in the model.
 fn summary_of(sql: &str, min: ConfidenceLevel) -> Vec<ConfidenceLevel> {
     let db = support::deployment::db(sql);
-    translator(None, min)
-        .translate(&db)
+    db.translate(&translator(None, min))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .confidence_summary()
@@ -256,21 +281,6 @@ fn summary_of(sql: &str, min: ConfidenceLevel) -> Vec<ConfidenceLevel> {
         .map(|(_, level)| *level)
         .collect()
 }
-
-const ATTRIBUTE_OWNERSHIP: &str = r"
-CREATE TABLE users (id UUID PRIMARY KEY);
-CREATE TABLE docs (
-  id UUID PRIMARY KEY,
-  owner_id UUID REFERENCES users(id),
-  status TEXT NOT NULL
-);
-CREATE FUNCTION auth_current_user_id() RETURNS UUID
-  LANGUAGE sql STABLE
-  AS 'SELECT current_setting(''app.current_user_id'')::uuid';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_select ON docs FOR SELECT TO PUBLIC
-  USING (status = 'published' AND owner_id = auth_current_user_id());
-";
 
 fn translator(
     registry_json: Option<&str>,
@@ -281,61 +291,6 @@ fn translator(
         .expect("the registry parses")
         .with_min_confidence(level)
         .build()
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
-    [
-        (
-            "attribute_a",
-            ATTRIBUTE_OWNERSHIP,
-            Some(support::ACCESSOR_REGISTRY),
-            ConfidenceLevel::A,
-        ),
-        (
-            "attribute_d",
-            ATTRIBUTE_OWNERSHIP,
-            Some(support::ACCESSOR_REGISTRY),
-            ConfidenceLevel::D,
-        ),
-        ("or_a", OR_INSIDE, None, ConfidenceLevel::A),
-        ("two_policies_a", TWO_POLICIES, None, ConfidenceLevel::A),
-        (
-            "or_unknown_a",
-            OR_WITH_UNKNOWN_ARM,
-            None,
-            ConfidenceLevel::A,
-        ),
-        (
-            "or_unknown_b",
-            OR_WITH_UNKNOWN_ARM,
-            None,
-            ConfidenceLevel::B,
-        ),
-        (
-            "two_unknown_a",
-            TWO_POLICIES_ONE_UNKNOWN,
-            None,
-            ConfidenceLevel::A,
-        ),
-        (
-            "two_unknown_b",
-            TWO_POLICIES_ONE_UNKNOWN,
-            None,
-            ConfidenceLevel::B,
-        ),
-        ("conjunction_b", CONJUNCTION, None, ConfidenceLevel::B),
-    ]
-    .into_iter()
-    .map(
-        |(name, sql, registry, level)| support::catalog::CatalogCase {
-            name: format!("confidence_filtering/{name}"),
-            schema: format!("{}{sql}", support::deployment::ROLES),
-            translator: translator(registry, level),
-            session_time_zone: None,
-        },
-    )
-    .collect()
 }
 
 const INVALID_OR_WITH_UNKNOWN_ARM: &str = "
@@ -366,16 +321,6 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (owner_a = auth_uid() AND unreadable(owner_b));
 ";
 
-const CONJUNCTION: &str = "CREATE FUNCTION unreadable(value TEXT) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
-
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE docs (id TEXT PRIMARY KEY, owner_a TEXT, owner_b TEXT);
-CREATE FUNCTION auth_uid() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.user_id'')';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner_a = auth_uid() AND unreadable(owner_b));
-";
-
 #[test]
 fn invalid_policy_schemas_are_rejected() {
     for schema in [
@@ -384,13 +329,10 @@ fn invalid_policy_schemas_are_rejected() {
         INVALID_CONJUNCTION,
     ] {
         assert!(matches!(
-            rls2fga::parser::sql_parser::parse_schema(&format!(
-                "{}{schema}",
-                support::deployment::ROLES
-            )),
-            Err(rls2fga::parser::sql_parser::SchemaError::Schema(
+            support::catalog::rejected(&format!("{}{schema}", support::deployment::ROLES)),
+            rls2fga::parser::sql_parser::SchemaError::Schema(
                 sql_traits::errors::Error::UnresolvedCall { .. }
-            ))
+            )
         ));
     }
 }

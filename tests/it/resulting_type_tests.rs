@@ -22,10 +22,12 @@ CREATE POLICY docs_update ON docs FOR UPDATE
 
 /// Translate a schema with the suite's caller and table privileges.
 fn translate(schema: &str) -> Translation {
-    support::deployment::translator_builder()
-        .with_min_confidence(ConfidenceLevel::B)
-        .build()
-        .translate(&support::deployment::db(schema))
+    support::deployment::db(schema)
+        .translate(
+            &support::deployment::translator_builder()
+                .with_min_confidence(ConfidenceLevel::B)
+                .build(),
+        )
         .unwrap()
 }
 

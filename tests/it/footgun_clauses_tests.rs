@@ -18,9 +18,16 @@ use crate::support::footgun::{
 /// read back fails even though plain `INSERT` succeeds.
 #[test]
 fn reading_the_inserted_row_back_needs_select_as_well_as_insert() {
-    let db = db_of(SPLIT_INSERT_AND_SELECT_VALID_SCHEMA);
-    let dsl = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, author_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (author_id = current_setting('app.user_id'));
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+",
+    );
+    let dsl = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -41,9 +48,16 @@ fn reading_the_inserted_row_back_needs_select_as_well_as_insert() {
 /// `can_insert`, and a relation that says nothing is noise.
 #[test]
 fn readback_relation_is_absent_when_inserting_implies_reading() {
-    let db = db_of(READBACK_RELATION_IS_ABSENT_WHEN_INSERTING_IMPLIES_READING_VALID_SCHEMA);
-    let dsl = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_all ON docs FOR ALL USING (owner_id = current_setting('app.user_id'))
+    WITH CHECK (owner_id = current_setting('app.user_id'));
+",
+    );
+    let dsl = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -59,9 +73,16 @@ fn readback_relation_is_absent_when_inserting_implies_reading() {
 /// policy alone does not allow it.
 #[test]
 fn an_upsert_requires_the_update_policies_as_well_as_the_insert() {
-    let db = db_of(AN_UPSERT_REQUIRES_THE_UPDATE_POLICIES_AS_WELL_AS_THE_INSERT_VALID_SCHEMA);
-    let planned = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (owner_id = current_setting('app.user_id'));
+",
+    );
+    let planned = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan");
     let entries = planned.action_relations().to_vec();
     let dsl = planned.outputs_accepting_gaps().model();
@@ -99,9 +120,15 @@ fn an_upsert_requires_the_update_policies_as_well_as_the_insert() {
 /// naming a relation that can only be no.
 #[test]
 fn an_upsert_where_no_row_can_be_inserted_is_refused() {
-    let db = db_of(AN_UPSERT_WHERE_NO_ROW_CAN_BE_INSERTED_IS_REFUSED_VALID_SCHEMA);
-    let planned = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+",
+    );
+    let planned = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan");
     let entries = planned.action_relations().to_vec();
     let dsl = planned.outputs_accepting_gaps().model();
@@ -129,9 +156,18 @@ fn an_upsert_where_no_row_can_be_inserted_is_refused() {
 /// `SELECT` policies. `INSERT` reads nothing.
 #[test]
 fn updating_and_deleting_a_row_requires_being_able_to_select_it() {
-    let db = db_of(UPDATING_AND_DELETING_A_ROW_REQUIRES_BEING_ABLE_TO_SELECT_IT_VALID_SCHEMA);
-    let dsl = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, editor_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY docs_upd ON docs FOR UPDATE USING (editor_id = current_setting('app.user_id'));
+CREATE POLICY docs_del ON docs FOR DELETE USING (editor_id = current_setting('app.user_id'));
+CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (editor_id = current_setting('app.user_id'));
+",
+    );
+    let dsl = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -151,8 +187,7 @@ fn updating_and_deleting_a_row_requires_being_able_to_select_it() {
         "an INSERT reads nothing, so can_insert = '{insert}' must stay ungated:\n{dsl}"
     );
     assert_model_is_internally_consistent(
-        &translator(ConfidenceLevel::B)
-            .translate(&db)
+        &db.translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .json_model(),
@@ -162,9 +197,15 @@ fn updating_and_deleting_a_row_requires_being_able_to_select_it() {
 /// No `SELECT` policy means no row can be named for a per-row update or delete.
 #[test]
 fn without_a_select_policy_no_row_can_be_updated_or_deleted() {
-    let db = db_of(WITHOUT_A_SELECT_POLICY_NO_ROW_CAN_BE_UPDATED_OR_DELETED_VALID_SCHEMA);
-    let dsl = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, editor_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_del ON docs FOR DELETE USING (editor_id = current_setting('app.user_id'));
+",
+    );
+    let dsl = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -187,9 +228,15 @@ fn without_a_select_policy_no_row_can_be_updated_or_deleted() {
 /// table to everyone.
 #[test]
 fn a_policy_with_no_clause_at_all_grants_nothing() {
-    let db = db_of(A_POLICY_WITH_NO_CLAUSE_AT_ALL_GRANTS_NOTHING_SCHEMA);
-    let model = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_bare ON docs;
+",
+    );
+    let model = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan")
         .outputs_accepting_gaps();
 
@@ -208,9 +255,15 @@ fn a_policy_with_no_clause_at_all_grants_nothing() {
 /// is the only one here, so nothing is readable.
 #[test]
 fn a_select_policy_with_no_using_clause_grants_no_read() {
-    let db = db_of(A_SELECT_POLICY_WITH_NO_USING_CLAUSE_GRANTS_NO_READ_SCHEMA);
-    let model = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT;
+",
+    );
+    let model = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan")
         .outputs_accepting_gaps();
 
@@ -229,8 +282,8 @@ fn a_select_policy_with_no_using_clause_grants_no_read() {
 #[test]
 fn an_update_policy_with_no_using_clause_updates_no_row() {
     let db = db_of(CLAUSELESS_UPDATE_VALID_SCHEMA);
-    let model = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let model = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan")
         .outputs_accepting_gaps();
 
@@ -248,8 +301,8 @@ fn an_update_policy_with_no_using_clause_updates_no_row() {
 #[test]
 fn a_command_a_policy_names_without_the_clause_it_needs_is_reported_as_unpolicied() {
     let db = db_of(CLAUSELESS_UPDATE_VALID_SCHEMA);
-    let model = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let model = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let notes = model.notes();
@@ -276,9 +329,16 @@ fn a_command_a_policy_names_without_the_clause_it_needs_is_reported_as_unpolicie
 /// `PostgreSQL` returns.
 #[test]
 fn a_locking_read_needs_the_rows_an_update_may_touch() {
-    let db = db_of(A_LOCKING_READ_NEEDS_THE_ROWS_AN_UPDATE_MAY_TOUCH_VALID_SCHEMA);
-    let model = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (TRUE);
+CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id')) WITH CHECK (TRUE);
+",
+    );
+    let model = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan")
         .outputs_accepting_gaps();
 
@@ -307,9 +367,15 @@ fn a_locking_read_needs_the_rows_an_update_may_touch() {
 /// returns every row.
 #[test]
 fn a_locking_read_is_denied_where_no_policy_admits_an_update() {
-    let db = db_of(A_LOCKING_READ_IS_DENIED_WHERE_NO_POLICY_ADMITS_AN_UPDATE_SCHEMA);
-    let model = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (TRUE);
+",
+    );
+    let model = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan")
         .outputs_accepting_gaps();
 
@@ -331,9 +397,16 @@ fn a_locking_read_is_denied_where_no_policy_admits_an_update() {
 /// the locking read still needs a name of its own to point at.
 #[test]
 fn a_locking_read_is_answered_even_where_the_update_clauses_agree() {
-    let db = db_of(A_LOCKING_READ_IS_ANSWERED_EVEN_WHERE_THE_UPDATE_CLAUSES_AGREE_VALID_SCHEMA);
-    let model = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (TRUE);
+CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id'));
+",
+    );
+    let model = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan")
         .outputs_accepting_gaps();
 
@@ -355,8 +428,8 @@ fn a_locking_read_is_answered_even_where_the_update_clauses_agree() {
 #[test]
 fn report_names_the_policy_whose_clause_is_absent() {
     let db = db_of(CLAUSELESS_UPDATE_VALID_SCHEMA);
-    let model = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let model = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let messages: Vec<String> = model.notes().iter().map(TranslationNote::message).collect();
@@ -379,10 +452,16 @@ fn report_names_the_policy_whose_clause_is_absent() {
 /// grant the command, so the note must not claim the command is denied.
 #[test]
 fn a_clauseless_policy_beside_a_working_one_is_not_reported_as_a_denial() {
-    let db =
-        db_of(A_CLAUSELESS_POLICY_BESIDE_A_WORKING_ONE_IS_NOT_REPORTED_AS_A_DENIAL_VALID_SCHEMA);
-    let model = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY docs_bare ON docs FOR SELECT;
+",
+    );
+    let model = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let messages: Vec<String> = model.notes().iter().map(TranslationNote::message).collect();
@@ -413,9 +492,17 @@ fn a_clauseless_policy_beside_a_working_one_is_not_reported_as_a_denial() {
 /// `USING` admits, whatever the barrier would refuse to write.
 #[test]
 fn a_restrictive_update_check_narrows_the_write_but_not_the_lock() {
-    let db = db_of(A_RESTRICTIVE_UPDATE_CHECK_NARROWS_THE_WRITE_BUT_NOT_THE_LOCK_VALID_SCHEMA);
-    let dsl = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, reviewer_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR UPDATE WITH CHECK (reviewer_id = current_setting('app.user_id'));
+",
+    );
+    let dsl = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -447,9 +534,16 @@ fn a_restrictive_update_check_narrows_the_write_but_not_the_lock() {
 /// admits nothing.
 #[test]
 fn a_clauseless_policy_is_found_through_any_spelling_of_its_table() {
-    let db = db_of(A_CLAUSELESS_POLICY_IS_FOUND_THROUGH_ANY_SPELLING_OF_ITS_TABLE_VALID_SCHEMA);
-    let model = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r#"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY docs_bare ON "docs" FOR SELECT;
+"#,
+    );
+    let model = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
 
@@ -474,7 +568,10 @@ fn a_clauseless_policy_is_found_through_any_spelling_of_its_table() {
 /// does not, and no relation answered for it.
 #[test]
 fn a_blanket_update_answers_through_its_own_relation() {
-    let schema = A_BLANKET_UPDATE_ANSWERS_THROUGH_ITS_OWN_RELATION_SCHEMA;
+    let schema = "CREATE TABLE notes(id UUID PRIMARY KEY, reader_id TEXT, writer_id TEXT);\n\
+                  ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n\
+                  CREATE POLICY notes_read ON notes FOR SELECT USING (reader_id = current_setting('app.user_id'));\n\
+                  CREATE POLICY notes_write ON notes FOR UPDATE USING (writer_id = current_setting('app.user_id'));\n";
     let (dsl, _) = translation(schema);
 
     assert_eq!(
@@ -494,7 +591,9 @@ fn a_blanket_update_answers_through_its_own_relation() {
 /// no rule admits an update.
 #[test]
 fn every_table_defines_the_blanket_update_relation() {
-    let schema = EVERY_TABLE_DEFINES_THE_BLANKET_UPDATE_RELATION_SCHEMA;
+    let schema = "CREATE TABLE notes(id UUID PRIMARY KEY, owner_id TEXT);\n\
+                  ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n\
+                  CREATE POLICY notes_read ON notes FOR SELECT USING (owner_id = current_setting('app.user_id'));\n";
     let (dsl, _) = translation(schema);
 
     assert_eq!(
@@ -547,8 +646,8 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 {policy_sql}
 "
         ));
-        let outputs = translator(ConfidenceLevel::B)
-            .translate(&db)
+        let outputs = db
+            .translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps();
         let dsl = outputs.model();
@@ -628,9 +727,14 @@ fn refuses_the_unreadable_literal(db: &ParserDB, notes: &[TranslationNote]) -> b
 /// `USING` still answers for the missing `WITH CHECK`, so no command reads as uncovered.
 #[test]
 fn a_permissive_policy_whose_literal_cannot_be_read_is_refused() {
-    let db = db_of(&a_permissive_policy_whose_literal_cannot_be_read_is_refused_schema());
-    let outputs = translator(ConfidenceLevel::D)
-        .translate(&db)
+    let db = db_of(&{
+        format!(
+            "{UNREADABLE_LITERAL_TABLE}\
+         CREATE POLICY p ON docs USING (owner_id = current_user AND expires > '2026-01-01 09:00');"
+        )
+    });
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::D))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let dsl = outputs.model();
@@ -647,7 +751,7 @@ fn a_permissive_policy_whose_literal_cannot_be_read_is_refused() {
         outputs.tuple_queries()
     );
     assert!(
-        refuses_the_unreadable_literal(&db, outputs.notes()),
+        refuses_the_unreadable_literal(db.db(), outputs.notes()),
         "the refusal must name the literal, got: {:#?}",
         outputs.notes()
     );
@@ -665,9 +769,15 @@ fn a_permissive_policy_whose_literal_cannot_be_read_is_refused() {
 /// beside it still grants what it grants.
 #[test]
 fn an_unreadable_permissive_policy_leaves_the_others_granting() {
-    let db = db_of(&an_unreadable_permissive_policy_leaves_the_others_granting_schema());
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(&{
+        format!(
+        "{UNREADABLE_LITERAL_TABLE}\
+         CREATE POLICY owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+         CREATE POLICY p ON docs FOR SELECT USING (expires > '2026-01-01 09:00');"
+    )
+    });
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let dsl = outputs.model();
@@ -678,7 +788,7 @@ fn an_unreadable_permissive_policy_leaves_the_others_granting() {
         "the owner policy still grants:\n{dsl}"
     );
     assert!(
-        refuses_the_unreadable_literal(&db, outputs.notes()),
+        refuses_the_unreadable_literal(db.db(), outputs.notes()),
         "the refusal must name the literal, got: {:#?}",
         outputs.notes()
     );
@@ -688,10 +798,26 @@ fn an_unreadable_permissive_policy_leaves_the_others_granting() {
 /// answers for its own clause alone, in whichever order the two are created.
 #[test]
 fn same_named_policies_on_two_tables_translate_apart() {
-    for (policies, schema) in same_named_policy_schemas() {
+    for (policies, schema) in {
+        let unreadable = "CREATE POLICY p ON docs USING (expires > '2026-01-01 09:00');";
+        let readable = "CREATE POLICY p ON notes FOR SELECT USING (owner_id = current_user);";
+        [[unreadable, readable], [readable, unreadable]]
+            .into_iter()
+            .map(|policies| {
+                let schema = format!(
+                    "{UNREADABLE_LITERAL_TABLE}\
+                 CREATE TABLE notes(id UUID PRIMARY KEY, owner_id TEXT);
+                 ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+                 {}\n{}",
+                    policies[0], policies[1]
+                );
+                (policies, schema)
+            })
+            .collect::<Vec<_>>()
+    } {
         let db = db_of(&schema);
-        let outputs = translator(ConfidenceLevel::B)
-            .translate(&db)
+        let outputs = db
+            .translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps();
         let dsl = outputs.model();
@@ -722,9 +848,15 @@ fn same_named_policies_on_two_tables_translate_apart() {
 /// stepping aside for the grant beside it.
 #[test]
 fn a_restrictive_policy_whose_literal_cannot_be_read_denies() {
-    let db = db_of(&a_restrictive_policy_whose_literal_cannot_be_read_denies_schema());
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(&{
+        format!(
+            "{UNREADABLE_LITERAL_TABLE}\
+         CREATE POLICY owner ON docs FOR SELECT USING (owner_id = current_user);
+         CREATE POLICY p ON docs AS RESTRICTIVE FOR SELECT USING (expires > '2026-01-01 09:00');"
+        )
+    });
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let dsl = outputs.model();
@@ -734,7 +866,7 @@ fn a_restrictive_policy_whose_literal_cannot_be_read_denies() {
         "the owner grant must not survive a barrier nobody can read:\n{dsl}"
     );
     assert!(
-        refuses_the_unreadable_literal(&db, outputs.notes()),
+        refuses_the_unreadable_literal(db.db(), outputs.notes()),
         "the refusal must name the literal, got: {:#?}",
         outputs.notes()
     );
@@ -744,9 +876,15 @@ fn a_restrictive_policy_whose_literal_cannot_be_read_denies() {
 /// beside it still grants reads.
 #[test]
 fn a_check_whose_literal_cannot_be_read_closes_only_the_writes_it_judges() {
-    let db = db_of(&a_check_whose_literal_cannot_be_read_closes_only_the_writes_it_judges_schema());
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(&{
+        format!(
+            "{UNREADABLE_LITERAL_TABLE}\
+         CREATE POLICY p ON docs USING (owner_id = current_user)
+           WITH CHECK (owner_id = current_user AND expires > '2026-01-01 09:00');"
+        )
+    });
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let dsl = outputs.model();
@@ -762,10 +900,11 @@ fn a_check_whose_literal_cannot_be_read_closes_only_the_writes_it_judges() {
         );
     }
     let expected = db
+        .db()
         .policies()
         .next()
         .expect("the schema declares p")
-        .check_expression(&db)
+        .check_expression(db.db())
         .expect_err("the literal cannot be read")
         .to_string();
     assert!(
@@ -783,9 +922,18 @@ fn a_check_whose_literal_cannot_be_read_closes_only_the_writes_it_judges() {
 /// `USING`, so a `USING` the threshold drops still closes inserts.
 #[test]
 fn a_restrictive_using_below_the_threshold_still_checks_inserts() {
-    let db = db_of(A_RESTRICTIVE_USING_BELOW_THE_THRESHOLD_STILL_CHECKS_INSERTS_VALID_SCHEMA);
-    let dsl = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE FUNCTION unreadable(TEXT) RETURNS BOOLEAN LANGUAGE plpgsql VOLATILE
+    AS 'BEGIN RETURN TRUE; END';
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY ins ON docs FOR INSERT WITH CHECK (owner_id = current_user);
+CREATE POLICY p ON docs AS RESTRICTIVE USING (unreadable(owner_id));
+",
+    );
+    let dsl = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -795,315 +943,9 @@ fn a_restrictive_using_below_the_threshold_still_checks_inserts() {
     );
 }
 
-const A_POLICY_WITH_NO_CLAUSE_AT_ALL_GRANTS_NOTHING_SCHEMA: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_bare ON docs;
-";
-
-const A_SELECT_POLICY_WITH_NO_USING_CLAUSE_GRANTS_NO_READ_SCHEMA: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT;
-";
-
-const A_LOCKING_READ_IS_DENIED_WHERE_NO_POLICY_ADMITS_AN_UPDATE_SCHEMA: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (TRUE);
-";
-
-const A_BLANKET_UPDATE_ANSWERS_THROUGH_ITS_OWN_RELATION_SCHEMA: &str = "CREATE TABLE notes(id UUID PRIMARY KEY, reader_id TEXT, writer_id TEXT);\n\
-                  ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n\
-                  CREATE POLICY notes_read ON notes FOR SELECT USING (reader_id = current_setting('app.user_id'));\n\
-                  CREATE POLICY notes_write ON notes FOR UPDATE USING (writer_id = current_setting('app.user_id'));\n";
-
-const EVERY_TABLE_DEFINES_THE_BLANKET_UPDATE_RELATION_SCHEMA: &str = "CREATE TABLE notes(id UUID PRIMARY KEY, owner_id TEXT);\n\
-                  ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n\
-                  CREATE POLICY notes_read ON notes FOR SELECT USING (owner_id = current_setting('app.user_id'));\n";
-
-fn a_permissive_policy_whose_literal_cannot_be_read_is_refused_schema() -> String {
-    format!(
-        "{UNREADABLE_LITERAL_TABLE}\
-         CREATE POLICY p ON docs USING (owner_id = current_user AND expires > '2026-01-01 09:00');"
-    )
-}
-
-fn an_unreadable_permissive_policy_leaves_the_others_granting_schema() -> String {
-    format!(
-        "{UNREADABLE_LITERAL_TABLE}\
-         CREATE POLICY owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-         CREATE POLICY p ON docs FOR SELECT USING (expires > '2026-01-01 09:00');"
-    )
-}
-
-fn a_restrictive_policy_whose_literal_cannot_be_read_denies_schema() -> String {
-    format!(
-        "{UNREADABLE_LITERAL_TABLE}\
-         CREATE POLICY owner ON docs FOR SELECT USING (owner_id = current_user);
-         CREATE POLICY p ON docs AS RESTRICTIVE FOR SELECT USING (expires > '2026-01-01 09:00');"
-    )
-}
-
-fn a_check_whose_literal_cannot_be_read_closes_only_the_writes_it_judges_schema() -> String {
-    format!(
-        "{UNREADABLE_LITERAL_TABLE}\
-         CREATE POLICY p ON docs USING (owner_id = current_user)
-           WITH CHECK (owner_id = current_user AND expires > '2026-01-01 09:00');"
-    )
-}
-
-fn same_named_policy_schemas() -> Vec<([&'static str; 2], String)> {
-    let unreadable = "CREATE POLICY p ON docs USING (expires > '2026-01-01 09:00');";
-    let readable = "CREATE POLICY p ON notes FOR SELECT USING (owner_id = current_user);";
-    [[unreadable, readable], [readable, unreadable]]
-        .into_iter()
-        .map(|policies| {
-            let schema = format!(
-                "{UNREADABLE_LITERAL_TABLE}\
-                 CREATE TABLE notes(id UUID PRIMARY KEY, owner_id TEXT);
-                 ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-                 {}\n{}",
-                policies[0], policies[1]
-            );
-            (policies, schema)
-        })
-        .collect()
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    let mut cases = Vec::new();
-    let mut add = |name: String, schema: String, translator| {
-        cases.push(crate::support::catalog::CatalogCase {
-            name: format!("footgun_clauses::{name}"),
-            schema: format!("{}{}", crate::support::deployment::ROLES, schema),
-            translator,
-            session_time_zone: None,
-        });
-    };
-    add(
-        "readback_relation_is_absent_when_inserting_implies_reading".to_string(),
-        READBACK_RELATION_IS_ABSENT_WHEN_INSERTING_IMPLIES_READING_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "an_upsert_requires_the_update_policies_as_well_as_the_insert".to_string(),
-        AN_UPSERT_REQUIRES_THE_UPDATE_POLICIES_AS_WELL_AS_THE_INSERT_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "an_upsert_where_no_row_can_be_inserted_is_refused".to_string(),
-        AN_UPSERT_WHERE_NO_ROW_CAN_BE_INSERTED_IS_REFUSED_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "updating_and_deleting_a_row_requires_being_able_to_select_it".to_string(),
-        UPDATING_AND_DELETING_A_ROW_REQUIRES_BEING_ABLE_TO_SELECT_IT_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "without_a_select_policy_no_row_can_be_updated_or_deleted".to_string(),
-        WITHOUT_A_SELECT_POLICY_NO_ROW_CAN_BE_UPDATED_OR_DELETED_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "a_locking_read_needs_the_rows_an_update_may_touch".to_string(),
-        A_LOCKING_READ_NEEDS_THE_ROWS_AN_UPDATE_MAY_TOUCH_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "a_locking_read_is_answered_even_where_the_update_clauses_agree".to_string(),
-        A_LOCKING_READ_IS_ANSWERED_EVEN_WHERE_THE_UPDATE_CLAUSES_AGREE_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "a_clauseless_policy_beside_a_working_one_is_not_reported_as_a_denial".to_string(),
-        A_CLAUSELESS_POLICY_BESIDE_A_WORKING_ONE_IS_NOT_REPORTED_AS_A_DENIAL_VALID_SCHEMA
-            .to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "a_restrictive_update_check_narrows_the_write_but_not_the_lock".to_string(),
-        A_RESTRICTIVE_UPDATE_CHECK_NARROWS_THE_WRITE_BUT_NOT_THE_LOCK_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "a_clauseless_policy_is_found_through_any_spelling_of_its_table".to_string(),
-        A_CLAUSELESS_POLICY_IS_FOUND_THROUGH_ANY_SPELLING_OF_ITS_TABLE_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "reading_the_inserted_row_back_needs_select_as_well_as_insert".to_string(),
-        SPLIT_INSERT_AND_SELECT_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "an_update_policy_with_no_using_clause_updates_no_row".to_string(),
-        CLAUSELESS_UPDATE_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "a_command_a_policy_names_without_the_clause_it_needs_is_reported_as_unpolicied"
-            .to_string(),
-        CLAUSELESS_UPDATE_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "report_names_the_policy_whose_clause_is_absent".to_string(),
-        CLAUSELESS_UPDATE_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "a_restrictive_using_below_the_threshold_still_checks_inserts".to_string(),
-        A_RESTRICTIVE_USING_BELOW_THE_THRESHOLD_STILL_CHECKS_INSERTS_VALID_SCHEMA.to_string(),
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "a_policy_with_no_clause_at_all_grants_nothing".to_string(),
-        A_POLICY_WITH_NO_CLAUSE_AT_ALL_GRANTS_NOTHING_SCHEMA.to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "a_select_policy_with_no_using_clause_grants_no_read".to_string(),
-        A_SELECT_POLICY_WITH_NO_USING_CLAUSE_GRANTS_NO_READ_SCHEMA.to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "a_locking_read_is_denied_where_no_policy_admits_an_update".to_string(),
-        A_LOCKING_READ_IS_DENIED_WHERE_NO_POLICY_ADMITS_AN_UPDATE_SCHEMA.to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "a_blanket_update_answers_through_its_own_relation".to_string(),
-        A_BLANKET_UPDATE_ANSWERS_THROUGH_ITS_OWN_RELATION_SCHEMA.to_string(),
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "every_table_defines_the_blanket_update_relation".to_string(),
-        EVERY_TABLE_DEFINES_THE_BLANKET_UPDATE_RELATION_SCHEMA.to_string(),
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "a_permissive_policy_whose_literal_cannot_be_read_is_refused".to_string(),
-        a_permissive_policy_whose_literal_cannot_be_read_is_refused_schema(),
-        translator(ConfidenceLevel::D),
-    );
-    add(
-        "an_unreadable_permissive_policy_leaves_the_others_granting".to_string(),
-        an_unreadable_permissive_policy_leaves_the_others_granting_schema(),
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "a_restrictive_policy_whose_literal_cannot_be_read_denies".to_string(),
-        a_restrictive_policy_whose_literal_cannot_be_read_denies_schema(),
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "a_check_whose_literal_cannot_be_read_closes_only_the_writes_it_judges".to_string(),
-        a_check_whose_literal_cannot_be_read_closes_only_the_writes_it_judges_schema(),
-        translator(ConfidenceLevel::B),
-    );
-    for (index, (_, schema)) in same_named_policy_schemas().into_iter().enumerate() {
-        add(
-            format!("same_named_policies_{index}"),
-            schema,
-            translator(ConfidenceLevel::B),
-        );
-    }
-    cases
-}
-
-const READBACK_RELATION_IS_ABSENT_WHEN_INSERTING_IMPLIES_READING_VALID_SCHEMA: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_all ON docs FOR ALL USING (owner_id = current_setting('app.user_id'))
-    WITH CHECK (owner_id = current_setting('app.user_id'));
-";
-
-const AN_UPSERT_REQUIRES_THE_UPDATE_POLICIES_AS_WELL_AS_THE_INSERT_VALID_SCHEMA: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (owner_id = current_setting('app.user_id'));
-";
-
-const AN_UPSERT_WHERE_NO_ROW_CAN_BE_INSERTED_IS_REFUSED_VALID_SCHEMA: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
-
-const UPDATING_AND_DELETING_A_ROW_REQUIRES_BEING_ABLE_TO_SELECT_IT_VALID_SCHEMA: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, editor_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY docs_upd ON docs FOR UPDATE USING (editor_id = current_setting('app.user_id'));
-CREATE POLICY docs_del ON docs FOR DELETE USING (editor_id = current_setting('app.user_id'));
-CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (editor_id = current_setting('app.user_id'));
-";
-
-const WITHOUT_A_SELECT_POLICY_NO_ROW_CAN_BE_UPDATED_OR_DELETED_VALID_SCHEMA: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, editor_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_del ON docs FOR DELETE USING (editor_id = current_setting('app.user_id'));
-";
-
-const A_LOCKING_READ_NEEDS_THE_ROWS_AN_UPDATE_MAY_TOUCH_VALID_SCHEMA: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (TRUE);
-CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id')) WITH CHECK (TRUE);
-";
-
-const A_LOCKING_READ_IS_ANSWERED_EVEN_WHERE_THE_UPDATE_CLAUSES_AGREE_VALID_SCHEMA: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (TRUE);
-CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id'));
-";
-
-const A_CLAUSELESS_POLICY_BESIDE_A_WORKING_ONE_IS_NOT_REPORTED_AS_A_DENIAL_VALID_SCHEMA: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY docs_bare ON docs FOR SELECT;
-";
-
-const A_RESTRICTIVE_UPDATE_CHECK_NARROWS_THE_WRITE_BUT_NOT_THE_LOCK_VALID_SCHEMA: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, reviewer_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR UPDATE WITH CHECK (reviewer_id = current_setting('app.user_id'));
-";
-
-const A_CLAUSELESS_POLICY_IS_FOUND_THROUGH_ANY_SPELLING_OF_ITS_TABLE_VALID_SCHEMA: &str = r#"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY docs_bare ON "docs" FOR SELECT;
-"#;
-
-const SPLIT_INSERT_AND_SELECT_VALID_SCHEMA: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, author_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (author_id = current_setting('app.user_id'));
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
-
 const CLAUSELESS_UPDATE_VALID_SCHEMA: &str = r"
 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
 CREATE POLICY docs_upd ON docs FOR UPDATE WITH CHECK (owner_id = current_setting('app.user_id'));
-";
-
-const A_RESTRICTIVE_USING_BELOW_THE_THRESHOLD_STILL_CHECKS_INSERTS_VALID_SCHEMA: &str = r"
-CREATE FUNCTION unreadable(TEXT) RETURNS BOOLEAN LANGUAGE plpgsql VOLATILE
-    AS 'BEGIN RETURN TRUE; END';
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY ins ON docs FOR INSERT WITH CHECK (owner_id = current_user);
-CREATE POLICY p ON docs AS RESTRICTIVE USING (unreadable(owner_id));
 ";

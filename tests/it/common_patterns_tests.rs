@@ -1,6 +1,6 @@
+use crate::support::catalog::Schema;
 use rls2fga::classifier::function_registry::FunctionRegistry;
 use rls2fga::classifier::patterns::*;
-use rls2fga::classifier::policy_classifier;
 use rls2fga::generator::tuple_generator;
 use rls2fga::parser::function_analyzer::FunctionSemantic;
 use rls2fga::parser::sql_parser;
@@ -23,8 +23,8 @@ fn classify_fixture(
     let db = support::parse_fixture_db(fixture);
     let mut registry = FunctionRegistry::new();
     registry_setup(&mut registry);
-    let (classified, registry) = policy_classifier::classify_policies_with_effective_registry(
-        &db,
+    let (classified, db, registry) = support::classify_schema(
+        db,
         &registry,
         &support::deployment::fixture_deployment(fixture),
     );
@@ -129,7 +129,7 @@ fn compound_or_owner_or_public() {
 #[test]
 fn supabase_auth_uid_pattern() {
     let sql = std::fs::read_to_string("tests/fixtures/supabase_auth/input.sql").unwrap();
-    let db = sql_parser::parse_schema(&sql).expect("Supabase auth schema should parse");
+    let db = Schema::parse(&sql).expect("Supabase auth schema should parse");
 
     let mut registry = FunctionRegistry::new();
     registry.register_if_absent(
@@ -139,8 +139,8 @@ fn supabase_auth_uid_pattern() {
         },
     );
 
-    let classified = policy_classifier::classify_policies(
-        &db,
+    let (classified, _, _) = support::classify_schema(
+        db,
         &registry,
         &support::deployment::fixture_deployment("supabase_auth"),
     );
@@ -194,8 +194,8 @@ fn in_subquery_membership() {
 fn fixture_wrapped_membership_predicate_translates_without_alias_leak() {
     let sql = support::read_fixture_sql("membership_wrapped_function_safe");
     let db = support::deployment::db(&sql);
-    let (classified, registry) = policy_classifier::classify_policies_with_effective_registry(
-        &db,
+    let (classified, db, registry) = support::classify_schema(
+        db,
         &FunctionRegistry::new(),
         &support::deployment::fixture_deployment("membership_wrapped_function_safe"),
     );
@@ -400,7 +400,7 @@ fn pipeline_summary_all_common_patterns() {
 
     for (fixture, description) in patterns {
         let sql = std::fs::read_to_string(format!("tests/fixtures/{fixture}/input.sql")).unwrap();
-        let db = sql_parser::parse_schema(&sql).unwrap();
+        let db = Schema::parse(&sql).unwrap();
         let mut registry = FunctionRegistry::new();
         registry.register_if_absent(
             "auth_current_user_id",
@@ -409,8 +409,8 @@ fn pipeline_summary_all_common_patterns() {
             },
         );
 
-        let classified = policy_classifier::classify_policies(
-            &db,
+        let (classified, db, _) = support::classify_schema(
+            db,
             &registry,
             &support::deployment::fixture_deployment(fixture),
         );

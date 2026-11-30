@@ -27,39 +27,6 @@ CREATE POLICY unblocked ON open_docs FOR SELECT
     USING (NOT (owner = ANY (string_to_array(current_setting('app.blocked', true), ','))));
 ";
 
-/// One scalar setting read as one value compared with literal lists, one policy per way
-/// the `''` reading passes them, the `IN` and `= ANY (ARRAY[...])` spellings together,
-/// and one list a non-literal element leaves undecided.
-const LIST_SCHEMA: &str = "
-CREATE TABLE listed_docs (id TEXT PRIMARY KEY, tier TEXT NOT NULL);
-ALTER TABLE listed_docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY in_empty ON listed_docs FOR SELECT
-    USING (current_setting('app.tier', true) IN ('', 'gold'));
-CREATE POLICY in_gold ON listed_docs FOR SELECT
-    USING (current_setting('app.tier', true) IN ('gold', 'silver'));
-CREATE POLICY not_in_gold ON listed_docs FOR SELECT
-    USING (current_setting('app.tier', true) NOT IN ('gold', 'silver'));
-CREATE POLICY not_in_empty ON listed_docs FOR SELECT
-    USING (current_setting('app.tier', true) NOT IN ('', 'gold'));
-CREATE POLICY any_empty ON listed_docs FOR SELECT
-    USING (current_setting('app.tier', true) = ANY (ARRAY['', 'gold']));
-CREATE POLICY any_gold ON listed_docs FOR SELECT
-    USING (current_setting('app.tier', true) = ANY (ARRAY['gold', 'silver']));
-CREATE POLICY in_column ON listed_docs FOR SELECT
-    USING (current_setting('app.tier', true) IN ('gold', tier));
-";
-
-/// Two fallback reads over the same two settings, one spelled bare and one wrapping the
-/// first source in `NULLIF`, the `''` reading making the inequality true for some row.
-const FALLBACK_SCHEMA: &str = "
-CREATE TABLE fallback_docs (id TEXT PRIMARY KEY, role TEXT NOT NULL);
-ALTER TABLE fallback_docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY stops ON fallback_docs FOR SELECT
-    USING (coalesce(current_setting('app.first', true), current_setting('app.second', true)) <> 'x');
-CREATE POLICY wrapped ON fallback_docs FOR SELECT
-    USING (coalesce(nullif(current_setting('app.first', true), ''), current_setting('app.second', true)) <> 'x');
-";
-
 /// The setting as the deployment declares it, which a request may or may not leave unset.
 fn presence(setting: SessionSetting, may_be_unset: bool) -> SessionSetting {
     if may_be_unset {
@@ -78,42 +45,10 @@ fn settings(may_be_unset: bool) -> Vec<SessionSetting> {
     ]
 }
 
-/// The two settings a fallback read walks, each a request may leave unset or not.
-fn fallback_settings(may_be_unset: bool) -> Vec<SessionSetting> {
-    vec![
-        presence(scalar("app.first"), may_be_unset),
-        presence(scalar("app.second"), may_be_unset),
-    ]
-}
-
-fn setting_translator(settings: Vec<SessionSetting>) -> rls2fga::translator::Translator {
-    rls2fga::translator::TranslatorBuilder::new(deployment(settings)).build()
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    let mut cases = Vec::new();
-    for may_be_unset in [false, true] {
-        for (name, schema, settings) in [
-            ("reads", SCHEMA, settings(may_be_unset)),
-            ("lists", LIST_SCHEMA, settings(may_be_unset)),
-            ("fallback", FALLBACK_SCHEMA, fallback_settings(may_be_unset)),
-        ] {
-            cases.push(crate::support::catalog::CatalogCase {
-                name: format!("unset_setting/{name}/{may_be_unset}"),
-                schema: format!("{}{schema}", crate::support::deployment::ROLES),
-                translator: setting_translator(settings),
-                session_time_zone: None,
-            });
-        }
-    }
-    cases
-}
-
 /// The comparisons the translation names as made true by the empty reading, by policy.
 fn named_reads(schema: &str, settings: Vec<SessionSetting>) -> Vec<(String, String)> {
-    let translation = setting_translator(settings)
-        .translate(&db(schema))
+    let translation = db(schema)
+        .translate(&rls2fga::translator::TranslatorBuilder::new(deployment(settings)).build())
         .expect("the schema translates");
     translation
         .notes()
@@ -132,11 +67,41 @@ fn empty_readings(may_be_unset: bool) -> Vec<(String, String)> {
 }
 
 fn list_readings(may_be_unset: bool) -> Vec<(String, String)> {
-    named_reads(LIST_SCHEMA, settings(may_be_unset))
+    named_reads(
+        "
+CREATE TABLE listed_docs (id TEXT PRIMARY KEY, tier TEXT NOT NULL);
+ALTER TABLE listed_docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY in_empty ON listed_docs FOR SELECT
+    USING (current_setting('app.tier', true) IN ('', 'gold'));
+CREATE POLICY in_gold ON listed_docs FOR SELECT
+    USING (current_setting('app.tier', true) IN ('gold', 'silver'));
+CREATE POLICY not_in_gold ON listed_docs FOR SELECT
+    USING (current_setting('app.tier', true) NOT IN ('gold', 'silver'));
+CREATE POLICY not_in_empty ON listed_docs FOR SELECT
+    USING (current_setting('app.tier', true) NOT IN ('', 'gold'));
+CREATE POLICY any_empty ON listed_docs FOR SELECT
+    USING (current_setting('app.tier', true) = ANY (ARRAY['', 'gold']));
+CREATE POLICY any_gold ON listed_docs FOR SELECT
+    USING (current_setting('app.tier', true) = ANY (ARRAY['gold', 'silver']));
+CREATE POLICY in_column ON listed_docs FOR SELECT
+    USING (current_setting('app.tier', true) IN ('gold', tier));
+",
+        settings(may_be_unset),
+    )
 }
 
 fn fallback_readings(may_be_unset: bool) -> Vec<(String, String)> {
-    named_reads(FALLBACK_SCHEMA, fallback_settings(may_be_unset))
+    named_reads("
+CREATE TABLE fallback_docs (id TEXT PRIMARY KEY, role TEXT NOT NULL);
+ALTER TABLE fallback_docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY stops ON fallback_docs FOR SELECT
+    USING (coalesce(current_setting('app.first', true), current_setting('app.second', true)) <> 'x');
+CREATE POLICY wrapped ON fallback_docs FOR SELECT
+    USING (coalesce(nullif(current_setting('app.first', true), ''), current_setting('app.second', true)) <> 'x');
+", vec![
+        presence(scalar("app.first"), may_be_unset),
+        presence(scalar("app.second"), may_be_unset),
+    ])
 }
 
 /// Every read whose empty reading admits rows is named, each with its setting.

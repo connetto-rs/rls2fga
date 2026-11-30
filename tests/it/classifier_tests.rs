@@ -1,6 +1,5 @@
 use rls2fga::classifier::function_registry::FunctionRegistry;
 use rls2fga::classifier::patterns::*;
-use rls2fga::classifier::policy_classifier;
 use rls2fga::parser::function_analyzer::FunctionSemantic;
 use rls2fga::translator::TranslatorBuilder;
 use rls2fga::types::ConfidenceLevel;
@@ -8,17 +7,18 @@ use sqlparser::ast::DataType;
 
 use crate::support;
 
-fn load_emi_fixture() -> (rls2fga::parser::sql_parser::ParserDB, FunctionRegistry) {
+fn load_emi_fixture() -> (support::catalog::Schema, FunctionRegistry) {
     support::load_fixture_db_and_registry("earth_metabolome")
 }
 
 fn p1_threshold_for(policy_name: &str) -> i32 {
     let (db, registry) = load_emi_fixture();
-    let classified = policy_classifier::classify_policies(
-        &db,
+    let classified = support::classify_schema(
+        db,
         &registry,
         &support::deployment::fixture_deployment("earth_metabolome"),
-    );
+    )
+    .0;
     let policy = classified.iter().find(|c| c.name() == policy_name).unwrap();
     match policy.using_classification() {
         Some(ClassifiedExpr {
@@ -32,11 +32,12 @@ fn p1_threshold_for(policy_name: &str) -> i32 {
 #[test]
 fn classify_emi_policies_as_p1() {
     let (db, registry) = load_emi_fixture();
-    let classified = policy_classifier::classify_policies(
-        &db,
+    let classified = support::classify_schema(
+        db,
         &registry,
         &support::deployment::fixture_deployment("earth_metabolome"),
-    );
+    )
+    .0;
 
     assert_eq!(classified.len(), 4);
 
@@ -88,11 +89,12 @@ fn classify_simple_ownership_as_p3() {
         },
     );
 
-    let classified = policy_classifier::classify_policies(
-        &db,
+    let classified = support::classify_schema(
+        db,
         &registry,
         &support::deployment::fixture_deployment("simple_ownership"),
-    );
+    )
+    .0;
 
     for cp in &classified {
         let classification = cp
@@ -118,11 +120,12 @@ fn classify_public_flag_as_p6_heuristic_gives_confidence_b() {
     let db = support::parse_fixture_db("public_flag");
     let registry = FunctionRegistry::new();
 
-    let classified = policy_classifier::classify_policies(
-        &db,
+    let classified = support::classify_schema(
+        db,
         &registry,
         &support::deployment::fixture_deployment("public_flag"),
-    );
+    )
+    .0;
     assert_eq!(classified.len(), 1);
 
     let cp = &classified[0];
@@ -148,11 +151,12 @@ fn classify_public_flag_registered_column_gives_confidence_a() {
     let mut registry = FunctionRegistry::new();
     registry.register_public_flag_column("is_public");
 
-    let classified = policy_classifier::classify_policies(
-        &db,
+    let classified = support::classify_schema(
+        db,
         &registry,
         &support::deployment::fixture_deployment("public_flag"),
-    );
+    )
+    .0;
     assert_eq!(classified.len(), 1);
 
     let cp = &classified[0];
@@ -176,11 +180,12 @@ fn classify_public_flag_registered_column_gives_confidence_a() {
 fn classify_abac_status_as_a_threshold_beside_a_literal_guard() {
     let (db, registry) = support::load_fixture_db_and_registry("abac_status");
 
-    let classified = policy_classifier::classify_policies(
-        &db,
+    let classified = support::classify_schema(
+        db,
         &registry,
         &support::deployment::fixture_deployment("abac_status"),
-    );
+    )
+    .0;
     assert_eq!(classified.len(), 1);
 
     let cp = &classified[0];
@@ -212,7 +217,7 @@ fn classify_tenant_isolation_without_registry_via_function_body_inference() {
         "app.tenant_id",
         DataType::Uuid,
     )]);
-    let classified = TranslatorBuilder::new(deployment).build().classify(&db);
+    let classified = db.classify(&TranslatorBuilder::new(deployment).build());
     assert_eq!(classified.len(), 1);
 
     let cp = &classified[0];

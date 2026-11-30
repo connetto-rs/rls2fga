@@ -29,7 +29,6 @@ use rls2fga::types::{ActionAnswer, ActionStatement};
 use rls2fga::types::{ColumnName, TableId};
 
 use crate::support;
-use crate::support::catalog::CatalogCase;
 
 use crate::support::containers::{PG_DB, PG_PASSWORD, PG_USER};
 
@@ -802,114 +801,11 @@ fn record_translator(registry: Option<&str>) -> Translator {
     builder.build()
 }
 
-fn record_case(name: &str, schema: &str, translator: Translator) -> CatalogCase {
-    CatalogCase {
-        name: format!("per_row_record/{name}"),
-        schema: format!("{}{schema}", support::deployment::ROLES),
-        translator,
-        session_time_zone: None,
-    }
-}
-
-fn row_shapes_case() -> CatalogCase {
-    record_case(
-        "row_shapes",
-        ROW_SHAPES_SCHEMA,
-        record_translator(Some(ACCESSOR)),
-    )
-}
-
-fn clock_gate_case() -> CatalogCase {
-    record_case("clock_gate", CLOCK_GATE_SCHEMA, record_translator(None))
-}
-
-fn expiring_share_case() -> CatalogCase {
-    record_case(
-        "expiring_share",
-        support::EXPIRING_SHARE_SCHEMA,
-        rls2fga::translator::TranslatorBuilder::new(support::deployment::caller_deployment_with([
-            support::deployment::caller("app.user_id"),
-            support::deployment::delimited_set("app.subjects", ","),
-        ]))
-        .with_min_confidence(ConfidenceLevel::B)
-        .build(),
-    )
-}
-
-fn holder_case() -> CatalogCase {
-    record_case("holder", HOLDER_SCHEMA, record_translator(Some(ACCESSOR)))
-}
-
-fn composite_key_membership_case() -> CatalogCase {
-    record_case(
-        "composite_key_membership",
-        COMPOSITE_KEY_MEMBERSHIP_SCHEMA,
-        record_translator(Some(ACCESSOR)),
-    )
-}
-
-fn compound_identity_case() -> CatalogCase {
-    record_case(
-        "compound_identity",
-        COMPOUND_IDENTITY_SCHEMA,
-        record_translator(Some(ACCESSOR)),
-    )
-}
-
-fn timestamptz_identity_case() -> CatalogCase {
-    record_case(
-        "timestamptz_identity",
-        TIMESTAMPTZ_IDENTITY_SCHEMA,
-        record_translator(Some(ACCESSOR)),
-    )
-}
-
-fn recipe_case() -> CatalogCase {
-    record_case("recipe", RECIPE_SCHEMA, record_translator(Some(ACCESSOR)))
-}
-
-fn naming_case() -> CatalogCase {
-    record_case("naming", NAMING_SCHEMA, record_translator(Some(ACCESSOR)))
-}
-
-fn partition_case() -> CatalogCase {
-    record_case(
-        "partition",
-        PARTITION_SCHEMA,
-        record_translator(Some(ACCESSOR)),
-    )
-}
-
-fn replacement_case() -> CatalogCase {
-    record_case(
-        "replacement",
-        REPLACEMENT_SCHEMA,
-        record_translator(Some(ACCESSOR)),
-    )
-}
-
-fn record_outputs(case: &CatalogCase) -> Outputs {
-    let database = case.source().expect("schema parses");
-    case.translator
-        .translate(&database)
+fn record_outputs(schema: &str, translator: &Translator) -> Outputs {
+    support::deployment::db(schema)
+        .translate(translator)
         .expect("translation plans")
         .outputs_accepting_gaps()
-}
-
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    vec![
-        row_shapes_case(),
-        clock_gate_case(),
-        expiring_share_case(),
-        holder_case(),
-        composite_key_membership_case(),
-        compound_identity_case(),
-        timestamptz_identity_case(),
-        recipe_case(),
-        naming_case(),
-        partition_case(),
-        replacement_case(),
-    ]
 }
 
 #[tokio::test]
@@ -926,7 +822,7 @@ async fn every_row_shape_description_matches_its_own_sql() {
 
     // Without the accessor the ownership, list, field and membership policies fall
     // below the threshold and the schema exercises only three shapes.
-    let outputs = record_outputs(&row_shapes_case());
+    let outputs = record_outputs(ROW_SHAPES_SCHEMA, &record_translator(Some(ACCESSOR)));
     let queries = outputs.tuple_queries();
 
     let (pure, joined, records) =
@@ -1112,7 +1008,7 @@ async fn a_clock_gated_record_is_decoded_from_its_own_row() {
     conn.batch_execute(CLOCK_GATE_SEED)
         .expect("failed to seed the clock-gate schema");
 
-    let outputs = record_outputs(&clock_gate_case());
+    let outputs = record_outputs(CLOCK_GATE_SCHEMA, &record_translator(None));
     let queries = outputs.tuple_queries();
 
     let gated: Vec<&TupleQuery> = queries
@@ -1173,7 +1069,17 @@ async fn an_expiring_share_settles_and_matches_its_own_sql() {
     conn.batch_execute(EXPIRING_SHARE_SEED)
         .expect("failed to seed the expiring shares");
 
-    let outputs = record_outputs(&expiring_share_case());
+    let outputs = record_outputs(
+        support::EXPIRING_SHARE_SCHEMA,
+        &rls2fga::translator::TranslatorBuilder::new(support::deployment::caller_deployment_with(
+            [
+                support::deployment::caller("app.user_id"),
+                support::deployment::delimited_set("app.subjects", ","),
+            ],
+        ))
+        .with_min_confidence(ConfidenceLevel::B)
+        .build(),
+    );
     let queries = outputs.tuple_queries();
 
     // Non-vacuous: the clock now rides the share arm's condition and the row still decides
@@ -1450,7 +1356,7 @@ async fn holder_shapes_match_their_own_sql() {
     conn.batch_execute(HOLDER_SEED)
         .expect("failed to seed the holder schema");
 
-    let outputs = record_outputs(&holder_case());
+    let outputs = record_outputs(HOLDER_SCHEMA, &record_translator(Some(ACCESSOR)));
     let queries = outputs.tuple_queries();
 
     let (_, joined, records) =
@@ -1597,7 +1503,10 @@ async fn a_composite_key_membership_matches_its_own_sql() {
     conn.batch_execute(COMPOSITE_KEY_MEMBERSHIP_SEED)
         .expect("failed to seed the composite-key membership schema");
 
-    let outputs = record_outputs(&composite_key_membership_case());
+    let outputs = record_outputs(
+        COMPOSITE_KEY_MEMBERSHIP_SCHEMA,
+        &record_translator(Some(ACCESSOR)),
+    );
     let queries = outputs.tuple_queries();
 
     let (pure, joined, records) = assert_descriptions_match_their_sql(
@@ -1710,7 +1619,7 @@ async fn a_compound_identity_matches_between_the_sql_and_the_evaluator() {
     conn.batch_execute(COMPOUND_IDENTITY_SEED)
         .expect("failed to seed the compound identity schema");
 
-    let outputs = record_outputs(&compound_identity_case());
+    let outputs = record_outputs(COMPOUND_IDENTITY_SCHEMA, &record_translator(Some(ACCESSOR)));
     let queries = outputs.tuple_queries();
 
     let (pure, joined, records) =
@@ -1739,7 +1648,10 @@ async fn a_timestamptz_identity_matches_between_the_sql_and_the_evaluator() {
     conn.batch_execute(TIMESTAMPTZ_IDENTITY_SEED)
         .expect("failed to seed the timestamp identity schema");
 
-    let outputs = record_outputs(&timestamptz_identity_case());
+    let outputs = record_outputs(
+        TIMESTAMPTZ_IDENTITY_SCHEMA,
+        &record_translator(Some(ACCESSOR)),
+    );
     let queries = outputs.tuple_queries();
 
     let (pure, joined, records) =
@@ -2000,7 +1912,7 @@ async fn every_recipe_grants_the_subjects_the_model_grants() {
     conn.batch_execute(RECIPE_SEED)
         .expect("failed to seed the recipe schema");
 
-    let planned = record_outputs(&recipe_case());
+    let planned = record_outputs(RECIPE_SCHEMA, &record_translator(Some(ACCESSOR)));
     let reported = planned.translation().relations();
 
     let mut tuples: BTreeSet<Record> = BTreeSet::new();
@@ -2156,7 +2068,7 @@ async fn a_compound_identity_loads_and_answers_against_the_service() {
     conn.batch_execute(COMPOUND_IDENTITY_SEED)
         .expect("failed to seed the compound identity schema");
 
-    let outputs = record_outputs(&compound_identity_case());
+    let outputs = record_outputs(COMPOUND_IDENTITY_SCHEMA, &record_translator(Some(ACCESSOR)));
 
     let mut tuples: BTreeSet<Record> = BTreeSet::new();
     for query in outputs.tuple_queries() {
@@ -2252,7 +2164,7 @@ async fn a_row_naming_entry_spells_the_object_its_own_sql_writes() {
     conn.batch_execute(NAMING_SEED)
         .expect("failed to seed the naming schema");
 
-    let planned = record_outputs(&naming_case());
+    let planned = record_outputs(NAMING_SCHEMA, &record_translator(Some(ACCESSOR)));
     let naming = planned.translation().row_naming().to_vec();
     assert_eq!(
         naming.len(),
@@ -2355,7 +2267,7 @@ async fn a_partition_is_named_by_the_object_its_root_s_sql_writes() {
     conn.batch_execute(PARTITION_SEED)
         .expect("failed to seed the partitions");
 
-    let planned = record_outputs(&partition_case());
+    let planned = record_outputs(PARTITION_SCHEMA, &record_translator(Some(ACCESSOR)));
     let naming = planned.translation().row_naming().to_vec();
 
     let tables: BTreeSet<&str> = naming.iter().map(|entry| entry.table.name()).collect();
@@ -2469,7 +2381,7 @@ async fn every_judgement_together_answers_as_the_action_relation_does() {
     conn.batch_execute(REPLACEMENT_SEED)
         .expect("failed to seed the replacement schema");
 
-    let planned = record_outputs(&replacement_case());
+    let planned = record_outputs(REPLACEMENT_SCHEMA, &record_translator(Some(ACCESSOR)));
     let reported = planned.translation().action_relations();
 
     let mut tuples: BTreeSet<Record> = BTreeSet::new();

@@ -102,8 +102,7 @@ fn caller_translator(declared: &[(&str, &str)]) -> Translator {
 /// Translate a read policy with the declared request types.
 fn translate(clause: &str, declared: &[(&str, &str)]) -> Translation {
     let db = support::deployment::db(&schema(clause));
-    caller_translator(declared)
-        .translate(&db)
+    db.translate(&caller_translator(declared))
         .expect("translation plans")
 }
 
@@ -126,26 +125,12 @@ const USER_INTEGER: Declarations = &[("app.user_id", "integer")];
 const USER_UUID: Declarations = &[("app.user_id", "uuid")];
 const TENANT_UUID: Declarations = &[("app.tenant", "uuid")];
 
-const REFUSAL_CLAUSES: [&str; 2] = [
-    "owner = current_setting('app.user_id', true)::integer::text",
-    "owner_int = int_uid()",
-];
-
 fn refusal_translator() -> Translator {
     TranslatorBuilder::new(support::deployment::deployment([
         support::deployment::caller("app.user_id"),
     ]))
     .with_min_confidence(ConfidenceLevel::D)
     .build()
-}
-
-fn role_schema() -> String {
-    std::fs::read_to_string("tests/fixtures/role_in_list/input.sql")
-        .expect("fixture schema")
-        .replace(
-            "get_owner_role(auth_current_user_id(), owner_id)",
-            "get_owner_role(current_setting('app.user_id', true)::uuid, owner_id)",
-        )
 }
 
 fn role_translator(value: SettingValue) -> Translator {
@@ -162,42 +147,12 @@ fn role_translator(value: SettingValue) -> Translator {
     .build()
 }
 
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
-    let cases = CASES
-        .iter()
-        .enumerate()
-        .map(
-            |(index, (clause, declared, _))| support::catalog::CatalogCase {
-                name: format!("caller_cast/{index}/{clause}/{declared:?}"),
-                schema: format!("{}{}", support::deployment::ROLES, schema(clause)),
-                translator: caller_translator(declared),
-                session_time_zone: None,
-            },
-        );
-    let refusals = REFUSAL_CLAUSES
-        .into_iter()
-        .map(|clause| support::catalog::CatalogCase {
-            name: format!("caller_cast/refusal/{clause}"),
-            schema: format!("{}{}", support::deployment::ROLES, schema(clause)),
-            translator: refusal_translator(),
-            session_time_zone: None,
-        });
-    let roles = [DataType::Text, DataType::Uuid]
-        .into_iter()
-        .map(|data_type| support::catalog::CatalogCase {
-            name: format!("caller_cast/role/{data_type}"),
-            schema: format!("{}{}", support::deployment::ROLES, role_schema()),
-            translator: role_translator(SettingValue::Caller(data_type)),
-            session_time_zone: None,
-        });
-    cases.chain(refusals).chain(roles).collect()
-}
-
-/// Every reader of a request value, each spelling paired with the declaration that
-/// decides it. A refused spelling sits beside the accepted one it differs from by one
-/// cast or one declaration, so each refusal is shown to come from that cast.
-const CASES: &[(&str, Declarations, bool)] = &[
+#[test]
+fn every_request_reader_refuses_a_cast_that_can_rename_the_value() {
+    /// Every reader of a request value, each spelling paired with the declaration that
+    /// decides it. A refused spelling sits beside the accepted one it differs from by one
+    /// cast or one declaration, so each refusal is shown to come from that cast.
+    const CASES: &[(&str, Declarations, bool)] = &[
     // P3, direct ownership.
     ("owner = current_setting('app.user_id', true)", NONE, true),
     ("owner = current_setting('app.user_id', true)::text", NONE, true),
@@ -399,9 +354,6 @@ const CASES: &[(&str, Declarations, bool)] = &[
         false,
     ),
 ];
-
-#[test]
-fn every_request_reader_refuses_a_cast_that_can_rename_the_value() {
     let wrong: Vec<String> = CASES
         .iter()
         .filter(|(clause, declared, faithful)| {
@@ -424,7 +376,7 @@ fn constant_casts_compare_their_exact_output_with_the_request() {
     let database = support::deployment::db(&schema(
         "current_setting('app.tenant', true) = '07'::integer::text",
     ));
-    let classified = caller_translator(NONE).classify(&database);
+    let classified = database.classify(&caller_translator(NONE));
     let predicate = classified
         .iter()
         .find(|policy| policy.name() == "docs_read")
@@ -461,10 +413,12 @@ fn a_literal_beside_an_emptied_wrapper_is_judged_by_its_return_type() {
                 .expect("a setting name")
                 .may_be_unset(),
         ];
-        TranslatorBuilder::new(support::deployment::deployment(settings))
-            .with_min_confidence(ConfidenceLevel::B)
-            .build()
-            .translate(&support::deployment::db(&sql))
+        support::deployment::db(&sql)
+            .translate(
+                &TranslatorBuilder::new(support::deployment::deployment(settings))
+                    .with_min_confidence(ConfidenceLevel::B)
+                    .build(),
+            )
             .expect("translation plans")
     };
     assert!(translated_faithfully(translate(
@@ -478,11 +432,15 @@ fn a_literal_beside_an_emptied_wrapper_is_judged_by_its_return_type() {
 /// P2, a role function handed the caller.
 #[test]
 fn a_role_function_takes_the_caller_only_through_a_declared_cast() {
-    let schema = role_schema();
+    let schema = std::fs::read_to_string("tests/fixtures/role_in_list/input.sql")
+        .expect("fixture schema")
+        .replace(
+            "get_owner_role(auth_current_user_id(), owner_id)",
+            "get_owner_role(current_setting('app.user_id', true)::uuid, owner_id)",
+        );
     let db = support::deployment::db(&schema);
     let translate = |value: SettingValue| {
-        role_translator(value)
-            .translate(&db)
+        db.translate(&role_translator(value))
             .expect("translation plans")
     };
     let refused = |translation: &Translation| {
@@ -500,11 +458,15 @@ fn a_role_function_takes_the_caller_only_through_a_declared_cast() {
 /// written in the policy or in the body of the accessor it calls.
 #[test]
 fn a_refusal_names_the_type_to_declare() {
+    const REFUSAL_CLAUSES: [&str; 2] = [
+        "owner = current_setting('app.user_id', true)::integer::text",
+        "owner_int = int_uid()",
+    ];
     use rls2fga::classifier::patterns::{PatternClass, UnclassifiedExpr};
 
     for clause in REFUSAL_CLAUSES {
         let db = support::deployment::db(&schema(clause));
-        let classified = refusal_translator().classify(&db);
+        let classified = db.classify(&refusal_translator());
         let pattern = classified
             .iter()
             .find(|policy| policy.name() == "docs_read")

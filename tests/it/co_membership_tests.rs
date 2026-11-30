@@ -84,12 +84,13 @@ fn outputs(schema: &str, predicate: &str) -> Outputs {
         "{schema} CREATE POLICY users_read ON users FOR SELECT USING (
             id = {CALLER} OR {predicate});"
     ));
-    TranslatorBuilder::new(support::deployment::caller_deployment())
-        .with_min_confidence(ConfidenceLevel::B)
-        .build()
-        .translate(&db)
-        .unwrap()
-        .outputs_accepting_gaps()
+    db.translate(
+        &TranslatorBuilder::new(support::deployment::caller_deployment())
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+    )
+    .unwrap()
+    .outputs_accepting_gaps()
 }
 
 /// The records one row of `table_name` derives, whatever type they name.

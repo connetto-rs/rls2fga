@@ -18,19 +18,6 @@ CREATE POLICY docs_owner ON docs FOR SELECT USING (owner = current_user);
 GRANT SELECT ON docs TO reader, writer;
 ";
 
-/// The owner check of [`DOCS`] spelled inside an invoker function the classifier inlines.
-const DOCS_THROUGH_A_FUNCTION: &str = "
-CREATE TABLE docs(id INT PRIMARY KEY, owner TEXT NOT NULL);
-CREATE FUNCTION owns(o TEXT) RETURNS BOOLEAN LANGUAGE sql AS 'SELECT o = current_user';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT USING (owns(owner));
-";
-
-const ROLE_COMPARISON: &str = "
-             CREATE TABLE docs(id INT PRIMARY KEY);
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY readers ON docs FOR SELECT USING (current_user = 'reader');";
-
 fn role_schema(schema: &str) -> String {
     format!("{ACTING_ROLES}{schema}")
 }
@@ -49,9 +36,17 @@ fn role_translator(level: ConfidenceLevel) -> rls2fga::translator::Translator {
 /// spells the keyword or a function body it inlines does.
 #[test]
 fn each_acting_role_reads_current_user_as_its_own_name() {
-    for schema in [DOCS, DOCS_THROUGH_A_FUNCTION] {
+    for schema in [
+        DOCS,
+        "
+CREATE TABLE docs(id INT PRIMARY KEY, owner TEXT NOT NULL);
+CREATE FUNCTION owns(o TEXT) RETURNS BOOLEAN LANGUAGE sql AS 'SELECT o = current_user';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owns(owner));
+",
+    ] {
         let classified =
-            role_translator(ConfidenceLevel::D).classify(&deployment::db(&role_schema(schema)));
+            deployment::db(&role_schema(schema)).classify(&role_translator(ConfidenceLevel::D));
         let compared: Vec<(Option<&str>, &str)> = classified
             .iter()
             .map(|policy| {
@@ -86,8 +81,13 @@ fn each_acting_role_reads_current_user_as_its_own_name() {
 /// true for the role it names and false for every other.
 #[test]
 fn a_role_name_comparison_is_a_constant_per_acting_role() {
-    let classified = role_translator(ConfidenceLevel::D)
-        .classify(&deployment::db(&role_schema(ROLE_COMPARISON)));
+    let classified = deployment::db(&role_schema(
+        "
+             CREATE TABLE docs(id INT PRIMARY KEY);
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY readers ON docs FOR SELECT USING (current_user = 'reader');",
+    ))
+    .classify(&role_translator(ConfidenceLevel::D));
     let constants: Vec<(Option<&str>, bool)> = classified
         .iter()
         .map(|policy| {
@@ -110,8 +110,8 @@ fn a_role_name_comparison_is_a_constant_per_acting_role() {
 /// sees follow the role it acts as.
 #[test]
 fn each_acting_role_gets_its_own_branch() {
-    let model = role_translator(ConfidenceLevel::B)
-        .translate(&deployment::db(&role_schema(DOCS)))
+    let model = deployment::db(&role_schema(DOCS))
+        .translate(&role_translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -121,26 +121,6 @@ fn each_acting_role_gets_its_own_branch() {
             && can_select.contains("acting_writer from request_gate"),
         "each acting role reads through its own branch:\n{model}"
     );
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    [
-        ("owner", DOCS, ConfidenceLevel::D),
-        ("function", DOCS_THROUGH_A_FUNCTION, ConfidenceLevel::D),
-        ("comparison", ROLE_COMPARISON, ConfidenceLevel::D),
-        ("owner-planned", DOCS, ConfidenceLevel::B),
-    ]
-    .into_iter()
-    .map(
-        |(name, schema, level)| crate::support::catalog::CatalogCase {
-            name: format!("role-keyword/{name}"),
-            schema: format!("{}{}", deployment::ROLES, role_schema(schema)),
-            translator: role_translator(level),
-            session_time_zone: None,
-        },
-    )
-    .collect()
 }
 
 #[cfg(all(not(target_os = "windows"), feature = "client"))]

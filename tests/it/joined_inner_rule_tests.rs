@@ -13,23 +13,20 @@ use crate::support::deployment::{db, translator_builder};
 
 const CALLER: &str = "current_setting('app.user_id', true)";
 
-/// `orders.customer_id` keys `customers`, and `line_items` is the guarded table.
-fn schema(customer_fk: &str) -> String {
-    format!(
-        "CREATE TABLE orgs (id TEXT PRIMARY KEY);
-         CREATE TABLE customers (id TEXT PRIMARY KEY, org_id TEXT REFERENCES orgs(id));
-         CREATE TABLE orders (id TEXT PRIMARY KEY, customer_id TEXT {customer_fk});
-         CREATE TABLE line_items (id TEXT PRIMARY KEY, order_id TEXT REFERENCES orders(id));
-         ALTER TABLE line_items ENABLE ROW LEVEL SECURITY;"
-    )
-}
-
 const WITH_FK: &str = "REFERENCES customers(id)";
 
 fn policy_schema(customer_fk: &str, using: &str) -> String {
     format!(
         "{}\nCREATE POLICY p ON line_items FOR SELECT USING ({using});",
-        schema(customer_fk)
+        {
+            format!(
+                "CREATE TABLE orgs (id TEXT PRIMARY KEY);
+         CREATE TABLE customers (id TEXT PRIMARY KEY, org_id TEXT REFERENCES orgs(id));
+         CREATE TABLE orders (id TEXT PRIMARY KEY, customer_id TEXT {customer_fk});
+         CREATE TABLE line_items (id TEXT PRIMARY KEY, order_id TEXT REFERENCES orders(id));
+         ALTER TABLE line_items ENABLE ROW LEVEL SECURITY;"
+            )
+        }
     )
 }
 
@@ -47,8 +44,8 @@ fn translate_qualified(customer_fk: &str, using: &str) -> (String, String) {
 
 fn translate_sql(sql: &str) -> (String, String) {
     let db = db(sql);
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     (outputs.model(), format_tuples(outputs.tuple_queries()))
@@ -92,32 +89,6 @@ fn negated_join(comparison: &str) -> String {
     format!(
         "order_id IN (SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id \
          WHERE NOT ({comparison} = {CALLER}))"
-    )
-}
-
-const OUTER_JOINS: [&str; 4] = [
-    "LEFT JOIN",
-    "LEFT OUTER JOIN",
-    "RIGHT JOIN",
-    "FULL OUTER JOIN",
-];
-const SELF_JOIN_SOURCES: [&str; 2] = [
-    "memberships first_member JOIN memberships second_member \
-     ON first_member.doc_id = second_member.doc_id",
-    "(memberships first_member JOIN memberships second_member \
-     ON first_member.doc_id = second_member.doc_id)",
-];
-
-fn self_join_schema(source: &str) -> String {
-    format!(
-        "CREATE TABLE docs (id TEXT PRIMARY KEY);
-         CREATE TABLE memberships (doc_id TEXT REFERENCES docs(id), user_id TEXT);
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY p ON docs FOR SELECT USING (
-             EXISTS (SELECT 1 FROM {source}
-                     WHERE first_member.doc_id = docs.id
-                       AND first_member.user_id = {CALLER}
-                       AND second_member.user_id = {CALLER}));"
     )
 }
 
@@ -170,7 +141,12 @@ fn a_join_that_can_drop_a_row_is_not_rewritten() {
 /// `NULL = <caller>` grants nobody, so the rewritten comparison is a different question.
 #[test]
 fn an_outer_join_is_not_rewritten() {
-    for spelling in OUTER_JOINS {
+    for spelling in [
+        "LEFT JOIN",
+        "LEFT OUTER JOIN",
+        "RIGHT JOIN",
+        "FULL OUTER JOIN",
+    ] {
         let (model, _) = translate(WITH_FK, &joined(spelling, "c.id", "id"));
         assert!(
             refused(&model),
@@ -252,9 +228,25 @@ fn grouped_joins_preserve_refusals() {
 
 #[test]
 fn grouped_membership_self_joins_remain_ambiguous() {
-    for source in SELF_JOIN_SOURCES {
-        let database = db(&self_join_schema(source));
-        let classified = translator(ConfidenceLevel::D).classify(&database);
+    for source in [
+        "memberships first_member JOIN memberships second_member \
+     ON first_member.doc_id = second_member.doc_id",
+        "(memberships first_member JOIN memberships second_member \
+     ON first_member.doc_id = second_member.doc_id)",
+    ] {
+        let database = db(&{
+            format!(
+                "CREATE TABLE docs (id TEXT PRIMARY KEY);
+         CREATE TABLE memberships (doc_id TEXT REFERENCES docs(id), user_id TEXT);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p ON docs FOR SELECT USING (
+             EXISTS (SELECT 1 FROM {source}
+                     WHERE first_member.doc_id = docs.id
+                       AND first_member.user_id = {CALLER}
+                       AND second_member.user_id = {CALLER}));"
+            )
+        });
+        let classified = database.classify(&translator(ConfidenceLevel::D));
         let [policy] = classified.as_slice() else {
             panic!("expected one policy");
         };
@@ -281,7 +273,7 @@ fn a_refused_rule_through_the_join_is_explained_as_the_parent_rule() {
 
 fn refusal_reason(using: &str) -> String {
     let db = db(&policy_schema(WITH_FK, using));
-    let classified = translator(ConfidenceLevel::D).classify(&db);
+    let classified = db.classify(&translator(ConfidenceLevel::D));
     let [policy] = classified.as_slice() else {
         panic!("expected one policy");
     };
@@ -289,80 +281,4 @@ fn refusal_reason(using: &str) -> String {
         PatternClass::Unknown(UnclassifiedExpr { reason, .. }) => reason.clone(),
         other => panic!("expected a refusal, got {other:?}"),
     }
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    let mut cases = Vec::new();
-    let mut add = |name: String, schema: String, confidence| {
-        cases.push(crate::support::catalog::CatalogCase {
-            name: format!("joined_inner_rule/{name}"),
-            schema: format!("{}{schema}", crate::support::deployment::ROLES),
-            translator: translator(confidence),
-            session_time_zone: None,
-        });
-    };
-    for (name, predicate) in [
-        ("unjoined", unjoined()),
-        ("explicit", joined("JOIN", "c.id", "id")),
-        ("comma", comma_join()),
-        ("grouped", grouped_join("JOIN")),
-        ("beside_key", joined("JOIN", "c.org_id", "org_id")),
-        ("unnamed_column", joined("JOIN", "c.org_id", "id")),
-        ("second_hop", second_hop()),
-    ] {
-        add(
-            name.to_owned(),
-            policy_schema(WITH_FK, &predicate),
-            ConfidenceLevel::B,
-        );
-    }
-    add(
-        "unkeyed".to_owned(),
-        policy_schema("", &joined("JOIN", "c.id", "id")),
-        ConfidenceLevel::B,
-    );
-    for join in OUTER_JOINS {
-        add(
-            join.to_owned(),
-            policy_schema(WITH_FK, &joined(join, "c.id", "id")),
-            ConfidenceLevel::B,
-        );
-    }
-    for foreign_key in ["", WITH_FK] {
-        add(
-            format!("ignored_join/{foreign_key}"),
-            policy_schema(foreign_key, &joined("JOIN", "o.customer_id", "id")),
-            ConfidenceLevel::B,
-        );
-    }
-    for join in ["JOIN", "LEFT JOIN"] {
-        add(
-            format!("grouped_unkeyed/{join}"),
-            policy_schema("", &grouped_join(join)),
-            ConfidenceLevel::B,
-        );
-        if join == "LEFT JOIN" {
-            add(
-                "grouped_left_keyed".to_owned(),
-                policy_schema(WITH_FK, &grouped_join(join)),
-                ConfidenceLevel::B,
-            );
-        }
-    }
-    for (index, source) in SELF_JOIN_SOURCES.into_iter().enumerate() {
-        add(
-            format!("self_join/{index}"),
-            self_join_schema(source),
-            ConfidenceLevel::D,
-        );
-    }
-    for comparison in ["o.customer_id", "c.id"] {
-        add(
-            format!("negated/{comparison}"),
-            policy_schema(WITH_FK, &negated_join(comparison)),
-            ConfidenceLevel::D,
-        );
-    }
-    cases
 }

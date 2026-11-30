@@ -36,9 +36,8 @@ fn set_caller() -> SessionSetting {
 
 fn classify(caller: SessionSetting, clause: &str) -> ClassifiedExpr {
     let sql = format!("{GRANTS} CREATE POLICY grants_read ON grants FOR SELECT USING ({clause});");
-    TranslatorBuilder::new(deployment([caller]))
-        .build()
-        .classify(&db(&sql))
+    db(&sql)
+        .classify(&TranslatorBuilder::new(deployment([caller])).build())
         .into_iter()
         .find(|policy| policy.name() == "grants_read")
         .and_then(|policy| policy.using_classification().cloned())
@@ -222,9 +221,8 @@ fn the_report_names_the_column_compared_with_the_caller() {
         "{GRANTS} CREATE POLICY grants_read ON grants FOR SELECT \
          USING (shared AND user_id IS DISTINCT FROM (SELECT authz.caller_id()));"
     );
-    let report = TranslatorBuilder::new(deployment([unset_caller()]))
-        .build()
-        .translate(&db(&sql))
+    let report = db(&sql)
+        .translate(&TranslatorBuilder::new(deployment([unset_caller()])).build())
         .expect("the schema translates")
         .outputs()
         .expect("every clause should translate")

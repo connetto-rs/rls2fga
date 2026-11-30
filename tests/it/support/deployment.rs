@@ -4,12 +4,14 @@
 use std::collections::BTreeMap;
 
 use rls2fga::parser::sql_parser::{
-    self, Deployment, JsonField, ParserDB, RowField, SessionSetting, SetPacking, SettingValue,
+    self, Deployment, JsonField, RowField, SessionSetting, SetPacking, SettingValue,
 };
 use rls2fga::translator::TranslatorBuilder;
 use sqlparser::ast::DataType;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
+
+use super::catalog::{rejected, Schema};
 
 /// The role every test request logs in as.
 pub(crate) const LOGIN_ROLE: &str = "app_login";
@@ -88,19 +90,20 @@ pub(crate) fn translator_builder() -> TranslatorBuilder {
 }
 
 /// Parse `sql` with the fixture roles and their default table privileges.
-pub(crate) fn db(sql: &str) -> ParserDB {
-    sql_parser::parse_schema(&format!("{ROLES}{sql}")).expect("schema should parse")
+pub(crate) fn db(sql: &str) -> Schema {
+    Schema::parse(&format!("{ROLES}{sql}")).expect("schema should parse")
 }
 
 /// Return the unresolved column, or the relation its qualifier names, that makes `sql`
 /// invalid.
 pub(crate) fn unknown_column(sql: &str) -> String {
-    match sql_parser::parse_schema(&format!("{ROLES}{sql}")) {
-        Err(sql_parser::SchemaError::Schema(sql_traits::errors::Error::UnknownColumn {
-            reference,
-        })) => reference.to_string(),
-        Err(error) => panic!("expected an unknown column error, got {error:?}"),
-        Ok(_) => panic!("expected an unknown column error, but the schema parsed"),
+    match rejected(&format!("{ROLES}{sql}")) {
+        sql_parser::SchemaError::Schema(sql_traits::errors::Error::UnknownColumn { reference }) => {
+            reference.to_string()
+        }
+        error @ sql_parser::SchemaError::Schema(_) => {
+            panic!("expected an unknown column error, got {error:?}")
+        }
     }
 }
 

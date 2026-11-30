@@ -15,7 +15,7 @@ use rls2fga::types::{
 };
 use sqlparser::ast::DataType;
 
-use crate::support::catalog::CatalogCase;
+use crate::support::catalog::Schema;
 use crate::support::deployment::{
     caller, delimited_set, deployment, principal, scalar, text_row_set, typed_caller, typed_scalar,
     ROLES,
@@ -79,8 +79,8 @@ pub(crate) fn translator(min_confidence: ConfidenceLevel, helpers: &[&str]) -> T
 }
 
 pub(crate) fn model(sql: &str, helpers: &[&str]) -> String {
-    translator(ConfidenceLevel::B, helpers)
-        .translate(&db_of(sql))
+    db_of(sql)
+        .translate(&translator(ConfidenceLevel::B, helpers))
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate")
@@ -88,9 +88,10 @@ pub(crate) fn model(sql: &str, helpers: &[&str]) -> String {
         .clone()
 }
 
-fn case_model(case: &CatalogCase) -> String {
-    case.translator
-        .translate(&case.source().expect("schema should parse"))
+fn case_model(case: &(String, String, Translator)) -> String {
+    Schema::parse(&case.1)
+        .expect("schema should parse")
+        .translate(&case.2)
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate")
@@ -100,8 +101,8 @@ fn case_model(case: &CatalogCase) -> String {
 
 /// The `USING` classification of the policy named `policy`.
 pub(crate) fn using_of(sql: &str, helpers: &[&str], policy: &str) -> ClassifiedExpr {
-    translator(ConfidenceLevel::B, helpers)
-        .classify(&db_of(sql))
+    db_of(sql)
+        .classify(&translator(ConfidenceLevel::B, helpers))
         .into_iter()
         .find(|classified| classified.name() == policy)
         .unwrap_or_else(|| panic!("{policy} should classify"))
@@ -110,9 +111,10 @@ pub(crate) fn using_of(sql: &str, helpers: &[&str], policy: &str) -> ClassifiedE
         .clone()
 }
 
-fn case_using_of(case: &CatalogCase, policy: &str) -> ClassifiedExpr {
-    case.translator
-        .classify(&case.source().expect("schema should parse"))
+fn case_using_of(case: &(String, String, Translator), policy: &str) -> ClassifiedExpr {
+    Schema::parse(&case.1)
+        .expect("schema should parse")
+        .classify(&case.2)
         .into_iter()
         .find(|classified| classified.name() == policy)
         .unwrap_or_else(|| panic!("{policy} should classify"))
@@ -130,7 +132,7 @@ pub(crate) fn refusal_of(sql: &str, helpers: &[&str], policy: &str) -> String {
     }
 }
 
-fn case_refusal_of(case: &CatalogCase, policy: &str) -> String {
+fn case_refusal_of(case: &(String, String, Translator), policy: &str) -> String {
     let classified = case_using_of(case, policy);
     assert_eq!(classified.confidence, ConfidenceLevel::D, "{classified:?}");
     match classified.pattern {
@@ -141,7 +143,15 @@ fn case_refusal_of(case: &CatalogCase, policy: &str) -> String {
 
 #[test]
 fn a_policy_on_the_level_itself_reads_the_call_relation() {
-    let case = level_case();
+    let case = {
+        let sql = format!(
+            "{LEVELS}{OWNER_READS}
+         ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY projects_read ON projects FOR SELECT USING (
+           id = ANY (ARRAY(SELECT authz.projects_with('read'))));"
+        );
+        standard_case("level_case", &sql, BOTH)
+    };
     assert_eq!(
         relation_definition(&case_model(&case), "projects", "can_select").as_deref(),
         Some("projects_with_read and acting_app_user from request_gate")
@@ -150,7 +160,31 @@ fn a_policy_on_the_level_itself_reads_the_call_relation() {
 
 #[test]
 fn every_spelling_of_set_membership_reads_alike() {
-    let mut cases = membership_cases().into_iter();
+    let mut cases = [
+        "project_id = ANY (ARRAY(SELECT authz.projects_with('read')))",
+        "orders.project_id IN (SELECT authz.projects_with('read'))",
+        "project_id = ANY (SELECT authz.projects_with('read'))",
+        "(project_id) = ANY (ARRAY(SELECT authz.projects_with('read')))",
+        "project_id IN (SELECT p.id FROM authz.projects_with('read') p(id))",
+        "project_id IN (SELECT id FROM authz.projects_with('read') AS p (id))",
+        "project_id = ANY (ARRAY(SELECT p FROM authz.projects_with('read') p))",
+        "project_id IN (SELECT projects_with FROM authz.projects_with('read'))",
+        "project_id IN (SELECT * FROM authz.projects_with('read'))",
+        "project_id IN (SELECT p.* FROM authz.projects_with('read') p)",
+        "project_id = ANY (ARRAY(SELECT * FROM authz.projects_with('read') AS p (id)))",
+    ]
+    .into_iter()
+    .map(|membership| {
+        standard_case(
+            membership,
+            &format!(
+                "{LEVELS}{OWNER_READS}
+             ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY orders_read ON orders FOR SELECT USING ({membership});"
+            ),
+            BOTH,
+        )
+    });
     let array = case_model(&cases.next().expect("array membership case"));
     for case in cases {
         assert_eq!(case_model(&case), array);
@@ -213,10 +247,17 @@ fn a_call_in_from_projecting_or_filtering_its_rows_is_not_the_declared_set() {
 
 #[test]
 fn an_owner_lacking_select_is_refused_naming_the_table() {
-    let case = missing_select_case();
-    let notes = case
-        .translator
-        .translate(&case.source().expect("schema should parse"))
+    let case = {
+        catalog_case(
+            "missing_select",
+            &format!("{LEVELS}{ORDERS}"),
+            ConfidenceLevel::D,
+            BOTH,
+        )
+    };
+    let notes = Schema::parse(&case.1)
+        .expect("schema should parse")
+        .translate(&case.2)
         .expect("the schema should plan")
         .outputs_accepting_gaps()
         .notes()
@@ -265,20 +306,22 @@ fn a_principal_kind_no_type_name_spells_is_refused() {
          CREATE POLICY orders_read ON orders FOR SELECT USING (
            project_id = ANY (ARRAY(SELECT authz.installed_projects())));"
     );
-    let classified = TranslatorBuilder::new(deployment([
-        caller("app.user_id"),
-        principal("app.installation_id", "self", DataType::Text),
-    ]))
-    .with_min_confidence(ConfidenceLevel::B)
-    .with_declared_helpers(["authz.installed_projects"])
-    .build()
-    .classify(&db_of(&sql))
-    .into_iter()
-    .find(|classified| classified.name() == "orders_read")
-    .expect("orders_read should classify")
-    .using_classification()
-    .expect("USING should classify")
-    .clone();
+    let classified = db_of(&sql)
+        .classify(
+            &TranslatorBuilder::new(deployment([
+                caller("app.user_id"),
+                principal("app.installation_id", "self", DataType::Text),
+            ]))
+            .with_min_confidence(ConfidenceLevel::B)
+            .with_declared_helpers(["authz.installed_projects"])
+            .build(),
+        )
+        .into_iter()
+        .find(|classified| classified.name() == "orders_read")
+        .expect("orders_read should classify")
+        .using_classification()
+        .expect("USING should classify")
+        .clone();
     assert_eq!(classified.confidence, ConfidenceLevel::D, "{classified:?}");
     let PatternClass::Unknown(UnclassifiedExpr { reason, .. }) = classified.pattern else {
         panic!(
@@ -294,7 +337,28 @@ fn a_principal_kind_no_type_name_spells_is_refused() {
 
 #[test]
 fn a_union_of_calls_is_refused() {
-    let case = union_case();
+    let case = {
+        let sql = format!(
+            "{LEVELS}{OWNER_READS}
+         CREATE FUNCTION authz.owners_with(min_role TEXT) RETURNS SETOF TEXT
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+           SELECT authz.teams_with(min_role) UNION SELECT authz.projects_with(min_role)
+         $$;
+         ALTER FUNCTION authz.owners_with(TEXT) OWNER TO authz_owner;
+         ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY orders_read ON orders FOR SELECT USING (
+           project_id = ANY (ARRAY(SELECT authz.owners_with('read'))));"
+        );
+        standard_case(
+            "union_case",
+            &sql,
+            &[
+                "authz.owners_with",
+                "authz.projects_with",
+                "authz.teams_with",
+            ],
+        )
+    };
     let reason = case_refusal_of(&case, "orders_read");
     assert!(reason.contains("authz.owners_with"), "{reason}");
 }
@@ -303,7 +367,15 @@ fn a_union_of_calls_is_refused() {
 /// would grant on a key of the wrong table.
 #[test]
 fn a_column_naming_other_rows_is_refused() {
-    let case = wrong_rows_case();
+    let case = {
+        let sql = format!(
+            "{LEVELS}{OWNER_READS}
+         ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY orders_read ON orders FOR SELECT USING (
+           project_id = ANY (ARRAY(SELECT authz.teams_with('read'))));"
+        );
+        standard_case("wrong_rows_case", &sql, BOTH)
+    };
     let reason = case_refusal_of(&case, "orders_read");
     assert!(
         reason.contains("'public.projects'") && reason.contains("'public.teams'"),
@@ -321,8 +393,61 @@ const PROJECT_ROLE: &str =
 /// would grant the roles the check seems to list rather than the ones rows hold.
 #[test]
 fn a_role_column_not_closed_to_literals_keeps_the_body_condition() {
-    for fixture in role_cases() {
-        let case = &fixture.name;
+    for fixture in {
+        let role = |definition: &str| {
+            PROJECT_ROLE.replace(
+                "role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin'))",
+                definition,
+            )
+        };
+        let cases = [
+        ("nullable", role("role TEXT CHECK (role IN ('read', 'write', 'admin'))"), ""),
+        ("lowered", role("role TEXT NOT NULL CHECK (lower(role) IN ('read', 'write', 'admin'))"), ""),
+        ("computed element", role("role TEXT NOT NULL CHECK (role IN ('read', 'write', lower('ADMIN')))"), ""),
+        ("renaming cast", role("role TEXT NOT NULL CHECK (role::varchar(4) IN ('read', 'writ', 'admi'))"), ""),
+        ("no list", role("role TEXT NOT NULL CHECK (length(role) > 0)"), ""),
+        // `NULL` in the list lets any value pass the check.
+        ("null element", role("role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin', NULL))"), ""),
+        ("array literal", role("role TEXT NOT NULL CHECK (role = ANY ('{read,write,admin}'::text[]))"), ""),
+        (
+            "two closed columns",
+            role("role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')), kind TEXT NOT NULL CHECK (kind IN ('person'))"),
+            "",
+        ),
+        (
+            "two closed columns with equality",
+            role("role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')), kind TEXT NOT NULL CHECK (kind = 'person')"),
+            "",
+        ),
+        (
+            "two closed columns with reversed equality",
+            role("role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')), kind TEXT NOT NULL CHECK ('person' = kind)"),
+            "",
+        ),
+        (
+            "two closed columns with text equality",
+            role("role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')), kind TEXT NOT NULL CHECK ((kind::text) = ('person'::text))"),
+            "",
+        ),
+        ("null equality", role("role TEXT NOT NULL CHECK (role = NULL)"), ""),
+        ("renaming equality", role("role TEXT NOT NULL CHECK (role::varchar(4) = 'read')"), ""),
+        (
+            "not validated",
+            role("role TEXT NOT NULL"),
+            "ALTER TABLE project_grants ADD CONSTRAINT role_closed
+               CHECK (role IN ('read', 'write', 'admin')) NOT VALID;",
+        ),
+    ];
+        cases.into_iter().map(|(name, project_grants, after)| {
+            standard_case(
+                name,
+                &format!("{LEVELS}{after}{OWNER_READS}{ORDERS}")
+                    .replace(PROJECT_ROLE, &project_grants),
+                BOTH,
+            )
+        })
+    } {
+        let case = &fixture.0;
         let PatternClass::P20DeclaredHelper(helper) =
             case_using_of(&fixture, "orders_update").pattern
         else {
@@ -381,8 +506,8 @@ fn a_null_test_on_a_grant_column_keeps_its_rows() {
     ] {
         assert!(predicates.contains(&kept), "{kept:?} in {predicates:?}");
     }
-    let outputs = translator(ConfidenceLevel::B, BOTH)
-        .translate(&db_of(&sql))
+    let outputs = db_of(&sql)
+        .translate(&translator(ConfidenceLevel::B, BOTH))
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate");
@@ -405,15 +530,32 @@ fn a_null_test_on_a_grant_column_keeps_its_rows() {
 /// and the policy with the literal cast and the call aliased.
 #[test]
 fn the_dumped_spelling_reads_as_the_written_one() {
-    let translate = |case: &CatalogCase| {
-        case.translator
-            .translate(&case.source().expect("schema should parse"))
+    let translate = |case: &(String, String, Translator)| {
+        Schema::parse(&case.1)
+            .expect("schema should parse")
+            .translate(&case.2)
             .expect("the schema should plan")
             .outputs()
             .expect("every clause should translate")
     };
     let written = translate(&orders_case(BOTH));
-    let dumped = dumped_case();
+    let dumped = {
+        let mut case = orders_case(BOTH);
+        case.1 = case.1
+        .replace(
+            "CHECK (role IN ('read', 'write', 'admin'))",
+            // `read` twice, which the closed domain holds once.
+            "CONSTRAINT role_check CHECK ((role = ANY (ARRAY['read'::text, 'write'::text, 'admin'::text, 'read'::text])))",
+        )
+        .replace(
+            "project_id = ANY (ARRAY(SELECT authz.projects_with('read')))",
+            "(project_id = ANY (ARRAY( SELECT authz.projects_with('read'::text) AS projects_with)))",
+        )
+        .replace("authz.projects_with", "\"authz\".\"projects_with\"")
+        .replace("authz.teams_with", "\"authz\".\"teams_with\"");
+        case.0 = "declared_helper::dumped".into();
+        case
+    };
     let dumped = translate(&dumped);
     assert_eq!(dumped.model(), written.model());
     assert_eq!(dumped.report(), written.report());
@@ -464,8 +606,8 @@ fn enum_role_grants(using: &str) -> String {
 fn a_literal_cast_to_its_parameter_type_reads_as_the_bare_literal() {
     let helpers = ["authz.docs_with", "authz.docs_within", "authz.docs_named"];
     let translate = |using: &str| {
-        translator(ConfidenceLevel::B, &helpers)
-            .translate(&db_of(&enum_role_grants(using)))
+        db_of(&enum_role_grants(using))
+            .translate(&translator(ConfidenceLevel::B, &helpers))
             .expect("the schema should plan")
             .outputs()
             .expect("every clause should translate")
@@ -529,9 +671,9 @@ fn a_literal_cast_to_its_parameter_type_reads_as_the_bare_literal() {
 #[test]
 fn the_report_names_the_helper_call() {
     let case = orders_case(BOTH);
-    let report = case
-        .translator
-        .translate(&case.source().expect("schema should parse"))
+    let report = Schema::parse(&case.1)
+        .expect("schema should parse")
+        .translate(&case.2)
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate")
@@ -563,24 +705,84 @@ fn a_column_named_through_its_table_reads_as_the_bare_column() {
 /// where the helper is the reason.
 #[test]
 fn every_unproven_call_is_refused() {
-    for (table, using, reason) in named_unproven_calls() {
+    for (table, using, reason) in {
+        [
+        (
+            "orders",
+            "project_id = ANY (ARRAY(SELECT authz.projects_with(current_setting('app.tenant', true))))",
+            "which is not a literal",
+        ),
+        (
+            "orders",
+            "title = ANY (ARRAY(SELECT authz.mixed()))",
+            "names no row",
+        ),
+        (
+            "projects",
+            "team_id = ANY (ARRAY(SELECT authz.misparented('read')))",
+            "column 'team_id' names rows of 'public.teams'",
+        ),
+        (
+            "orders",
+            "project_id = ANY (ARRAY(SELECT authz.projects_with(min_role => 'read')))",
+            "which is not a literal",
+        ),
+    ]
+    } {
         let refused = case_refusal_of(&unproven_case(table, using), &format!("{table}_read"));
         assert!(refused.contains(reason), "`{using}`: {refused}");
     }
 
-    let refused = case_refusal_of(&overloaded_case(), "orders_read");
+    let refused = case_refusal_of(
+        &{
+            let mut case = unproven_case(
+                "orders",
+                "project_id = ANY (ARRAY(SELECT authz.projects_with('read')))",
+            );
+            case.0 = "declared_helper::overloaded".into();
+            case.1.push_str(
+                "CREATE FUNCTION authz.projects_with(min_role INT) RETURNS SETOF TEXT
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$ SELECT NULL::text $$;",
+            );
+            case
+        },
+        "orders_read",
+    );
     assert!(refused.contains("more than one declaration"), "{refused}");
     assert!(refused.contains("'authz.projects_with'"), "{refused}");
 
-    for using in unnamed_unproven_calls() {
+    for using in {
+        [
+            "NOT (project_id = ANY (ARRAY(SELECT authz.projects_with('read'))))",
+            "lower(project_id) = ANY (ARRAY(SELECT authz.projects_with('read')))",
+            "project_id IN (SELECT 'P1')",
+            "project_id = ANY (ARRAY(SELECT current_date::text))",
+        ]
+    } {
         case_refusal_of(&unproven_case("orders", using), "orders_read");
     }
     let invalid = unproven_case("orders", "project_id = ANY (ARRAY(SELECT current_date))");
     assert!(invalid.source().is_err());
 
     // A column whose foreign keys name two tables, or a non-key, names no one row.
-    for case in ambiguous_key_cases() {
-        let keys = &case.name;
+    for case in {
+        [
+            "ALTER TABLE orders ADD FOREIGN KEY (project_id) REFERENCES teams (id);",
+            "ALTER TABLE projects ADD COLUMN code TEXT NOT NULL UNIQUE;
+         ALTER TABLE orders ADD FOREIGN KEY (project_id) REFERENCES projects (code);",
+        ]
+        .into_iter()
+        .map(|keys| {
+            let mut case = unproven_case(
+                "orders",
+                "project_id = ANY (ARRAY(SELECT authz.projects_with('read')))",
+            );
+            case.0 = format!("declared_helper::ambiguous_keys::{keys}");
+            case.1.push_str(keys);
+            case
+        })
+    } {
+        let keys = &case.0;
         let refused = case_refusal_of(&case, "orders_read");
         assert!(refused.contains("names no row"), "{keys}: {refused}");
     }
@@ -727,8 +929,62 @@ fn a_grant_column_its_keys_pair_with_no_one_table_key_is_refused() {
 
 #[test]
 fn helper_constraints_preserve_supported_conditions_or_refuse() {
-    for (case, reason) in constrained_cases() {
-        let body = &case.name;
+    for (case, reason) in {
+        [
+        (
+            "SELECT team_id FROM public.team_grants",
+            None,
+        ),
+        (
+            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND state = current_setting('app.user_id', true)",
+            Some("beside another comparison"),
+        ),
+        (
+            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND state = current_setting('app.tenant', true)",
+            Some("beside another comparison"),
+        ),
+        (
+            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND role = 'read' AND state = 'active'",
+            None,
+        ),
+        (
+            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND state IS NULL",
+            None,
+        ),
+        (
+            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND expires_at > now()",
+            None,
+        ),
+        (
+            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND current_setting('app.user_id', true) <> 'blocked'",
+            None,
+        ),
+        (
+            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND NOT EXISTS (SELECT 1 FROM public.team_blocks WHERE team_blocks.team_id = team_grants.team_id)",
+            Some("team_blocks"),
+        ),
+        (
+            "SELECT grant_row.team_id FROM public.team_grants grant_row JOIN public.teams team ON team.id = grant_row.team_id WHERE grant_row.principal_id = current_setting('app.user_id', true)",
+            None,
+        ),
+    ].into_iter().map(|(body, reason)| {
+        let schema = format!(
+            "{LEVELS}{OWNER_READS}
+             ALTER TABLE team_grants ADD COLUMN state TEXT;
+             ALTER TABLE team_grants ADD COLUMN expires_at TIMESTAMPTZ;
+             CREATE TABLE team_blocks (team_id TEXT);
+             GRANT SELECT ON teams, team_blocks TO authz_owner;
+             CREATE FUNCTION authz.constrained() RETURNS SETOF TEXT
+             LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$ {body} $$;
+             ALTER FUNCTION authz.constrained() OWNER TO authz_owner;
+             ALTER TABLE teams ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY teams_read ON teams FOR SELECT USING (
+               id IN (SELECT authz.constrained()));"
+        );
+        (standard_case(body, &schema, &["authz.constrained"]), reason)
+    })
+    } {
+        let body = &case.0;
         if let Some(reason) = reason {
             let refused = case_refusal_of(&case, "teams_read");
             assert!(refused.contains(reason), "{body}\n{refused}");
@@ -770,7 +1026,15 @@ fn helper_constraints_preserve_supported_conditions_or_refuse() {
 #[test]
 fn repeated_caller_comparisons_preserve_the_grant() {
     let original = orders_case(BOTH);
-    let repeated = repeated_caller_case();
+    let repeated = {
+        let mut case = orders_case(BOTH);
+        case.0 = "declared_helper::repeated_caller".into();
+        case.1 = case.1.replace(
+        "g.principal_id = current_setting('app.user_id', true)",
+        "g.principal_id = current_setting('app.user_id', true) AND g.principal_id = current_setting('app.user_id', true)",
+    );
+        case
+    };
     assert_eq!(
         case_using_of(&original, "orders_read"),
         case_using_of(&repeated, "orders_read")
@@ -805,11 +1069,65 @@ fn a_scalar_request_comparison_is_preserved() {
 /// parent arm too, and a compared table whose rows have no key has nothing to bridge.
 #[test]
 fn a_call_returning_nothing_denies() {
-    for (case, expected) in empty_cases() {
-        let using = &case.name;
-        let dsl = case
-            .translator
-            .translate(&case.source().expect("schema should parse"))
+    for (case, expected) in {
+        let sql = |orders: &str, using: &str| {
+            format!(
+            "{}{OWNER_READS}
+             CREATE FUNCTION authz.teams_as(r TEXT) RETURNS SETOF TEXT
+             LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+               SELECT g.team_id FROM public.team_grants g
+               WHERE g.principal_id = current_setting('app.user_id', true) AND g.role = r
+             $$;
+             CREATE FUNCTION authz.projects_as(r TEXT) RETURNS SETOF TEXT
+             LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+               SELECT g.project_id FROM public.project_grants g
+               WHERE g.principal_id = current_setting('app.user_id', true) AND g.role = r
+               UNION
+               SELECT p.id FROM public.projects p WHERE p.team_id IN (SELECT authz.teams_as(r))
+             $$;
+             ALTER FUNCTION authz.teams_as(TEXT) OWNER TO authz_owner;
+             ALTER FUNCTION authz.projects_as(TEXT) OWNER TO authz_owner;
+             ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY orders_read ON orders FOR SELECT USING ({using});",
+            LEVELS.replace(
+                "CREATE TABLE orders (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects (id),",
+                orders,
+            )
+        )
+        };
+        let keyed =
+        "CREATE TABLE orders (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects (id),";
+        let unkeyed =
+            "CREATE TABLE orders (id TEXT, project_id TEXT NOT NULL REFERENCES projects (id),";
+        let helpers = ["authz.projects_as", "authz.teams_as"];
+        [
+            (
+                (
+                    keyed,
+                    "project_id = ANY (ARRAY(SELECT authz.projects_as('owner')))",
+                ),
+                "no_access and acting_app_user from request_gate",
+            ),
+            (
+                (
+                    unkeyed,
+                    "project_id = ANY (ARRAY(SELECT authz.projects_as('read')))",
+                ),
+                "no_access",
+            ),
+        ]
+        .into_iter()
+        .map(move |((orders, using), expected)| {
+            (
+                standard_case(using, &sql(orders, using), &helpers),
+                expected,
+            )
+        })
+    } {
+        let using = &case.0;
+        let dsl = Schema::parse(&case.1)
+            .expect("schema should parse")
+            .translate(&case.2)
             .expect("the schema should plan")
             .outputs_accepting_gaps()
             .model()
@@ -835,10 +1153,27 @@ fn a_dollar_quoted_role_reads_as_the_quoted_one() {
 /// `installations_of_bot`, grants every such row, on the table those keys belong to.
 #[test]
 fn a_grant_arm_on_its_own_level_loads_every_row_naming_the_caller() {
-    let case = bot_installations_case();
-    let outputs = case
-        .translator
-        .translate(&case.source().expect("schema should parse"))
+    let case = {
+        let sql = "
+CREATE TABLE installations (id TEXT PRIMARY KEY, bot TEXT NOT NULL);
+CREATE TABLE optional_tables (installation TEXT NOT NULL REFERENCES installations (id),
+  table_name TEXT NOT NULL, PRIMARY KEY (installation, table_name));
+CREATE ROLE authz_owner NOLOGIN BYPASSRLS;
+CREATE FUNCTION installations_of_bot() RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT i.id FROM installations i WHERE i.bot = current_setting('app.user_id', true)
+$$;
+ALTER FUNCTION installations_of_bot() OWNER TO authz_owner;
+GRANT SELECT ON installations TO authz_owner;
+ALTER TABLE optional_tables ENABLE ROW LEVEL SECURITY;
+CREATE POLICY optional_read ON optional_tables FOR SELECT USING (
+  installation = ANY (ARRAY(SELECT installations_of_bot())));
+";
+        standard_case("bot_installations", sql, &["installations_of_bot"])
+    };
+    let outputs = Schema::parse(&case.1)
+        .expect("schema should parse")
+        .translate(&case.2)
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate");
@@ -1104,7 +1439,17 @@ pub(crate) const INSTALLATION_HELPERS: &[&str] = &[
 /// with covers, so each level it is compared with is one parent of the row.
 #[test]
 fn a_column_with_no_foreign_key_is_a_parent_of_each_level_it_is_compared_with() {
-    let dsl = case_model(&installations_case());
+    model(
+        &format!("{LEVELS}{OWNER_READS}{ORDERS}{INSTALLATIONS}"),
+        INSTALLATION_HELPERS,
+    );
+    let dsl = case_model(&{
+        standard_case(
+            "installations",
+            &format!("{LEVELS}{OWNER_READS}{INSTALLATIONS}"),
+            INSTALLATION_HELPERS,
+        )
+    });
     let definition = |type_name: &str, relation: &str| {
         relation_definition(&dsl, type_name, relation).unwrap_or_else(|| panic!("{dsl}"))
     };
@@ -1232,17 +1577,19 @@ pub(crate) const INVITATION_HELPERS: &[&str] = &[
 /// bound beside the set.
 #[test]
 fn a_grant_arm_compared_with_a_scalar_admits_whoever_presents_its_value() {
-    let outputs = TranslatorBuilder::new(deployment([
-        scalar("app.verified_email").may_be_unset(),
-        delimited_set("app.link_ids", ","),
-    ]))
-    .with_min_confidence(ConfidenceLevel::A)
-    .with_declared_helpers(INVITATION_HELPERS)
-    .build()
-    .translate(&db_of(INVITATIONS))
-    .expect("the schema should plan")
-    .outputs()
-    .expect("every clause should translate");
+    let outputs = db_of(INVITATIONS)
+        .translate(
+            &TranslatorBuilder::new(deployment([
+                scalar("app.verified_email").may_be_unset(),
+                delimited_set("app.link_ids", ","),
+            ]))
+            .with_min_confidence(ConfidenceLevel::A)
+            .with_declared_helpers(INVITATION_HELPERS)
+            .build(),
+        )
+        .expect("the schema should plan")
+        .outputs()
+        .expect("every clause should translate");
     let model = outputs.model();
     for read in [
         "\"app_verified_email_lower\" in settings && \
@@ -1303,7 +1650,7 @@ fn request_translator() -> Translator {
 #[test]
 fn request_values_behind_declared_helpers_translate() {
     let db = db_of(&format!("{LEVELS}{OWNER_READS}{REQUEST_VALUES}"));
-    let classified = request_translator().classify(&db);
+    let classified = db.classify(&request_translator());
     for policy in ["docs_by_link", "docs_installation"] {
         let using = classified
             .iter()
@@ -1320,8 +1667,8 @@ fn request_values_behind_declared_helpers_translate() {
            USING (current_setting('app.installation_id', true)
                   IN (SELECT authz.installations_allowing('docs', 'select')));"
     ));
-    let report = request_translator()
-        .translate(&alone)
+    let report = alone
+        .translate(&request_translator())
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate")
@@ -1379,8 +1726,8 @@ fn an_installation_the_request_may_leave_unset_caps_through_its_absence() {
     let translator = absent_installation_translator(
         typed_scalar("app.installation_id", DataType::Uuid).may_be_unset(),
     );
-    let outputs = translator
-        .translate(&db_of(ABSENT_INSTALLATION))
+    let outputs = db_of(ABSENT_INSTALLATION)
+        .translate(&translator)
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate");
@@ -1414,8 +1761,8 @@ fn an_installation_the_request_may_leave_unset_caps_through_its_absence() {
             "{ABSENT_INSTALLATION}
              CREATE POLICY docs_alone ON docs AS RESTRICTIVE FOR SELECT USING ({using});"
         ));
-        let report = translator
-            .translate(&alone)
+        let report = alone
+            .translate(&translator)
             .expect("the schema should plan")
             .outputs()
             .expect("every clause should translate")
@@ -1433,10 +1780,9 @@ fn a_set_kept_while_a_setting_is_unset_is_no_request_value_set() {
         "WHERE ip.table_name = target AND ip.action = command
     AND NULLIF(current_setting('app.installation_id', true), '')::uuid IS NULL",
     );
-    let classified = absent_installation_translator(
+    let classified = db_of(&schema).classify(&absent_installation_translator(
         typed_scalar("app.installation_id", DataType::Uuid).may_be_unset(),
-    )
-    .classify(&db_of(&schema));
+    ));
     let using = classified
         .iter()
         .find(|classified| classified.name() == "docs_installation")
@@ -1471,7 +1817,7 @@ fn an_absence_test_reports_the_key_the_request_omits_or_carries() {
          CREATE POLICY set_read ON set_notes FOR SELECT
            USING (NULLIF(current_setting('app.installation_id', true), '') IS NOT NULL);",
     );
-    let translation = translator.translate(&db).expect("the schema should plan");
+    let translation = db.translate(&translator).expect("the schema should plan");
     let gate = |table: &str| {
         let decision = translation
             .relations()
@@ -1524,7 +1870,7 @@ fn request_predicates(decision: &RowDecision) -> Vec<RequestPredicate> {
 fn an_installation_every_request_sets_refuses_the_absence_test() {
     let translator =
         absent_installation_translator(typed_scalar("app.installation_id", DataType::Uuid));
-    let classified = translator.classify(&db_of(ABSENT_INSTALLATION));
+    let classified = db_of(ABSENT_INSTALLATION).classify(&translator);
     let using = classified
         .iter()
         .find(|classified| classified.name() == "docs_installation")
@@ -1560,10 +1906,11 @@ fn a_negated_absence_test_is_the_opposite_test() {
             false,
         ),
     ] {
-        let classified = translator.classify(&db_of(&format!(
+        let classified = db_of(&format!(
             "{ABSENT_INSTALLATION}
              CREATE POLICY docs_negated ON docs AS RESTRICTIVE FOR SELECT USING ({using});"
-        )));
+        ))
+        .classify(&translator);
         let pattern = &classified
             .iter()
             .find(|classified| classified.name() == "docs_negated")
@@ -1662,7 +2009,7 @@ fn a_request_gate_inside_a_membership_exists_translates_as_the_gate_beside_it() 
     let translator = platform_operators_translator();
     let translated = |inside: bool| {
         let db = db_of(&platform_operators(inside));
-        for policy in translator.classify(&db) {
+        for policy in db.classify(&translator) {
             let using = policy
                 .using_classification()
                 .expect("USING should classify");
@@ -1673,8 +2020,8 @@ fn a_request_gate_inside_a_membership_exists_translates_as_the_gate_beside_it() 
                 policy.name()
             );
         }
-        let outputs = translator
-            .translate(&db)
+        let outputs = db
+            .translate(&translator)
             .expect("the schema should plan")
             .outputs()
             .expect("every clause should translate");
@@ -1694,7 +2041,7 @@ fn a_request_gate_inside_a_membership_exists_translates_as_the_gate_beside_it() 
 fn a_request_gate_under_an_aggregate_stays_inside_the_exists() {
     let schema =
         platform_operators(true).replace("SELECT 1 FROM public", "SELECT count(*) FROM public");
-    let classified = platform_operators_translator().classify(&db_of(&schema));
+    let classified = db_of(&schema).classify(&platform_operators_translator());
     let using = classified
         .iter()
         .find(|policy| policy.name() == "audit_events_read")
@@ -1821,8 +2168,8 @@ fn request_values_the_gates_cannot_carry_are_refused() {
         ),
     ];
     for (using, reason) in cases {
-        let classified = translator
-            .classify(&db_of(&policy(using)))
+        let classified = db_of(&policy(using))
+            .classify(&translator)
             .into_iter()
             .find(|classified| classified.name() == "notes_read")
             .expect("notes_read should classify")
@@ -1868,17 +2215,19 @@ CREATE POLICY docs_by_link ON docs FOR SELECT
 /// is told which fields each listed key encodes.
 #[test]
 fn a_grant_arm_compared_with_a_set_of_rows_admits_whoever_presents_its_key() {
-    let outputs = TranslatorBuilder::new(deployment([
-        caller("app.user_id"),
-        text_row_set("app.link_rows", &["namespace_id", "id"]),
-    ]))
-    .with_min_confidence(ConfidenceLevel::A)
-    .with_declared_helpers(["authz.presented_links"])
-    .build()
-    .translate(&db_of(PRESENTED_ROWS))
-    .expect("the schema should plan")
-    .outputs()
-    .expect("every clause should translate");
+    let outputs = db_of(PRESENTED_ROWS)
+        .translate(
+            &TranslatorBuilder::new(deployment([
+                caller("app.user_id"),
+                text_row_set("app.link_rows", &["namespace_id", "id"]),
+            ]))
+            .with_min_confidence(ConfidenceLevel::A)
+            .with_declared_helpers(["authz.presented_links"])
+            .build(),
+        )
+        .expect("the schema should plan")
+        .outputs()
+        .expect("every clause should translate");
     let model = outputs.model();
     assert!(
         model.contains("namespace_id_id in app_link_rows\n"),
@@ -1955,17 +2304,19 @@ fn request_values_over_rows_without_identity_are_skipped() {
     );
     let mut helpers = REQUEST_HELPERS.to_vec();
     helpers.extend(["authz.loose_installations", "authz.tokened_links"]);
-    let outputs = TranslatorBuilder::new(deployment([
-        caller("app.user_id"),
-        scalar("app.installation_id"),
-        delimited_set("app.link_ids", ","),
-    ]))
-    .with_min_confidence(ConfidenceLevel::B)
-    .with_declared_helpers(helpers)
-    .build()
-    .translate(&db_of(&sql))
-    .expect("the schema should plan")
-    .outputs_accepting_gaps();
+    let outputs = db_of(&sql)
+        .translate(
+            &TranslatorBuilder::new(deployment([
+                caller("app.user_id"),
+                scalar("app.installation_id"),
+                delimited_set("app.link_ids", ","),
+            ]))
+            .with_min_confidence(ConfidenceLevel::B)
+            .with_declared_helpers(helpers)
+            .build(),
+        )
+        .expect("the schema should plan")
+        .outputs_accepting_gaps();
     let skipped: Vec<(String, String)> = outputs
         .tuple_queries()
         .iter()
@@ -2190,8 +2541,8 @@ fn columns_text(columns: &[ColumnName]) -> String {
 /// goes, so each walk the model resolves is noted once, however many clauses call it.
 #[test]
 fn each_walk_is_noted_once_with_the_depth_openfga_resolves() {
-    let notes = translator(ConfidenceLevel::B, &["authz.groups_with"])
-        .translate(&db_of(&format!("{LEVELS}{OWNER_READS}{GROUPS}")))
+    let notes = db_of(&format!("{LEVELS}{OWNER_READS}{GROUPS}"))
+        .translate(&translator(ConfidenceLevel::B, &["authz.groups_with"]))
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate")
@@ -2296,8 +2647,8 @@ fn an_audience_arm_grants_every_caller_but_the_ones_its_gate_excludes() {
 /// the caller loads no row naming the excluded one.
 #[test]
 fn a_caller_gate_loads_the_constant_it_excludes() {
-    let outputs = translator(ConfidenceLevel::B, AUDIENCE_HELPERS)
-        .translate(&db_of(AUDIENCES))
+    let outputs = db_of(AUDIENCES)
+        .translate(&translator(ConfidenceLevel::B, AUDIENCE_HELPERS))
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate");
@@ -2403,8 +2754,8 @@ fn signed_in_translator() -> Translator {
 /// the checker is told to send the caller under that key.
 #[test]
 fn an_audience_arm_kept_while_a_caller_is_set_holds_while_the_request_carries_one() {
-    let outputs = signed_in_translator()
-        .translate(&db_of(SIGNED_IN))
+    let outputs = db_of(SIGNED_IN)
+        .translate(&signed_in_translator())
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate");
@@ -2455,8 +2806,8 @@ pub(crate) fn anonymous_audience() -> String {
 /// caller is absent, and the checker is told to send the caller under that key.
 #[test]
 fn an_audience_arm_kept_while_a_caller_is_unset_holds_while_the_request_omits_one() {
-    let outputs = signed_in_translator()
-        .translate(&db_of(&anonymous_audience()))
+    let outputs = db_of(&anonymous_audience())
+        .translate(&signed_in_translator())
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate");
@@ -2514,8 +2865,8 @@ fn an_arm_kept_while_a_caller_every_request_sets_is_unset_is_refused() {
 
 /// The reason `translator` refuses the `USING` clause of `policy` in `sql`.
 fn using_refusal(translator: &Translator, sql: &str, policy: &str) -> String {
-    let classified = translator
-        .classify(&db_of(sql))
+    let classified = db_of(sql)
+        .classify(translator)
         .into_iter()
         .find(|classified| classified.name() == policy)
         .unwrap_or_else(|| panic!("{policy} should classify"));
@@ -2579,12 +2930,13 @@ fn an_audience_arm_kept_while_an_installation_is_set_holds_while_the_request_car
     let sql = signed_in_or_installation(
         "(SELECT NULLIF(current_setting('app.installation_id', true), '')::uuid)",
     );
-    let outputs =
-        installation_translator(typed_scalar("app.installation_id", DataType::Uuid).may_be_unset())
-            .translate(&db_of(&sql))
-            .expect("the schema should plan")
-            .outputs()
-            .expect("every clause should translate");
+    let outputs = db_of(&sql)
+        .translate(&installation_translator(
+            typed_scalar("app.installation_id", DataType::Uuid).may_be_unset(),
+        ))
+        .expect("the schema should plan")
+        .outputs()
+        .expect("every clause should translate");
     let dsl = outputs.model();
     let definition = |type_name: &str, relation: &str| {
         relation_definition(&dsl, type_name, relation).unwrap_or_else(|| panic!("{dsl}"))
@@ -2659,10 +3011,26 @@ fn an_arm_kept_while_an_installation_is_set_is_refused_where_the_model_cannot_st
 /// the pairs it returns on the caller's presence.
 #[test]
 fn a_cap_arm_gated_on_a_caller_gates_its_pairs() {
-    let case = caller_gated_cap_case();
-    let dsl = case
-        .translator
-        .translate(&case.source().expect("schema should parse"))
+    let (schema, translator) = {
+        let capped = CAPS.replace(
+            "FROM public.approved_kinds approved",
+            "FROM public.approved_kinds approved \
+         WHERE NULLIF(current_setting('app.user_id', true), '') IS NOT NULL",
+        );
+        (
+            format!(
+                "{ROLES}{capped}CREATE POLICY resources_read ON resources FOR SELECT \
+             USING (id IN (SELECT authz.capped_resources()));"
+            ),
+            TranslatorBuilder::new(deployment([caller("app.user_id").may_be_unset()]))
+                .with_min_confidence(ConfidenceLevel::B)
+                .with_declared_helpers(["authz.capped_kinds", "authz.capped_resources"])
+                .build(),
+        )
+    };
+    let dsl = Schema::parse(&schema)
+        .expect("schema should parse")
+        .translate(&translator)
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -2760,8 +3128,8 @@ fn a_grant_naming_a_set_of_grantees_holds_whoever_the_set_holds_on_it() {
 /// teams load only from the tables the set's arms read.
 #[test]
 fn a_grant_row_loads_the_grantee_it_names() {
-    let outputs = translator(ConfidenceLevel::B, GRANTEE_HELPERS)
-        .translate(&db_of(GRANTEES))
+    let outputs = db_of(GRANTEES)
+        .translate(&translator(ConfidenceLevel::B, GRANTEE_HELPERS))
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate");
@@ -2835,8 +3203,8 @@ fn a_grant_naming_a_set_of_only_the_caller_and_audiences_grants_users() {
         None,
         "{dsl}"
     );
-    let outputs = translator(ConfidenceLevel::B, GRANTEE_HELPERS)
-        .translate(&db_of(&schema))
+    let outputs = db_of(&schema)
+        .translate(&translator(ConfidenceLevel::B, GRANTEE_HELPERS))
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate");
@@ -2961,8 +3329,8 @@ fn a_walk_down_the_teams_holds_the_set_on_each_team_below() {
         Some("[grantees]"),
         "{dsl}"
     );
-    let outputs = translator(ConfidenceLevel::B, GRANTEE_HELPERS)
-        .translate(&db_of(&schema))
+    let outputs = db_of(&schema)
+        .translate(&translator(ConfidenceLevel::B, GRANTEE_HELPERS))
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate");
@@ -2982,8 +3350,8 @@ fn a_walk_down_the_teams_holds_the_set_on_each_team_below() {
 fn a_set_of_the_caller_and_audiences_without_a_closed_kind_grants_users() {
     let schema =
         caller_and_audiences_only(GRANTEES).replace("kind TEXT NOT NULL CHECK", "kind TEXT CHECK");
-    let outputs = translator(ConfidenceLevel::B, GRANTEE_HELPERS)
-        .translate(&db_of(&schema))
+    let outputs = db_of(&schema)
+        .translate(&translator(ConfidenceLevel::B, GRANTEE_HELPERS))
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate");
@@ -3317,8 +3685,8 @@ fn an_expiring_grant_naming_a_set_or_everyone_is_a_tuple_conditioned_on_the_requ
 fn no_tuple_of_an_expiring_grant_reads_the_clock_at_load_time() {
     let helpers = &["authz.caller_grantees", "authz.projects_granted"];
     for arms in GranteeArms::ALL {
-        let outputs = translator(ConfidenceLevel::B, helpers)
-            .translate(&db_of(&arms.schema()))
+        let outputs = db_of(&arms.schema())
+            .translate(&translator(ConfidenceLevel::B, helpers))
             .expect("the schema should plan")
             .outputs()
             .expect("every clause should translate");
@@ -3389,8 +3757,8 @@ fn typed_audience_translator(data_type: DataType) -> Translator {
 /// The tuple queries loading `relation`.
 fn queries_loading(translator: &Translator, sql: &str, relation: &str) -> Vec<String> {
     let needle = format!("'{relation}' AS relation");
-    translator
-        .translate(&db_of(sql))
+    db_of(sql)
+        .translate(translator)
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate")
@@ -3403,8 +3771,8 @@ fn queries_loading(translator: &Translator, sql: &str, relation: &str) -> Vec<St
 
 /// The reason `translator` refuses the `USING` clause of `docs_read`.
 fn audience_refusal(translator: &Translator, sql: &str) -> String {
-    let classified = translator
-        .classify(&db_of(sql))
+    let classified = db_of(sql)
+        .classify(translator)
         .into_iter()
         .find(|classified| classified.name() == "docs_read")
         .expect("docs_read should classify")
@@ -3569,8 +3937,8 @@ fn a_grant_arm_kept_by_an_unlifted_cap_translates() {
             "{CAPS}CREATE POLICY resources_read ON resources FOR SELECT \
              USING (id = ANY (ARRAY(SELECT {helper}())));"
         );
-        let classified = translator
-            .classify(&db_of(&sql))
+        let classified = db_of(&sql)
+            .classify(&translator)
             .into_iter()
             .find(|classified| classified.name() == "resources_read")
             .expect("resources_read should classify")
@@ -3582,8 +3950,8 @@ fn a_grant_arm_kept_by_an_unlifted_cap_translates() {
             "{helper}: {:?}",
             classified.pattern
         );
-        translator
-            .translate(&db_of(&sql))
+        db_of(&sql)
+            .translate(&translator)
             .expect("the schema plans")
             .outputs()
             .expect("the schema translates");
@@ -3609,7 +3977,7 @@ fn a_capped_arm_against_a_request_value_is_refused() {
         "{CAPS}CREATE POLICY resources_read ON resources FOR SELECT USING (
            current_setting('app.installation_id', true) IN (SELECT authz.capped_resources()));"
     );
-    let classified = translator.classify(&db_of(&sql));
+    let classified = db_of(&sql).classify(&translator);
     let using = classified
         .iter()
         .find(|classified| classified.name() == "resources_read")
@@ -3776,8 +4144,8 @@ fn a_grant_arm_kept_by_a_join_or_an_anti_join_holds_through_the_named_row() {
             "{MEMBERSHIP_STATES}CREATE POLICY teams_read ON teams FOR SELECT \
              USING (id IN (SELECT authz.{helper}()));"
         );
-        let outputs = translator
-            .translate(&db_of(&sql))
+        let outputs = db_of(&sql)
+            .translate(&translator)
             .expect("the schema plans")
             .outputs()
             .expect("the schema translates");
@@ -3899,8 +4267,8 @@ fn a_join_no_row_link_reaches_is_refused() {
             "{MEMBERSHIP_STATES}{UNLINKED_JOINS}CREATE POLICY teams_read ON teams FOR SELECT \
              USING ({using});"
         );
-        let classified = translator
-            .classify(&db_of(&sql))
+        let classified = db_of(&sql)
+            .classify(&translator)
             .into_iter()
             .find(|classified| classified.name() == "teams_read")
             .expect("teams_read should classify")
@@ -3921,10 +4289,18 @@ fn a_join_no_row_link_reaches_is_refused() {
 /// through those rows, each holding its grant while its membership meets the join.
 #[test]
 fn a_cap_returning_pairs_through_a_join_holds_them_through_its_rows() {
-    let case = joined_cap_case();
-    let dsl = case
-        .translator
-        .translate(&case.source().expect("schema should parse"))
+    let (schema, translator) = {
+        (
+            format!(
+                "{ROLES}{MEMBERSHIP_STATES}CREATE POLICY teams_read ON teams FOR SELECT \
+             USING (id IN (SELECT authz.staffed_teams()));"
+            ),
+            membership_states_translator(&[]),
+        )
+    };
+    let dsl = Schema::parse(&schema)
+        .expect("schema should parse")
+        .translate(&translator)
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -4081,8 +4457,8 @@ fn relates_nothing(outputs: &rls2fga::translator::Outputs, dsl: &str, edges: &st
 /// a tree row's parent, so no relation ever sits on the edge table.
 #[test]
 fn an_edge_table_walk_resolves_on_the_tree_and_never_on_the_edge_table() {
-    let outputs = translator(ConfidenceLevel::B, EDGE_FOLDER_HELPERS)
-        .translate(&db_of(EDGE_FOLDERS))
+    let outputs = db_of(EDGE_FOLDERS)
+        .translate(&translator(ConfidenceLevel::B, EDGE_FOLDER_HELPERS))
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate");
@@ -4118,8 +4494,8 @@ fn an_edge_table_walk_resolves_on_the_tree_and_never_on_the_edge_table() {
 /// never by the edge row's own key, and a project in no folder inherits nothing.
 #[test]
 fn a_parent_arm_through_an_edge_table_names_the_child_by_the_returned_column() {
-    let outputs = translator(ConfidenceLevel::B, EDGE_FOLDER_HELPERS)
-        .translate(&db_of(EDGE_FOLDERS))
+    let outputs = db_of(EDGE_FOLDERS)
+        .translate(&translator(ConfidenceLevel::B, EDGE_FOLDER_HELPERS))
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate");
@@ -4145,8 +4521,8 @@ fn a_parent_arm_through_an_edge_table_names_the_child_by_the_returned_column() {
 /// and up for the other.
 #[test]
 fn a_lateral_walk_follows_every_edge_table_its_union_reads() {
-    let outputs = translator(ConfidenceLevel::B, RESOURCE_HELPERS)
-        .translate(&db_of(RESOURCES))
+    let outputs = db_of(RESOURCES)
+        .translate(&translator(ConfidenceLevel::B, RESOURCE_HELPERS))
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate");
@@ -4208,8 +4584,8 @@ fn a_lateral_walk_follows_every_edge_table_its_union_reads() {
 /// Each edge table a walk reads is noted on that table and the parent column it follows.
 #[test]
 fn each_edge_table_a_walk_reads_is_noted() {
-    let notes = translator(ConfidenceLevel::B, RESOURCE_HELPERS)
-        .translate(&db_of(RESOURCES))
+    let notes = db_of(RESOURCES)
+        .translate(&translator(ConfidenceLevel::B, RESOURCE_HELPERS))
         .expect("the schema should plan")
         .outputs()
         .expect("every clause should translate")
@@ -4252,20 +4628,19 @@ fn catalog_case(
     schema: &str,
     confidence: ConfidenceLevel,
     helpers: &[&str],
-) -> CatalogCase {
-    CatalogCase {
-        name: format!("declared_helper::{name}"),
-        schema: format!("{ROLES}{schema}"),
-        translator: translator(confidence, helpers),
-        session_time_zone: None,
-    }
+) -> (String, String, Translator) {
+    (
+        format!("declared_helper::{name}"),
+        format!("{ROLES}{schema}"),
+        translator(confidence, helpers),
+    )
 }
 
-fn standard_case(name: &str, schema: &str, helpers: &[&str]) -> CatalogCase {
+fn standard_case(name: &str, schema: &str, helpers: &[&str]) -> (String, String, Translator) {
     catalog_case(name, schema, ConfidenceLevel::B, helpers)
 }
 
-fn orders_case(helpers: &[&str]) -> CatalogCase {
+fn orders_case(helpers: &[&str]) -> (String, String, Translator) {
     standard_case(
         &format!("orders::{}", helpers.join(",")),
         &format!("{LEVELS}{OWNER_READS}{ORDERS}"),
@@ -4273,147 +4648,7 @@ fn orders_case(helpers: &[&str]) -> CatalogCase {
     )
 }
 
-fn level_case() -> CatalogCase {
-    let sql = format!(
-        "{LEVELS}{OWNER_READS}
-         ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY projects_read ON projects FOR SELECT USING (
-           id = ANY (ARRAY(SELECT authz.projects_with('read'))));"
-    );
-    standard_case("level_case", &sql, BOTH)
-}
-
-fn union_case() -> CatalogCase {
-    let sql = format!(
-        "{LEVELS}{OWNER_READS}
-         CREATE FUNCTION authz.owners_with(min_role TEXT) RETURNS SETOF TEXT
-         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
-           SELECT authz.teams_with(min_role) UNION SELECT authz.projects_with(min_role)
-         $$;
-         ALTER FUNCTION authz.owners_with(TEXT) OWNER TO authz_owner;
-         ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY orders_read ON orders FOR SELECT USING (
-           project_id = ANY (ARRAY(SELECT authz.owners_with('read'))));"
-    );
-    standard_case(
-        "union_case",
-        &sql,
-        &[
-            "authz.owners_with",
-            "authz.projects_with",
-            "authz.teams_with",
-        ],
-    )
-}
-
-fn wrong_rows_case() -> CatalogCase {
-    let sql = format!(
-        "{LEVELS}{OWNER_READS}
-         ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY orders_read ON orders FOR SELECT USING (
-           project_id = ANY (ARRAY(SELECT authz.teams_with('read'))));"
-    );
-    standard_case("wrong_rows_case", &sql, BOTH)
-}
-
-fn membership_case(membership: &str) -> CatalogCase {
-    standard_case(
-        membership,
-        &format!(
-            "{LEVELS}{OWNER_READS}
-             ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY orders_read ON orders FOR SELECT USING ({membership});"
-        ),
-        BOTH,
-    )
-}
-
-fn missing_select_case() -> CatalogCase {
-    catalog_case(
-        "missing_select",
-        &format!("{LEVELS}{ORDERS}"),
-        ConfidenceLevel::D,
-        BOTH,
-    )
-}
-
-fn role_cases() -> Vec<CatalogCase> {
-    let role = |definition: &str| {
-        PROJECT_ROLE.replace(
-            "role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin'))",
-            definition,
-        )
-    };
-    let cases = [
-        ("nullable", role("role TEXT CHECK (role IN ('read', 'write', 'admin'))"), ""),
-        ("lowered", role("role TEXT NOT NULL CHECK (lower(role) IN ('read', 'write', 'admin'))"), ""),
-        ("computed element", role("role TEXT NOT NULL CHECK (role IN ('read', 'write', lower('ADMIN')))"), ""),
-        ("renaming cast", role("role TEXT NOT NULL CHECK (role::varchar(4) IN ('read', 'writ', 'admi'))"), ""),
-        ("no list", role("role TEXT NOT NULL CHECK (length(role) > 0)"), ""),
-        // `NULL` in the list lets any value pass the check.
-        ("null element", role("role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin', NULL))"), ""),
-        ("array literal", role("role TEXT NOT NULL CHECK (role = ANY ('{read,write,admin}'::text[]))"), ""),
-        (
-            "two closed columns",
-            role("role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')), kind TEXT NOT NULL CHECK (kind IN ('person'))"),
-            "",
-        ),
-        (
-            "two closed columns with equality",
-            role("role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')), kind TEXT NOT NULL CHECK (kind = 'person')"),
-            "",
-        ),
-        (
-            "two closed columns with reversed equality",
-            role("role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')), kind TEXT NOT NULL CHECK ('person' = kind)"),
-            "",
-        ),
-        (
-            "two closed columns with text equality",
-            role("role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')), kind TEXT NOT NULL CHECK ((kind::text) = ('person'::text))"),
-            "",
-        ),
-        ("null equality", role("role TEXT NOT NULL CHECK (role = NULL)"), ""),
-        ("renaming equality", role("role TEXT NOT NULL CHECK (role::varchar(4) = 'read')"), ""),
-        (
-            "not validated",
-            role("role TEXT NOT NULL"),
-            "ALTER TABLE project_grants ADD CONSTRAINT role_closed
-               CHECK (role IN ('read', 'write', 'admin')) NOT VALID;",
-        ),
-    ];
-    cases
-        .into_iter()
-        .map(|(name, project_grants, after)| {
-            standard_case(
-                name,
-                &format!("{LEVELS}{after}{OWNER_READS}{ORDERS}")
-                    .replace(PROJECT_ROLE, &project_grants),
-                BOTH,
-            )
-        })
-        .collect()
-}
-
-fn dumped_case() -> CatalogCase {
-    let mut case = orders_case(BOTH);
-    case.schema = case.schema
-        .replace(
-            "CHECK (role IN ('read', 'write', 'admin'))",
-            // `read` twice, which the closed domain holds once.
-            "CONSTRAINT role_check CHECK ((role = ANY (ARRAY['read'::text, 'write'::text, 'admin'::text, 'read'::text])))",
-        )
-        .replace(
-            "project_id = ANY (ARRAY(SELECT authz.projects_with('read')))",
-            "(project_id = ANY (ARRAY( SELECT authz.projects_with('read'::text) AS projects_with)))",
-        )
-        .replace("authz.projects_with", "\"authz\".\"projects_with\"")
-        .replace("authz.teams_with", "\"authz\".\"teams_with\"");
-    case.name = "declared_helper::dumped".into();
-    case
-}
-
-fn unproven_case(table: &str, using: &str) -> CatalogCase {
+fn unproven_case(table: &str, using: &str) -> (String, String, Translator) {
     const HELPERS: &[&str] = &[
         "authz.projects_with",
         "authz.teams_with",
@@ -4446,186 +4681,7 @@ fn unproven_case(table: &str, using: &str) -> CatalogCase {
     standard_case(using, &schema, HELPERS)
 }
 
-fn named_unproven_calls() -> [(&'static str, &'static str, &'static str); 4] {
-    [
-        (
-            "orders",
-            "project_id = ANY (ARRAY(SELECT authz.projects_with(current_setting('app.tenant', true))))",
-            "which is not a literal",
-        ),
-        (
-            "orders",
-            "title = ANY (ARRAY(SELECT authz.mixed()))",
-            "names no row",
-        ),
-        (
-            "projects",
-            "team_id = ANY (ARRAY(SELECT authz.misparented('read')))",
-            "column 'team_id' names rows of 'public.teams'",
-        ),
-        (
-            "orders",
-            "project_id = ANY (ARRAY(SELECT authz.projects_with(min_role => 'read')))",
-            "which is not a literal",
-        ),
-    ]
-}
-
-fn overloaded_case() -> CatalogCase {
-    let mut case = unproven_case(
-        "orders",
-        "project_id = ANY (ARRAY(SELECT authz.projects_with('read')))",
-    );
-    case.name = "declared_helper::overloaded".into();
-    case.schema.push_str(
-        "CREATE FUNCTION authz.projects_with(min_role INT) RETURNS SETOF TEXT
-         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$ SELECT NULL::text $$;",
-    );
-    case
-}
-
-fn unnamed_unproven_calls() -> [&'static str; 4] {
-    [
-        "NOT (project_id = ANY (ARRAY(SELECT authz.projects_with('read'))))",
-        "lower(project_id) = ANY (ARRAY(SELECT authz.projects_with('read')))",
-        "project_id IN (SELECT 'P1')",
-        "project_id = ANY (ARRAY(SELECT current_date::text))",
-    ]
-}
-
-fn ambiguous_key_cases() -> Vec<CatalogCase> {
-    [
-        "ALTER TABLE orders ADD FOREIGN KEY (project_id) REFERENCES teams (id);",
-        "ALTER TABLE projects ADD COLUMN code TEXT NOT NULL UNIQUE;
-         ALTER TABLE orders ADD FOREIGN KEY (project_id) REFERENCES projects (code);",
-    ]
-    .into_iter()
-    .map(|keys| {
-        let mut case = unproven_case(
-            "orders",
-            "project_id = ANY (ARRAY(SELECT authz.projects_with('read')))",
-        );
-        case.name = format!("declared_helper::ambiguous_keys::{keys}");
-        case.schema.push_str(keys);
-        case
-    })
-    .collect()
-}
-
-fn constrained_cases() -> Vec<(CatalogCase, Option<&'static str>)> {
-    [
-        (
-            "SELECT team_id FROM public.team_grants",
-            None,
-        ),
-        (
-            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND state = current_setting('app.user_id', true)",
-            Some("beside another comparison"),
-        ),
-        (
-            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND state = current_setting('app.tenant', true)",
-            Some("beside another comparison"),
-        ),
-        (
-            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND role = 'read' AND state = 'active'",
-            None,
-        ),
-        (
-            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND state IS NULL",
-            None,
-        ),
-        (
-            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND expires_at > now()",
-            None,
-        ),
-        (
-            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND current_setting('app.user_id', true) <> 'blocked'",
-            None,
-        ),
-        (
-            "SELECT team_id FROM public.team_grants WHERE principal_id = current_setting('app.user_id', true) AND NOT EXISTS (SELECT 1 FROM public.team_blocks WHERE team_blocks.team_id = team_grants.team_id)",
-            Some("team_blocks"),
-        ),
-        (
-            "SELECT grant_row.team_id FROM public.team_grants grant_row JOIN public.teams team ON team.id = grant_row.team_id WHERE grant_row.principal_id = current_setting('app.user_id', true)",
-            None,
-        ),
-    ].into_iter().map(|(body, reason)| {
-        let schema = format!(
-            "{LEVELS}{OWNER_READS}
-             ALTER TABLE team_grants ADD COLUMN state TEXT;
-             ALTER TABLE team_grants ADD COLUMN expires_at TIMESTAMPTZ;
-             CREATE TABLE team_blocks (team_id TEXT);
-             GRANT SELECT ON teams, team_blocks TO authz_owner;
-             CREATE FUNCTION authz.constrained() RETURNS SETOF TEXT
-             LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$ {body} $$;
-             ALTER FUNCTION authz.constrained() OWNER TO authz_owner;
-             ALTER TABLE teams ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY teams_read ON teams FOR SELECT USING (
-               id IN (SELECT authz.constrained()));"
-        );
-        (standard_case(body, &schema, &["authz.constrained"]), reason)
-    }).collect()
-}
-
-fn empty_cases() -> Vec<(CatalogCase, &'static str)> {
-    let sql = |orders: &str, using: &str| {
-        format!(
-            "{}{OWNER_READS}
-             CREATE FUNCTION authz.teams_as(r TEXT) RETURNS SETOF TEXT
-             LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
-               SELECT g.team_id FROM public.team_grants g
-               WHERE g.principal_id = current_setting('app.user_id', true) AND g.role = r
-             $$;
-             CREATE FUNCTION authz.projects_as(r TEXT) RETURNS SETOF TEXT
-             LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
-               SELECT g.project_id FROM public.project_grants g
-               WHERE g.principal_id = current_setting('app.user_id', true) AND g.role = r
-               UNION
-               SELECT p.id FROM public.projects p WHERE p.team_id IN (SELECT authz.teams_as(r))
-             $$;
-             ALTER FUNCTION authz.teams_as(TEXT) OWNER TO authz_owner;
-             ALTER FUNCTION authz.projects_as(TEXT) OWNER TO authz_owner;
-             ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY orders_read ON orders FOR SELECT USING ({using});",
-            LEVELS.replace(
-                "CREATE TABLE orders (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects (id),",
-                orders,
-            )
-        )
-    };
-    let keyed =
-        "CREATE TABLE orders (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects (id),";
-    let unkeyed =
-        "CREATE TABLE orders (id TEXT, project_id TEXT NOT NULL REFERENCES projects (id),";
-    let helpers = ["authz.projects_as", "authz.teams_as"];
-    [
-        (
-            (
-                keyed,
-                "project_id = ANY (ARRAY(SELECT authz.projects_as('owner')))",
-            ),
-            "no_access and acting_app_user from request_gate",
-        ),
-        (
-            (
-                unkeyed,
-                "project_id = ANY (ARRAY(SELECT authz.projects_as('read')))",
-            ),
-            "no_access",
-        ),
-    ]
-    .into_iter()
-    .map(|((orders, using), expected)| {
-        (
-            standard_case(using, &sql(orders, using), &helpers),
-            expected,
-        )
-    })
-    .collect()
-}
-
-fn quoted_role_case(admin: &str) -> CatalogCase {
+fn quoted_role_case(admin: &str) -> (String, String, Translator) {
     let schema = format!(
         "{LEVELS}{OWNER_READS}
              CREATE FUNCTION authz.admins() RETURNS SETOF TEXT
@@ -4639,169 +4695,4 @@ fn quoted_role_case(admin: &str) -> CatalogCase {
                id = ANY (ARRAY(SELECT authz.admins())));"
     );
     standard_case(admin, &schema, &["authz.admins"])
-}
-
-fn bot_installations_case() -> CatalogCase {
-    let sql = "
-CREATE TABLE installations (id TEXT PRIMARY KEY, bot TEXT NOT NULL);
-CREATE TABLE optional_tables (installation TEXT NOT NULL REFERENCES installations (id),
-  table_name TEXT NOT NULL, PRIMARY KEY (installation, table_name));
-CREATE ROLE authz_owner NOLOGIN BYPASSRLS;
-CREATE FUNCTION installations_of_bot() RETURNS SETOF TEXT
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
-  SELECT i.id FROM installations i WHERE i.bot = current_setting('app.user_id', true)
-$$;
-ALTER FUNCTION installations_of_bot() OWNER TO authz_owner;
-GRANT SELECT ON installations TO authz_owner;
-ALTER TABLE optional_tables ENABLE ROW LEVEL SECURITY;
-CREATE POLICY optional_read ON optional_tables FOR SELECT USING (
-  installation = ANY (ARRAY(SELECT installations_of_bot())));
-";
-    standard_case("bot_installations", sql, &["installations_of_bot"])
-}
-
-fn installations_case() -> CatalogCase {
-    standard_case(
-        "installations",
-        &format!("{LEVELS}{OWNER_READS}{INSTALLATIONS}"),
-        INSTALLATION_HELPERS,
-    )
-}
-
-fn membership_cases() -> Vec<CatalogCase> {
-    [
-        "project_id = ANY (ARRAY(SELECT authz.projects_with('read')))",
-        "orders.project_id IN (SELECT authz.projects_with('read'))",
-        "project_id = ANY (SELECT authz.projects_with('read'))",
-        "(project_id) = ANY (ARRAY(SELECT authz.projects_with('read')))",
-        "project_id IN (SELECT p.id FROM authz.projects_with('read') p(id))",
-        "project_id IN (SELECT id FROM authz.projects_with('read') AS p (id))",
-        "project_id = ANY (ARRAY(SELECT p FROM authz.projects_with('read') p))",
-        "project_id IN (SELECT projects_with FROM authz.projects_with('read'))",
-        "project_id IN (SELECT * FROM authz.projects_with('read'))",
-        "project_id IN (SELECT p.* FROM authz.projects_with('read') p)",
-        "project_id = ANY (ARRAY(SELECT * FROM authz.projects_with('read') AS p (id)))",
-    ]
-    .into_iter()
-    .map(membership_case)
-    .collect()
-}
-
-fn repeated_caller_case() -> CatalogCase {
-    let mut case = orders_case(BOTH);
-    case.name = "declared_helper::repeated_caller".into();
-    case.schema = case.schema.replace(
-        "g.principal_id = current_setting('app.user_id', true)",
-        "g.principal_id = current_setting('app.user_id', true) AND g.principal_id = current_setting('app.user_id', true)",
-    );
-    case
-}
-
-fn row_set_case() -> CatalogCase {
-    let schema = format!(
-        "{ROLES}
-         CREATE ROLE authz_owner NOLOGIN BYPASSRLS;
-         CREATE SCHEMA authz;
-         GRANT USAGE ON SCHEMA authz TO authz_owner;
-         CREATE TABLE share_links (namespace_id TEXT NOT NULL, id TEXT PRIMARY KEY);
-         GRANT SELECT ON share_links TO authz_owner;
-         CREATE FUNCTION authz.presented_pairs() RETURNS SETOF TEXT
-         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
-           SELECT l.id FROM public.share_links l
-           WHERE (l.namespace_id, l.id) IN (SELECT * FROM
-             jsonb_to_recordset(NULLIF(current_setting('app.link_rows', true), '')::jsonb)
-             AS link(namespace_id text, id text))
-         $$;
-         ALTER FUNCTION authz.presented_pairs() OWNER TO authz_owner;
-         CREATE TABLE docs (id TEXT PRIMARY KEY, link_id TEXT NOT NULL REFERENCES share_links (id));
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY docs_by_link ON docs FOR SELECT
-           USING (link_id = ANY (ARRAY(SELECT authz.presented_pairs())));"
-    );
-    CatalogCase {
-        name: "declared_helper::row_set".into(),
-        schema,
-        translator: TranslatorBuilder::new(deployment([
-            caller("app.user_id"),
-            text_row_set("app.link_rows", &["namespace_id", "id"]),
-        ]))
-        .with_min_confidence(ConfidenceLevel::B)
-        .with_declared_helpers(["authz.presented_pairs"])
-        .build(),
-        session_time_zone: None,
-    }
-}
-
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    let mut cases = vec![
-        level_case(),
-        missing_select_case(),
-        orders_case(BOTH),
-        repeated_caller_case(),
-        row_set_case(),
-        orders_case(&[]),
-        orders_case(&["authz.projects_with"]),
-        union_case(),
-        wrong_rows_case(),
-        dumped_case(),
-        overloaded_case(),
-        unproven_case(
-            "projects",
-            "team_id = ANY (ARRAY(SELECT authz.tenant_teams()))",
-        ),
-        quoted_role_case("$q$admin$q$"),
-        quoted_role_case("'admin'"),
-        bot_installations_case(),
-        installations_case(),
-        caller_gated_cap_case(),
-        joined_cap_case(),
-    ];
-    cases.extend(membership_cases());
-    cases.extend(role_cases());
-    cases.extend(
-        named_unproven_calls()
-            .into_iter()
-            .map(|(table, using, _)| unproven_case(table, using)),
-    );
-    cases.extend(
-        unnamed_unproven_calls()
-            .into_iter()
-            .map(|using| unproven_case("orders", using)),
-    );
-    cases.extend(ambiguous_key_cases());
-    cases.extend(constrained_cases().into_iter().map(|(case, _)| case));
-    cases.extend(empty_cases().into_iter().map(|(case, _)| case));
-    cases
-}
-
-fn caller_gated_cap_case() -> CatalogCase {
-    let capped = CAPS.replace(
-        "FROM public.approved_kinds approved",
-        "FROM public.approved_kinds approved \
-         WHERE NULLIF(current_setting('app.user_id', true), '') IS NOT NULL",
-    );
-    CatalogCase {
-        name: "declared_helper::caller_gated_cap".into(),
-        schema: format!(
-            "{ROLES}{capped}CREATE POLICY resources_read ON resources FOR SELECT \
-             USING (id IN (SELECT authz.capped_resources()));"
-        ),
-        translator: TranslatorBuilder::new(deployment([caller("app.user_id").may_be_unset()]))
-            .with_min_confidence(ConfidenceLevel::B)
-            .with_declared_helpers(["authz.capped_kinds", "authz.capped_resources"])
-            .build(),
-        session_time_zone: None,
-    }
-}
-
-fn joined_cap_case() -> CatalogCase {
-    CatalogCase {
-        name: "declared_helper::joined_cap".into(),
-        schema: format!(
-            "{ROLES}{MEMBERSHIP_STATES}CREATE POLICY teams_read ON teams FOR SELECT \
-             USING (id IN (SELECT authz.staffed_teams()));"
-        ),
-        translator: membership_states_translator(&[]),
-        session_time_zone: None,
-    }
 }

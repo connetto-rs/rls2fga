@@ -87,7 +87,7 @@ fn value_gate(context_key: &str, request_parameter: &str) -> CallerGate {
 /// both of its values at once, so no two rows each matching one value combine.
 #[test]
 fn an_installation_named_by_two_values_is_matched_on_one_row() {
-    let classified = pair_translator().classify(&db_of(INSTALLATION_PAIRS));
+    let classified = db_of(INSTALLATION_PAIRS).classify(&pair_translator());
     for policy in ["visible", "unblocked"] {
         let using = classified
             .iter()
@@ -101,8 +101,8 @@ fn an_installation_named_by_two_values_is_matched_on_one_row() {
             using.pattern
         );
     }
-    let translation = pair_translator()
-        .translate(&db_of(INSTALLATION_PAIRS))
+    let translation = db_of(INSTALLATION_PAIRS)
+        .translate(&pair_translator())
         .expect("the schema should plan");
     let expected = [
         value_gate("installation_namespace_id", "app_installation_namespace_id"),
@@ -184,8 +184,8 @@ fn two_comparisons_of_one_column_carry_it_twice() {
         "permission.installation_id = current_setting('app.installation_id', true)",
         "permission.installation_namespace_id = current_setting('app.installation_id', true)",
     );
-    let translation = pair_translator()
-        .translate(&db_of(&schema))
+    let translation = db_of(&schema)
+        .translate(&pair_translator())
         .expect("the schema should plan");
     let gated = translation
         .relations()
@@ -246,8 +246,8 @@ fn two_comparisons_of_one_column_carry_it_twice() {
 #[test]
 fn a_principal_beside_a_request_value_reads_as_its_scalar() {
     let model = |installation| {
-        installation_pair_translator(installation)
-            .translate(&db_of(INSTALLATION_PAIRS))
+        db_of(INSTALLATION_PAIRS)
+            .translate(&installation_pair_translator(installation))
             .expect("the schema should plan")
             .outputs()
             .expect("every clause should translate")
@@ -274,8 +274,8 @@ fn the_caller_beside_a_request_value_is_refused() {
         "WHERE block.principal_namespace_id = current_setting('app.installation_namespace_id', \
          true)",
     );
-    let using = pair_translator()
-        .classify(&db_of(&schema))
+    let using = db_of(&schema)
+        .classify(&pair_translator())
         .into_iter()
         .find(|classified| classified.name() == "unblocked")
         .expect("unblocked should classify")

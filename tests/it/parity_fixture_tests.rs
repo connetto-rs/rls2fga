@@ -375,33 +375,3 @@ fn view_moves_case() -> Case {
     )
     .expect("the case parses")
 }
-
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    let cases = fixtures()
-        .map(|fixture| fixture.expect("an embedded fixture reads").case)
-        .map(|case| (format!("recorded/{}", case.name), case))
-        .chain([
-            ("recorded/column_grant".into(), column_grant_case()),
-            (
-                "recorded/keyless_column_grant".into(),
-                without_primary_key(column_grant_case()),
-            ),
-            (
-                "recorded/admin_column_grant".into(),
-                admin_case(&column_grant_case()),
-            ),
-            ("recorded/view_moves".into(), view_moves_case()),
-        ]);
-    cases
-        .map(|(name, case)| crate::support::catalog::CatalogCase {
-            name,
-            translator: rls2fga::translator::TranslatorBuilder::new(
-                case.config.deployment().expect("the deployment is valid"),
-            )
-            .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
-            .build(),
-            schema: case.schema,
-            session_time_zone: None,
-        })
-        .collect()
-}

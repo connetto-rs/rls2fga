@@ -32,9 +32,8 @@ fn set_caller() -> SessionSetting {
 
 fn classify(caller: SessionSetting, clause: &str) -> ClassifiedExpr {
     let sql = format!("{DOCS} CREATE POLICY docs_read ON docs FOR SELECT USING ({clause});");
-    TranslatorBuilder::new(deployment([caller]))
-        .build()
-        .classify(&db(&sql))
+    db(&sql)
+        .classify(&TranslatorBuilder::new(deployment([caller])).build())
         .into_iter()
         .find(|policy| policy.name() == "docs_read")
         .and_then(|policy| policy.using_classification().cloned())

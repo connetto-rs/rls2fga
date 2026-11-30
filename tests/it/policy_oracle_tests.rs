@@ -1,5 +1,6 @@
 //! The seam a consumer uses to classify what this crate refuses.
 
+use crate::support::catalog::Schema;
 use rls2fga::classifier::function_registry::{DeclaredSource, FunctionRegistry};
 use rls2fga::classifier::oracle::{
     consult_oracle, OracleAnswer, PolicyClause, PolicyOracle, RefusedExpr,
@@ -9,7 +10,7 @@ use rls2fga::classifier::patterns::{
     MembershipInCallerSet, MembershipJoinPair, ParentInheritance, PatternClass, ResidualPredicates,
 };
 use rls2fga::generator::tuple_generator::format_tuples;
-use rls2fga::parser::sql_parser::{parse_schema, ParserDB};
+use rls2fga::parser::sql_parser::ParserDB;
 use rls2fga::translator::{Translator, TranslatorBuilder};
 use rls2fga::types::{
     ActionAnswer, ActionStatement, ColumnName, ConfidenceLevel, TableId, TranslationNote,
@@ -98,26 +99,6 @@ const BIT_FLAG_SCHEMA: &str = "CREATE TABLE folders(id UUID PRIMARY KEY, owner_i
                                SELECT 1 FROM folders f WHERE f.id = docs.folder_id \
                                AND (f.owner_id = current_setting('app.user_id', true) OR (f.bits & 2) = 2)));\n";
 
-const WITH_CHECK_SCHEMA: &str =
-    "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, bits INT);\n\
-                  ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-                  CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK ((bits & 2) = 2);\n";
-const REFUSED_SCHEMA: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, bits INT);\n\
-                   ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-                   CREATE POLICY docs_sel ON docs FOR SELECT USING ((bits & 2) = 2);\n";
-const NATIVE_SCHEMA: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, bits INT);\n\
-                  ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-                  CREATE POLICY docs_sel ON docs FOR SELECT USING (TRUE);\n";
-const SUBJECTS_SCHEMA: &str = "CREATE TABLE papers(id INT PRIMARY KEY);\n\
-               CREATE TABLE shares(id INT PRIMARY KEY, paper_id INT REFERENCES papers(id), viewer TEXT);\n\
-               ALTER TABLE papers ENABLE ROW LEVEL SECURITY;\n\
-               CREATE POLICY papers_p ON papers FOR SELECT USING (EXISTS (\n\
-               SELECT 1 FROM shares s WHERE s.paper_id = papers.id\n\
-               AND s.viewer = ANY(string_to_array(current_setting('app.subjects', true), ','))));\n";
-const UNKEYED_SHARE_SCHEMA: &str = "CREATE TABLE papers(id INT PRIMARY KEY, batch TEXT, lane TEXT, bits INT);\n\
-                  CREATE TABLE shares(id INT PRIMARY KEY, paper_batch TEXT, paper_lane TEXT, viewer TEXT);\n\
-                  ALTER TABLE papers ENABLE ROW LEVEL SECURITY;\n\
-                  CREATE POLICY papers_p ON papers FOR SELECT USING ((bits & 2) = 2);\n";
 const INDIRECT_SCHEMA: &str = "
         CREATE TABLE owners (tenant TEXT, id TEXT, PRIMARY KEY (tenant, id));
         CREATE TABLE other_owners (tenant TEXT, id TEXT, PRIMARY KEY (tenant, id));
@@ -159,49 +140,12 @@ fn subjects_translator() -> Translator {
     .build()
 }
 
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
-    let mut cases: Vec<_> = [
-        ("bit_flag", BIT_FLAG_SCHEMA),
-        ("with_check", WITH_CHECK_SCHEMA),
-        ("refused", REFUSED_SCHEMA),
-        ("native", NATIVE_SCHEMA),
-        ("unkeyed_share", UNKEYED_SHARE_SCHEMA),
-        ("indirect_refused", indirect_refused_schema().as_str()),
-    ]
-    .into_iter()
-    .map(|(name, schema)| support::catalog::CatalogCase {
-        name: format!("policy_oracle/{name}"),
-        schema: format!("{}{schema}", support::deployment::ROLES),
-        translator: translator(),
-        session_time_zone: None,
-    })
-    .collect();
-    for (name, schema, translator) in [
-        ("bit_flag_raw", BIT_FLAG_SCHEMA.to_string(), translator()),
-        ("indirect_native", indirect_native_schema(), translator()),
-        (
-            "subjects",
-            SUBJECTS_SCHEMA.to_string(),
-            subjects_translator(),
-        ),
-    ] {
-        cases.push(support::catalog::CatalogCase {
-            name: format!("policy_oracle/{name}"),
-            schema,
-            translator,
-            session_time_zone: None,
-        });
-    }
-    cases
-}
-
 /// A refusal sits two levels down here: the parent join is recognized, its parent-side
 /// rule is an `OR`, and only one branch of that `OR` is refused. A walk that knows only
 /// composites never reaches it, and nothing says so: the model just denies.
 #[test]
 fn a_refusal_nested_under_a_parent_join_reaches_the_oracle() {
-    let db = support::deployment::db(BIT_FLAG_SCHEMA);
+    let db = support::deployment::db(BIT_FLAG_SCHEMA).checked(&translator());
 
     let (mut classified, registry) = translator().classify_with_effective_registry(&db);
     let answered = consult_oracle(&mut classified, &BitFlagIsPublic);
@@ -230,9 +174,9 @@ fn a_refusal_nested_under_a_parent_join_reaches_the_oracle() {
 /// dragged it to, and the filter drops the clause for a refusal that no longer exists.
 #[test]
 fn every_pattern_enclosing_an_answered_refusal_is_regraded() {
-    let db = parse_schema(BIT_FLAG_SCHEMA).expect("schema parses");
+    let db = Schema::parse(BIT_FLAG_SCHEMA).expect("schema parses");
 
-    let mut classified = translator().classify(&db);
+    let mut classified = db.classify(&translator());
     let before = classified[0]
         .using_classification()
         .expect("the policy has a USING clause")
@@ -274,9 +218,9 @@ fn an_answered_refusal_under_an_attribute_guard_keeps_the_guard_grade() {
             "docs(id UUID PRIMARY KEY, title TEXT,",
         )
         .replace("= 2)));", "= 2)) AND docs.title LIKE 'a%');");
-    let db = parse_schema(&schema).expect("schema parses");
+    let db = Schema::parse(&schema).expect("schema parses");
 
-    let mut classified = translator().classify(&db);
+    let mut classified = db.classify(&translator());
     consult_oracle(&mut classified, &BitFlagIsPublic);
 
     let outer = classified[0]
@@ -307,7 +251,7 @@ fn an_oracle_answer_below_the_threshold_is_still_dropped() {
         }
     }
 
-    let db = support::deployment::db(BIT_FLAG_SCHEMA);
+    let db = support::deployment::db(BIT_FLAG_SCHEMA).checked(&translator());
 
     let (mut classified, registry) = translator().classify_with_effective_registry(&db);
     let answered = consult_oracle(&mut classified, &Unsure);
@@ -339,7 +283,7 @@ fn an_oracle_that_bails_changes_nothing() {
     let schema = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, bits INT);\n\
                   ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
                   CREATE POLICY docs_sel ON docs FOR SELECT USING ((bits & 2) = 2);\n";
-    let db = support::deployment::db(schema);
+    let db = support::deployment::db(schema).checked(&translator());
 
     let untouched = translator().classify(&db);
     let (mut classified, registry) = translator().classify_with_effective_registry(&db);
@@ -371,7 +315,7 @@ fn an_oracle_that_denies_deliberately_reports_no_gap() {
     let schema = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, bits INT);\n\
                   ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
                   CREATE POLICY docs_sel ON docs FOR SELECT USING ((bits & 2) = 2);\n";
-    let db = support::deployment::db(schema);
+    let db = support::deployment::db(schema).checked(&translator());
 
     let (mut classified, registry) = translator().classify_with_effective_registry(&db);
     let answered = consult_oracle(&mut classified, &BitFlagGrantsNobody);
@@ -412,7 +356,12 @@ fn claims_the_model_is_narrower_than_rls(
 /// `WITH CHECK` is a second clause, and a refusal there is just as closed.
 #[test]
 fn a_refusal_in_with_check_reaches_the_oracle() {
-    let db = support::deployment::db(WITH_CHECK_SCHEMA);
+    let db = support::deployment::db(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, bits INT);\n\
+                  ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+                  CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK ((bits & 2) = 2);\n",
+    )
+    .checked(&translator());
 
     let (mut classified, registry) = translator().classify_with_effective_registry(&db);
     let answered = consult_oracle(&mut classified, &BitFlagIsPublic);
@@ -431,12 +380,22 @@ fn a_refusal_in_with_check_reaches_the_oracle() {
 /// which is what makes the seam worth having rather than a second translation path.
 #[test]
 fn an_answered_pattern_emits_what_the_crate_emits_for_it() {
-    let refused_db = support::deployment::db(REFUSED_SCHEMA);
+    let refused_db = support::deployment::db(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, bits INT);\n\
+                   ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+                   CREATE POLICY docs_sel ON docs FOR SELECT USING ((bits & 2) = 2);\n",
+    )
+    .checked(&translator());
     let (mut answered, answered_registry) =
         translator().classify_with_effective_registry(&refused_db);
     consult_oracle(&mut answered, &BitFlagIsPublic);
 
-    let native_db = support::deployment::db(NATIVE_SCHEMA);
+    let native_db = support::deployment::db(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, bits INT);\n\
+                  ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+                  CREATE POLICY docs_sel ON docs FOR SELECT USING (TRUE);\n",
+    )
+    .checked(&translator());
     let (recognized, native_registry) = translator().classify_with_effective_registry(&native_db);
     let native_model = dsl_of(&native_db, &recognized, &native_registry);
     let native_answers = answers_of(&native_db, &recognized, &native_registry);
@@ -470,8 +429,13 @@ fn an_answered_pattern_emits_what_the_crate_emits_for_it() {
 /// that builds one, so it is borrowed from the pattern the recognizer recognizes for
 /// that declaration.
 fn subjects_source() -> DeclaredSource {
-    let db = parse_schema(SUBJECTS_SCHEMA).expect("schema parses");
-    let classified = subjects_translator().classify(&db);
+    let db = Schema::parse("CREATE TABLE papers(id INT PRIMARY KEY);\n\
+               CREATE TABLE shares(id INT PRIMARY KEY, paper_id INT REFERENCES papers(id), viewer TEXT);\n\
+               ALTER TABLE papers ENABLE ROW LEVEL SECURITY;\n\
+               CREATE POLICY papers_p ON papers FOR SELECT USING (EXISTS (\n\
+               SELECT 1 FROM shares s WHERE s.paper_id = papers.id\n\
+               AND s.viewer = ANY(string_to_array(current_setting('app.subjects', true), ','))));\n").expect("schema parses");
+    let classified = db.classify(&subjects_translator());
     let PatternClass::P18MembershipInCallerSet(membership) = &classified[0]
         .using_classification()
         .expect("the policy classifies")
@@ -516,7 +480,10 @@ impl PolicyOracle for UnkeyedShare {
 /// refused with the same reason and falls closed.
 #[test]
 fn an_oracle_supplied_membership_obeys_the_pairing_rules() {
-    let db = support::deployment::db(UNKEYED_SHARE_SCHEMA);
+    let db = support::deployment::db("CREATE TABLE papers(id INT PRIMARY KEY, batch TEXT, lane TEXT, bits INT);\n\
+                  CREATE TABLE shares(id INT PRIMARY KEY, paper_batch TEXT, paper_lane TEXT, viewer TEXT);\n\
+                  ALTER TABLE papers ENABLE ROW LEVEL SECURITY;\n\
+                  CREATE POLICY papers_p ON papers FOR SELECT USING ((bits & 2) = 2);\n").checked(&translator());
 
     let (mut classified, registry) = translator().classify_with_effective_registry(&db);
     let answered = consult_oracle(&mut classified, &UnkeyedShare);
@@ -563,8 +530,8 @@ fn oracle_indirect_memberships_cannot_bypass_key_and_scope_validation() {
         }
     }
 
-    let native = parse_schema(&indirect_native_schema()).unwrap();
-    let classified = translator().classify(&native);
+    let native = Schema::parse(&indirect_native_schema()).unwrap();
+    let classified = native.classify(&translator());
     let PatternClass::P19IndirectMembership(original) =
         &classified[0].using_classification().unwrap().pattern
     else {
@@ -603,7 +570,7 @@ fn oracle_indirect_memberships_cannot_bypass_key_and_scope_validation() {
     invalid.extra_predicates = invalid.memberships[0].extra_predicates.clone();
     cases.push(("request-dependent closure", invalid));
 
-    let db = support::deployment::db(&indirect_refused_schema());
+    let db = support::deployment::db(&indirect_refused_schema()).checked(&translator());
     for (case, membership) in cases {
         let (mut classified, registry) = translator().classify_with_effective_registry(&db);
         assert_eq!(
@@ -643,8 +610,8 @@ fn an_answered_refusal_beside_a_flag_exclusion_regrades_the_exclusion() {
             "= 2)));",
             "= 2)) AND NOT EXISTS (SELECT 1 FROM folders g WHERE g.id = docs.folder_id AND g.locked));",
         );
-    let db = parse_schema(&schema).expect("schema parses");
-    let mut classified = translator().classify(&db);
+    let db = Schema::parse(&schema).expect("schema parses");
+    let mut classified = db.classify(&translator());
     assert_eq!(
         classified[0]
             .using_classification()

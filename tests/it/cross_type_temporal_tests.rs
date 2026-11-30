@@ -9,46 +9,6 @@ use rls2fga::types::ConfidenceLevel;
 
 use crate::support::footgun::{db_of, relation_definition, translation, translator};
 
-const TIMESTAMP_DATE: &str = "starts_on < '2026-01-01'::date";
-const DATE_TIMESTAMP: &str = "due < '2026-01-01 12:00'::timestamp";
-const DATE_EQUAL_TIMESTAMP: &str = "due = '2026-01-01 00:00'::timestamp";
-const TIMESTAMP_ROUNDED: &str = "starts_on < '2026-01-01 23:00:00.6'::timestamp(0)";
-const DATE_ROUNDED: &str = "due < '2026-01-01 23:00:00.6'::timestamp(0)";
-const INSTANT_ROUNDED: &str = "expires_at < '2026-01-01 12:00:00.6+00'::timestamptz(0)";
-const INFINITE_DATE: &str = "expires_at < 'infinity'::date";
-const REVERSED_DATE: &str = "'2026-01-01'::date > starts_on";
-const DATE_RANGE: &str = "starts_on BETWEEN '2026-01-01'::date AND '2026-02-01'::date";
-const TIMESTAMP_LIST: &str =
-    "due IN ('2026-01-01 00:00'::timestamp, '2026-02-01 00:00'::timestamp)";
-const TIMESTAMP_INSTANT: &str = "starts_on < '2026-01-01 00:00+00'::timestamptz";
-const DATE_INSTANT: &str = "due < '2026-01-01 12:00+00'::timestamptz";
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    [
-        TIMESTAMP_DATE,
-        DATE_TIMESTAMP,
-        DATE_EQUAL_TIMESTAMP,
-        TIMESTAMP_ROUNDED,
-        DATE_ROUNDED,
-        INSTANT_ROUNDED,
-        INFINITE_DATE,
-        REVERSED_DATE,
-        DATE_RANGE,
-        TIMESTAMP_LIST,
-        TIMESTAMP_INSTANT,
-        DATE_INSTANT,
-    ]
-    .into_iter()
-    .map(|clause| crate::support::catalog::CatalogCase {
-        name: format!("cross_type_temporal/{clause}"),
-        schema: format!("{}{}", crate::support::deployment::ROLES, schema(clause)),
-        translator: translator(ConfidenceLevel::B),
-        session_time_zone: None,
-    })
-    .collect()
-}
-
 fn schema(clause: &str) -> String {
     format!(
         "CREATE TABLE docs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ, starts_on TIMESTAMP, \
@@ -63,29 +23,38 @@ fn schema(clause: &str) -> String {
 #[test]
 fn a_zone_free_literal_of_another_type_stays_typed_in_the_tuple_query() {
     for (clause, fragment) in [
-        (TIMESTAMP_DATE, "AND \"starts_on\" < DATE '2026-01-01';"),
         (
-            DATE_TIMESTAMP,
+            "starts_on < '2026-01-01'::date",
+            "AND \"starts_on\" < DATE '2026-01-01';",
+        ),
+        (
+            "due < '2026-01-01 12:00'::timestamp",
             "AND \"due\" < TIMESTAMP '2026-01-01 12:00:00';",
         ),
         (
-            DATE_EQUAL_TIMESTAMP,
+            "due = '2026-01-01 00:00'::timestamp",
             "AND \"due\" = TIMESTAMP '2026-01-01 00:00:00';",
         ),
         (
-            TIMESTAMP_ROUNDED,
+            "starts_on < '2026-01-01 23:00:00.6'::timestamp(0)",
             "AND \"starts_on\" < TIMESTAMP '2026-01-01 23:00:01';",
         ),
         (
-            DATE_ROUNDED,
+            "due < '2026-01-01 23:00:00.6'::timestamp(0)",
             "AND \"due\" < TIMESTAMP '2026-01-01 23:00:01';",
         ),
         (
-            INSTANT_ROUNDED,
+            "expires_at < '2026-01-01 12:00:00.6+00'::timestamptz(0)",
             "AND \"expires_at\" < TIMESTAMPTZ '2026-01-01 12:00:01+00';",
         ),
-        (INFINITE_DATE, "AND \"expires_at\" < DATE 'infinity';"),
-        (REVERSED_DATE, "AND \"starts_on\" < DATE '2026-01-01';"),
+        (
+            "expires_at < 'infinity'::date",
+            "AND \"expires_at\" < DATE 'infinity';",
+        ),
+        (
+            "'2026-01-01'::date > starts_on",
+            "AND \"starts_on\" < DATE '2026-01-01';",
+        ),
     ] {
         let (dsl, tuples) = translation(&schema(clause));
         assert!(
@@ -104,14 +73,14 @@ fn a_zone_free_literal_of_another_type_stays_typed_in_the_tuple_query() {
 fn a_range_or_a_list_of_zone_free_literals_stays_typed() {
     for (clause, fragments) in [
         (
-            DATE_RANGE,
+            "starts_on BETWEEN '2026-01-01'::date AND '2026-02-01'::date",
             &[
                 "\"starts_on\" >= DATE '2026-01-01'",
                 "\"starts_on\" <= DATE '2026-02-01'",
             ][..],
         ),
         (
-            TIMESTAMP_LIST,
+            "due IN ('2026-01-01 00:00'::timestamp, '2026-02-01 00:00'::timestamp)",
             &[
                 "\"due\" = TIMESTAMP '2026-01-01 00:00:00'",
                 "\"due\" = TIMESTAMP '2026-02-01 00:00:00'",
@@ -132,9 +101,15 @@ fn a_range_or_a_list_of_zone_free_literals_stays_typed() {
 /// the same row reads differently in each zone and the guard falls closed naming why.
 #[test]
 fn an_instant_against_a_zoneless_column_falls_closed_naming_the_zone() {
-    for (clause, column) in [(TIMESTAMP_INSTANT, "starts_on"), (DATE_INSTANT, "due")] {
-        let outputs = translator(ConfidenceLevel::B)
-            .translate(&db_of(&schema(clause)))
+    for (clause, column) in [
+        (
+            "starts_on < '2026-01-01 00:00+00'::timestamptz",
+            "starts_on",
+        ),
+        ("due < '2026-01-01 12:00+00'::timestamptz", "due"),
+    ] {
+        let outputs = db_of(&schema(clause))
+            .translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps();
         let dsl = outputs.model();

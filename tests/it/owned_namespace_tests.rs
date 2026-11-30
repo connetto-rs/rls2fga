@@ -12,8 +12,7 @@ use rls2fga::translator::{Outputs, Translator, TranslatorBuilder};
 use rls2fga::types::{ConfidenceLevel, TranslationNote};
 use sqlparser::ast::DataType;
 
-use crate::support::catalog::CatalogCase;
-use crate::support::deployment::{db, json_setting, principal, typed_caller, typed_scalar, ROLES};
+use crate::support::deployment::{db, json_setting, principal, typed_caller, typed_scalar};
 use crate::support::objects_insert_check;
 
 const RESERVED: &str = "'bc3cf2e2-768c-4af9-bf86-65f23378a212'";
@@ -292,70 +291,6 @@ fn variant_deployment(variant: &str) -> Deployment {
         .expect("a valid deployment"),
         _ => installation_pair(),
     }
-}
-
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    let mut cases: Vec<_> = [
-        "caller_beside_value",
-        "accessor",
-        "inline",
-        "unkeyed",
-        "set_order",
-        "document",
-        "clock",
-        "duplicate",
-        "join",
-        "negated",
-        "installation",
-        "no_reads",
-        "no_bridge",
-        "no_share",
-        "guarded_key",
-    ]
-    .into_iter()
-    .map(|variant| CatalogCase {
-        name: format!("owned_namespace/{variant}"),
-        schema: format!("{ROLES}{}", variant_schema(variant)),
-        translator: translator(variant_deployment(variant)),
-        session_time_zone: None,
-    })
-    .collect();
-    for (index, installation) in installation_lookups().into_iter().enumerate() {
-        cases.push(CatalogCase {
-            name: format!("owned_namespace/installation_lookup_{index}"),
-            schema: format!(
-                "{ROLES}{}",
-                schema(
-                    "SELECT NULL::uuid",
-                    &format!("namespace_id IN ({installation})")
-                )
-            ),
-            translator: translator(installation_pair()),
-            session_time_zone: None,
-        });
-    }
-    let both = format!("{} UNION ALL {INSTALLATIONS}", users());
-    for (index, check) in [
-        "namespace_id = (SELECT authz.caller_namespace())".to_string(),
-        format!("namespace_id = ({both})"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        cases.push(CatalogCase {
-            name: format!("owned_namespace/both_{index}"),
-            schema: format!("{ROLES}{}", schema(&both, &check)),
-            translator: translator(installation_pair()),
-            session_time_zone: None,
-        });
-    }
-    cases.push(CatalogCase {
-        name: "owned_namespace/unpaired".into(),
-        schema: format!("{ROLES}{}", variant_schema("accessor")),
-        translator: translator(variant_deployment("unpaired")),
-        session_time_zone: None,
-    });
-    cases
 }
 
 fn refusal(classified: &ClassifiedExpr) -> &str {
@@ -649,8 +584,8 @@ fn a_membership_kept_outside_a_declared_helper_set_reads_as_a_request_value_memb
 /// The relation definitions of the installation share type in the model `sql` translates
 /// to under the blocks helpers.
 fn share_definitions(sql: &str) -> Vec<String> {
-    let model = blocks_translator(installation_pair())
-        .translate(&db(sql))
+    let model = db(sql)
+        .translate(&blocks_translator(installation_pair()))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -743,8 +678,8 @@ fn the_report_names_the_set_a_request_value_membership_stays_outside() {
             "namespace_id IN ({INSTALLATIONS} AND {OUTSIDE_NAMESPACES} AND {OUTSIDE_INSTALLATIONS})"
         ),
     );
-    let report = blocks_translator(installation_pair())
-        .translate(&db(&sql))
+    let report = db(&sql)
+        .translate(&blocks_translator(installation_pair()))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .report();
@@ -864,8 +799,8 @@ fn a_membership_on_a_document_field_grades_b() {
 #[test]
 fn a_membership_on_request_values_whose_clock_no_gate_carries_is_disclosed() {
     let sql = variant_schema("clock");
-    let outputs = translator(clock_deployment())
-        .translate(&db(&sql))
+    let outputs = db(&sql)
+        .translate(&translator(clock_deployment()))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     assert!(
@@ -912,8 +847,8 @@ fn a_negated_request_value_membership_is_refused_by_name() {
 
 /// The schema translated under the installation pair, gaps kept.
 fn translated(sql: &str) -> Outputs {
-    translator(installation_pair())
-        .translate(&db(sql))
+    db(sql)
+        .translate(&translator(installation_pair()))
         .expect("translation should plan")
         .outputs_accepting_gaps()
 }

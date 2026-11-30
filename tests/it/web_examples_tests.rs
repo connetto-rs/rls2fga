@@ -15,18 +15,9 @@ mod examples;
 #[path = "../../web/src/settings.rs"]
 mod settings;
 
-use crate::support::catalog::CatalogCase;
+use crate::support::catalog::{rejected, Schema};
 use rls2fga::parser::sql_parser::SchemaError;
 use rls2fga::types::ConfidenceLevel;
-
-fn example_case(example: &examples::Example) -> CatalogCase {
-    CatalogCase {
-        name: format!("web-{}", example.label),
-        schema: format!("{}{}", settings::ROLES, example.sql),
-        translator: settings::translator(ConfidenceLevel::D).expect("the app's registry loads"),
-        session_time_zone: Some(settings::SESSION_TIME_ZONE.to_owned()),
-    }
-}
 
 #[test]
 fn an_uncast_parent_owner_is_rejected() {
@@ -37,16 +28,9 @@ fn an_uncast_parent_owner_is_rejected() {
         icon: examples::ExampleIcon::Parent,
     };
     assert!(matches!(
-        example_case(&example).source(),
-        Err(SchemaError::Schema(
-            sql_traits::errors::Error::UnresolvedOperator { .. }
-        ))
+        rejected(&format!("{}{}", settings::ROLES, example.sql)),
+        SchemaError::Schema(sql_traits::errors::Error::UnresolvedOperator { .. })
     ));
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> impl Iterator<Item = CatalogCase> {
-    examples::EXAMPLES.iter().map(example_case)
 }
 
 /// The level every policy of every example classifies at.
@@ -83,11 +67,13 @@ fn every_example_classifies_at_its_documented_level() {
             .iter()
             .find(|example| example.label == *label)
             .unwrap_or_else(|| panic!("the app offers {label}"));
-        let case = example_case(example);
-        let db = case.source().expect("the example parses");
-        let outputs = case
-            .translator
-            .translate(&db)
+        let db = Schema::parse_in_time_zone(
+            &format!("{}{}", settings::ROLES, example.sql),
+            settings::SESSION_TIME_ZONE,
+        )
+        .expect("the example parses");
+        let outputs = db
+            .translate(&settings::translator(ConfidenceLevel::D).expect("the app's registry loads"))
             .expect("the example plans")
             .outputs_accepting_gaps();
         let reported: Vec<(&str, ConfidenceLevel)> = outputs

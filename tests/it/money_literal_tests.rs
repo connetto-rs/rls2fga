@@ -6,72 +6,22 @@ use rls2fga::generator::tuple_generator::format_tuples;
 use rls2fga::translator::{Outputs, TranslatorBuilder};
 use rls2fga::types::{records_from_row, ConfidenceLevel, RecordError};
 
-use crate::support::catalog::CatalogCase;
 use crate::support::deployment::caller_deployment;
 use crate::support::footgun::relation_definition;
 use crate::support::row;
 
-const MONEY_COMPARISONS: [(&str, &str); 7] = [
-    ("(code > '$10.00'::money)", "\"code\" > '$10.00'::money"),
-    ("(code > (10)::money)", "\"code\" > 10::money"),
-    (
-        "(code = ANY (ARRAY['$5.50'::money, '$10.00'::money]))",
-        "\"code\" IN ('$10.00'::money, '$5.50'::money)",
-    ),
-    (
-        "((code >= '$1.00'::money) AND (code <= '$2.00'::money))",
-        "\"code\" >= '$1.00'::money",
-    ),
-    ("(code > (10.5)::money)", "\"code\" > 10.5::money"),
-    ("(code > ('10'::text)::money)", "\"code\" > '10'::money"),
-    (
-        "(code > ('10.5'::numeric)::money)",
-        "\"code\" > 10.5::money",
-    ),
-];
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    let mut cases = vec![
-        money_case("(code > '$10.00'::money)", None),
-        money_case("(code IS NOT NULL)", None),
-        money_case("(code > ('NaN'::numeric)::money)", Some("en_US.UTF-8")),
-    ];
-    cases.extend(
-        MONEY_COMPARISONS
-            .into_iter()
-            .map(|(clause, _)| money_case(clause, Some("en_US.UTF-8"))),
-    );
-    cases
-}
-
-/// The guard `clause` on a `money` column, as `pg_policies` prints it.
-fn schema(clause: &str) -> String {
-    format!(
-        "CREATE TABLE public.docs(id TEXT PRIMARY KEY, code MONEY);\n\
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-         CREATE POLICY docs_sel ON docs FOR SELECT USING ({clause});\n"
-    )
-}
-
-fn money_case(clause: &str, locale: Option<&str>) -> CatalogCase {
+fn translate(clause: &str, locale: Option<&str>) -> Outputs {
     let mut builder = TranslatorBuilder::new(caller_deployment());
     if let Some(locale) = locale {
         builder = builder.with_monetary_locale(locale);
     }
-    CatalogCase {
-        name: format!("money_literal/{clause}/{locale:?}"),
-        schema: format!("{}{}", crate::support::deployment::ROLES, schema(clause)),
-        translator: builder.with_min_confidence(ConfidenceLevel::B).build(),
-        session_time_zone: None,
-    }
-}
-
-fn translate(clause: &str, locale: Option<&str>) -> Outputs {
-    let case = money_case(clause, locale);
-    let database = case.source().expect("schema parses");
-    case.translator
-        .translate(&database)
+    let database = crate::support::deployment::db(&format!(
+        "CREATE TABLE public.docs(id TEXT PRIMARY KEY, code MONEY);\n\
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+         CREATE POLICY docs_sel ON docs FOR SELECT USING ({clause});\n"
+    ));
+    database
+        .translate(&builder.with_min_confidence(ConfidenceLevel::B).build())
         .expect("translation should plan")
         .outputs_accepting_gaps()
 }
@@ -92,7 +42,24 @@ fn a_money_literal_falls_closed_without_a_declared_monetary_locale() {
 
 #[test]
 fn a_money_literal_is_compared_by_the_database_under_the_declared_locale() {
-    for (clause, compared) in MONEY_COMPARISONS {
+    for (clause, compared) in [
+        ("(code > '$10.00'::money)", "\"code\" > '$10.00'::money"),
+        ("(code > (10)::money)", "\"code\" > 10::money"),
+        (
+            "(code = ANY (ARRAY['$5.50'::money, '$10.00'::money]))",
+            "\"code\" IN ('$10.00'::money, '$5.50'::money)",
+        ),
+        (
+            "((code >= '$1.00'::money) AND (code <= '$2.00'::money))",
+            "\"code\" >= '$1.00'::money",
+        ),
+        ("(code > (10.5)::money)", "\"code\" > 10.5::money"),
+        ("(code > ('10'::text)::money)", "\"code\" > '10'::money"),
+        (
+            "(code > ('10.5'::numeric)::money)",
+            "\"code\" > 10.5::money",
+        ),
+    ] {
         let outputs = translate(clause, Some("en_US.UTF-8"));
         assert_ne!(
             relation_definition(&outputs.model(), "docs", "can_select").as_deref(),

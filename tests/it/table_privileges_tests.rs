@@ -16,14 +16,8 @@ use rls2fga::types::{
 };
 use sqlparser::ast::DataType;
 
-use crate::support::catalog::CatalogCase;
+use crate::support::catalog::Schema;
 use crate::support::footgun::{expect_action_answer, relation_definition};
-
-/// The login role and a neutral table owner no deployment acts as.
-const PREAMBLE: &str = "
-CREATE ROLE app_login LOGIN NOINHERIT;
-CREATE ROLE keeper NOLOGIN;
-";
 
 /// The `app.user_id` setting holding the caller as text, for a policy that reads it.
 fn user_id_setting() -> SessionSetting {
@@ -31,170 +25,21 @@ fn user_id_setting() -> SessionSetting {
         .expect("a valid caller setting")
 }
 
-fn privilege_case(
-    name: &str,
-    settings: Vec<SessionSetting>,
-    acting: &[&str],
-    sql: &str,
-) -> CatalogCase {
+fn privilege_case(settings: Vec<SessionSetting>, acting: &[&str], sql: &str) -> Translation {
     let deployment = Deployment::new("app_login", acting.iter().copied(), settings)
         .expect("a valid test deployment");
-    CatalogCase {
-        name: format!("table_privileges/{name}"),
-        schema: format!("{PREAMBLE}{sql}"),
-        translator: TranslatorBuilder::new(deployment).build(),
-        session_time_zone: None,
-    }
-}
-
-fn translate(case: &CatalogCase) -> Translation {
-    case.translator
-        .translate(&case.source().expect("the schema parses"))
-        .expect("the translation plans")
-}
-
-fn command_holders_case() -> CatalogCase {
-    privilege_case(
-        "command_holders",
-        vec![user_id_setting()],
-        &["kind_anon", "kind_user"],
+    Schema::parse(&format!(
         "
-CREATE ROLE kind_anon NOLOGIN;
-CREATE ROLE kind_user NOLOGIN;
-CREATE TABLE notes (id BIGINT PRIMARY KEY, owner TEXT NOT NULL, body TEXT);
-ALTER TABLE notes OWNER TO keeper;
-ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY notes_read ON notes FOR SELECT USING (true);
-CREATE POLICY notes_write ON notes FOR UPDATE USING (owner = current_setting('app.user_id', true));
-GRANT SELECT ON notes TO kind_anon;
-GRANT SELECT, UPDATE ON notes TO kind_user;
-",
-    )
+CREATE ROLE app_login LOGIN NOINHERIT;
+CREATE ROLE keeper NOLOGIN;
+{sql}"
+    ))
+    .expect("the schema parses")
+    .translate(&TranslatorBuilder::new(deployment).build())
+    .expect("the translation plans")
 }
 
-fn public_and_revoked_case() -> CatalogCase {
-    privilege_case(
-        "public_and_revoked",
-        Vec::new(),
-        &["admin", "editor", "stranger"],
-        "
-CREATE ROLE admin NOLOGIN;
-CREATE ROLE editor NOLOGIN;
-CREATE ROLE stranger NOLOGIN;
-CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
-CREATE TABLE secrets (id TEXT PRIMARY KEY, body TEXT);
-ALTER TABLE docs OWNER TO keeper;
-ALTER TABLE secrets OWNER TO keeper;
-GRANT SELECT ON docs TO PUBLIC;
-GRANT ALL PRIVILEGES ON docs, secrets TO admin;
-GRANT UPDATE, DELETE ON docs TO editor;
-REVOKE DELETE ON docs FROM editor;
-",
-    )
-}
-
-fn public_select_case() -> CatalogCase {
-    privilege_case(
-        "public_select",
-        Vec::new(),
-        &["app_user"],
-        "
-CREATE ROLE app_user NOLOGIN;
-CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
-ALTER TABLE docs OWNER TO keeper;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_all ON docs USING (true) WITH CHECK (true);
-GRANT SELECT ON docs TO PUBLIC;
-",
-    )
-}
-
-fn column_write_case() -> CatalogCase {
-    privilege_case(
-        "column_write",
-        Vec::new(),
-        &["writer"],
-        "
-CREATE ROLE writer NOLOGIN;
-CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
-ALTER TABLE docs OWNER TO keeper;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_read ON docs FOR SELECT USING (true);
-CREATE POLICY docs_write ON docs FOR UPDATE USING (true);
-GRANT SELECT ON docs TO writer;
-GRANT UPDATE (body) ON docs TO writer;
-GRANT INSERT (body) ON docs TO writer;
-",
-    )
-}
-
-fn column_select_case() -> CatalogCase {
-    privilege_case(
-        "column_select",
-        Vec::new(),
-        &["reader"],
-        "
-CREATE ROLE reader NOLOGIN;
-CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
-ALTER TABLE docs OWNER TO keeper;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_read ON docs FOR SELECT USING (true);
-GRANT SELECT (body) ON docs TO reader;
-",
-    )
-}
-
-fn column_insert_case() -> CatalogCase {
-    privilege_case(
-        "column_insert",
-        Vec::new(),
-        &["writer"],
-        "
-CREATE ROLE writer NOLOGIN;
-CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
-ALTER TABLE docs OWNER TO keeper;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_insert ON docs FOR INSERT WITH CHECK (true);
-GRANT INSERT (body) ON docs TO writer;
-",
-    )
-}
-
-const DENIED_COLUMN_POLICIES: &[(&str, &str)] = &[
-    (
-        "a permissive gate constant false",
-        "CREATE POLICY docs_read ON docs FOR SELECT USING (false);
-CREATE POLICY docs_write ON docs FOR UPDATE USING (false);",
-    ),
-    (
-        "a restrictive gate constant false beside the open grant",
-        "CREATE POLICY docs_read ON docs FOR SELECT USING (true);
-CREATE POLICY docs_read_bar ON docs AS RESTRICTIVE FOR SELECT USING (false);
-CREATE POLICY docs_write ON docs FOR UPDATE USING (true);
-CREATE POLICY docs_write_bar ON docs AS RESTRICTIVE FOR UPDATE USING (false);",
-    ),
-];
-
-fn denied_column_case(label: &str, policies: &str) -> CatalogCase {
-    privilege_case(
-        label,
-        Vec::new(),
-        &["writer"],
-        &format!(
-            "
-CREATE ROLE writer NOLOGIN;
-CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
-ALTER TABLE docs OWNER TO keeper;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-{policies}
-GRANT SELECT ON docs TO writer;
-GRANT UPDATE (body) ON docs TO writer;
-"
-        ),
-    )
-}
-
-fn session_grantee_case(restore: bool) -> CatalogCase {
+fn session_grantee_case(restore: bool) -> Translation {
     let session = if restore {
         "
 SET ROLE app_owner;
@@ -210,11 +55,6 @@ RESET ROLE;
 "
     };
     privilege_case(
-        if restore {
-            "session_restored"
-        } else {
-            "session_revoked"
-        },
         Vec::new(),
         &["app_owner"],
         &format!(
@@ -233,9 +73,8 @@ CREATE POLICY docs_all ON docs USING (true) WITH CHECK (true);
 
 const OWNER_FORCE: [&str; 2] = ["ALTER TABLE docs FORCE ROW LEVEL SECURITY;", ""];
 
-fn named_owner_case(force: &str) -> CatalogCase {
+fn named_owner_case(force: &str) -> Translation {
     privilege_case(
-        &format!("named_owner/{force}"),
         Vec::new(),
         &["app_owner", "reader"],
         &format!(
@@ -253,9 +92,8 @@ GRANT SELECT ON docs TO reader;
     )
 }
 
-fn quoted_grantee_case(role: &str) -> CatalogCase {
+fn quoted_grantee_case(role: &str) -> Translation {
     privilege_case(
-        &format!("quoted_grantee/{role}"),
         Vec::new(),
         &[role],
         r#"
@@ -270,173 +108,6 @@ GRANT UPDATE ON docs TO "Reader";
 GRANT DELETE ON docs TO Reader;
 "#,
     )
-}
-
-fn public_column_case() -> CatalogCase {
-    privilege_case(
-        "public_column",
-        Vec::new(),
-        &["app_user"],
-        "
-CREATE ROLE app_user NOLOGIN;
-CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
-ALTER TABLE docs OWNER TO keeper;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_read ON docs FOR SELECT USING (true);
-CREATE POLICY docs_write ON docs FOR UPDATE USING (true);
-GRANT SELECT ON docs TO PUBLIC;
-GRANT UPDATE (body) ON docs TO PUBLIC;
-",
-    )
-}
-
-fn revoked_owner_case() -> CatalogCase {
-    privilege_case(
-        "revoked_owner",
-        Vec::new(),
-        &["app_owner", "reader"],
-        "
-CREATE ROLE app_owner NOLOGIN;
-CREATE ROLE reader NOLOGIN;
-CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
-ALTER TABLE docs OWNER TO app_owner;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_all ON docs USING (true) WITH CHECK (true);
-GRANT SELECT, UPDATE ON docs TO reader;
-REVOKE UPDATE ON docs FROM app_owner;
-",
-    )
-}
-
-fn inherited_members_case() -> CatalogCase {
-    privilege_case(
-        "inherited_members",
-        Vec::new(),
-        &["anon", "authenticated"],
-        "
-CREATE ROLE anon NOLOGIN;
-CREATE ROLE authenticated NOLOGIN;
-CREATE ROLE members NOLOGIN;
-GRANT members TO anon, authenticated;
-CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
-ALTER TABLE docs OWNER TO keeper;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_all ON docs USING (true) WITH CHECK (true);
-GRANT SELECT ON docs TO members;
-",
-    )
-}
-
-fn unrelated_member_case() -> CatalogCase {
-    privilege_case(
-        "unrelated_member",
-        Vec::new(),
-        &["anon", "authenticated"],
-        "
-CREATE ROLE anon NOLOGIN;
-CREATE ROLE authenticated NOLOGIN;
-CREATE ROLE members NOLOGIN;
-CREATE ROLE support_staff NOLOGIN;
-GRANT members TO anon, authenticated;
-CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
-ALTER TABLE docs OWNER TO keeper;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_all ON docs USING (true) WITH CHECK (true);
-GRANT SELECT ON docs TO members;
-GRANT DELETE ON docs TO support_staff;
-",
-    )
-}
-
-fn keyless_denied_case() -> CatalogCase {
-    privilege_case(
-        "keyless_denied",
-        Vec::new(),
-        &["visitor"],
-        "CREATE ROLE visitor; CREATE TABLE scratch(note TEXT);",
-    )
-}
-
-fn keyless_granted_case() -> CatalogCase {
-    privilege_case(
-        "keyless_granted",
-        Vec::new(),
-        &["reader", "stranger"],
-        "CREATE ROLE reader;
-         CREATE ROLE stranger;
-         CREATE TABLE scratch(note TEXT);
-         GRANT SELECT ON scratch TO reader;",
-    )
-}
-
-fn missing_privilege_and_policy_refusal_case() -> CatalogCase {
-    privilege_case(
-        "missing_privilege_and_policy_refusal",
-        vec![user_id_setting()],
-        &["reader", "writer"],
-        "
-CREATE ROLE reader NOLOGIN;
-CREATE ROLE writer NOLOGIN;
-CREATE TABLE docs (id TEXT PRIMARY KEY, owner TEXT, body TEXT);
-ALTER TABLE docs OWNER TO keeper;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_read ON docs FOR SELECT USING (false);
-GRANT SELECT ON docs TO reader;
-GRANT SELECT (id, owner), INSERT, DELETE ON docs TO writer;
-",
-    )
-}
-
-fn policy_without_command_privilege_case() -> CatalogCase {
-    privilege_case(
-        "policy_without_command_privilege",
-        vec![user_id_setting()],
-        &["gen_r0", "gen_r1"],
-        "
-CREATE ROLE gen_r0 NOLOGIN;
-CREATE ROLE gen_r1 NOLOGIN;
-CREATE TABLE t0 (id INTEGER PRIMARY KEY, owner TEXT NOT NULL);
-ALTER TABLE t0 ENABLE ROW LEVEL SECURITY;
-GRANT SELECT, INSERT, UPDATE, DELETE ON t0 TO gen_r0;
-GRANT SELECT, UPDATE, DELETE ON t0 TO gen_r1;
-CREATE POLICY p ON t0 FOR ALL TO gen_r1 USING (owner = current_setting('app.user_id', true));
-",
-    )
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    let mut cases = vec![
-        command_holders_case(),
-        public_and_revoked_case(),
-        public_select_case(),
-        column_write_case(),
-        column_select_case(),
-        column_insert_case(),
-        session_grantee_case(false),
-        session_grantee_case(true),
-        public_column_case(),
-        revoked_owner_case(),
-        inherited_members_case(),
-        unrelated_member_case(),
-        keyless_denied_case(),
-        keyless_granted_case(),
-        missing_privilege_and_policy_refusal_case(),
-        policy_without_command_privilege_case(),
-    ];
-    cases.extend(
-        DENIED_COLUMN_POLICIES
-            .iter()
-            .map(|(label, policies)| denied_column_case(label, policies)),
-    );
-    cases.extend(OWNER_FORCE.into_iter().map(named_owner_case));
-    cases.extend(
-        ["Reader", "reader", "other"]
-            .into_iter()
-            .map(quoted_grantee_case),
-    );
-    // The inherited-writer negative case grants to the undeclared role `ghost`.
-    cases
 }
 
 /// Whether the model refuses the statement for every row.
@@ -505,7 +176,23 @@ fn table(name: &str) -> TableId {
 /// An acting role without `UPDATE` cannot update rows its policy admits.
 #[test]
 fn each_command_is_gated_on_the_acting_roles_holding_it() {
-    let planned = translate(&command_holders_case());
+    let planned = {
+        privilege_case(
+            vec![user_id_setting()],
+            &["kind_anon", "kind_user"],
+            "
+CREATE ROLE kind_anon NOLOGIN;
+CREATE ROLE kind_user NOLOGIN;
+CREATE TABLE notes (id BIGINT PRIMARY KEY, owner TEXT NOT NULL, body TEXT);
+ALTER TABLE notes OWNER TO keeper;
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY notes_read ON notes FOR SELECT USING (true);
+CREATE POLICY notes_write ON notes FOR UPDATE USING (owner = current_setting('app.user_id', true));
+GRANT SELECT ON notes TO kind_anon;
+GRANT SELECT, UPDATE ON notes TO kind_user;
+",
+        )
+    };
     assert!(
         admits(&planned, "notes", ActionStatement::Select),
         "{:?}",
@@ -538,7 +225,25 @@ fn each_command_is_gated_on_the_acting_roles_holding_it() {
 /// Public grants, all privileges and revokes gate their respective commands.
 #[test]
 fn public_all_privileges_and_a_revoke_gate_their_commands_per_acting_role() {
-    let planned = translate(&public_and_revoked_case());
+    let planned = {
+        privilege_case(
+            Vec::new(),
+            &["admin", "editor", "stranger"],
+            "
+CREATE ROLE admin NOLOGIN;
+CREATE ROLE editor NOLOGIN;
+CREATE ROLE stranger NOLOGIN;
+CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
+CREATE TABLE secrets (id TEXT PRIMARY KEY, body TEXT);
+ALTER TABLE docs OWNER TO keeper;
+ALTER TABLE secrets OWNER TO keeper;
+GRANT SELECT ON docs TO PUBLIC;
+GRANT ALL PRIVILEGES ON docs, secrets TO admin;
+GRANT UPDATE, DELETE ON docs TO editor;
+REVOKE DELETE ON docs FROM editor;
+",
+        )
+    };
     for statement in [
         ActionStatement::Select,
         ActionStatement::Insert,
@@ -623,7 +328,20 @@ fn public_all_privileges_and_a_revoke_gate_their_commands_per_acting_role() {
 /// A command with no privilege holder denies every acting role.
 #[test]
 fn a_command_no_acting_role_holds_is_denied() {
-    let planned = translate(&public_select_case());
+    let planned = {
+        privilege_case(
+            Vec::new(),
+            &["app_user"],
+            "
+CREATE ROLE app_user NOLOGIN;
+CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
+ALTER TABLE docs OWNER TO keeper;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_all ON docs USING (true) WITH CHECK (true);
+GRANT SELECT ON docs TO PUBLIC;
+",
+        )
+    };
     assert_eq!(
         expect_action_answer(&planned, "docs", ActionStatement::Select),
         &ActionAnswer::Unrestricted,
@@ -649,7 +367,22 @@ fn a_command_no_acting_role_holds_is_denied() {
 /// report of each acting role's privileges says which caller `PostgreSQL` raises on.
 #[test]
 fn acting_privileges_tell_a_missing_privilege_from_a_policy_refusal() {
-    let planned = translate(&missing_privilege_and_policy_refusal_case());
+    let planned = {
+        privilege_case(
+            vec![user_id_setting()],
+            &["reader", "writer"],
+            "
+CREATE ROLE reader NOLOGIN;
+CREATE ROLE writer NOLOGIN;
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner TEXT, body TEXT);
+ALTER TABLE docs OWNER TO keeper;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_read ON docs FOR SELECT USING (false);
+GRANT SELECT ON docs TO reader;
+GRANT SELECT (id, owner), INSERT, DELETE ON docs TO writer;
+",
+        )
+    };
     assert!(denies(&planned, "docs", ActionStatement::Select));
     let columns = |names: &[&str]| -> BTreeSet<ColumnName> {
         names
@@ -688,7 +421,23 @@ fn acting_privileges_tell_a_missing_privilege_from_a_policy_refusal() {
 /// on the gate object beside the rows.
 #[test]
 fn a_column_grant_answers_the_command_per_column() {
-    let planned = translate(&column_write_case());
+    let planned = {
+        privilege_case(
+            Vec::new(),
+            &["writer"],
+            "
+CREATE ROLE writer NOLOGIN;
+CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
+ALTER TABLE docs OWNER TO keeper;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_read ON docs FOR SELECT USING (true);
+CREATE POLICY docs_write ON docs FOR UPDATE USING (true);
+GRANT SELECT ON docs TO writer;
+GRANT UPDATE (body) ON docs TO writer;
+GRANT INSERT (body) ON docs TO writer;
+",
+        )
+    };
     assert_eq!(
         expect_action_answer(&planned, "docs", ActionStatement::Select),
         &ActionAnswer::Unrestricted,
@@ -724,7 +473,20 @@ fn a_column_grant_answers_the_command_per_column() {
 /// A read held on one column is asked per column read.
 #[test]
 fn a_column_grant_on_a_read_answers_it_per_column() {
-    let planned = translate(&column_select_case());
+    let planned = {
+        privilege_case(
+            Vec::new(),
+            &["reader"],
+            "
+CREATE ROLE reader NOLOGIN;
+CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
+ALTER TABLE docs OWNER TO keeper;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_read ON docs FOR SELECT USING (true);
+GRANT SELECT (body) ON docs TO reader;
+",
+        )
+    };
     let select = by_column(&planned, "docs", ActionStatement::Select);
     assert_eq!(*select.rows, ActionAnswer::Unrestricted);
     assert_eq!(
@@ -749,7 +511,20 @@ fn a_column_grant_on_a_read_answers_it_per_column() {
 /// `SELECT` the role does not hold.
 #[test]
 fn a_column_grant_on_an_insert_answers_it_per_column() {
-    let planned = translate(&column_insert_case());
+    let planned = {
+        privilege_case(
+            Vec::new(),
+            &["writer"],
+            "
+CREATE ROLE writer NOLOGIN;
+CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
+ALTER TABLE docs OWNER TO keeper;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_insert ON docs FOR INSERT WITH CHECK (true);
+GRANT INSERT (body) ON docs TO writer;
+",
+        )
+    };
     let insert = by_column(&planned, "docs", ActionStatement::Insert);
     assert_eq!(*insert.rows, ActionAnswer::Unrestricted);
     assert_eq!(
@@ -772,8 +547,39 @@ fn a_column_grant_on_an_insert_answers_it_per_column() {
 /// Rows no gate admits stay a refusal, whatever the columns hold.
 #[test]
 fn a_column_grant_beside_a_gate_admitting_no_row_stays_a_refusal() {
-    for &(label, policies) in DENIED_COLUMN_POLICIES {
-        let planned = translate(&denied_column_case(label, policies));
+    fn denied_column_case(policies: &str) -> Translation {
+        privilege_case(
+            Vec::new(),
+            &["writer"],
+            &format!(
+                "
+CREATE ROLE writer NOLOGIN;
+CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
+ALTER TABLE docs OWNER TO keeper;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+{policies}
+GRANT SELECT ON docs TO writer;
+GRANT UPDATE (body) ON docs TO writer;
+"
+            ),
+        )
+    }
+
+    for &(label, policies) in &[
+        (
+            "a permissive gate constant false",
+            "CREATE POLICY docs_read ON docs FOR SELECT USING (false);
+CREATE POLICY docs_write ON docs FOR UPDATE USING (false);",
+        ),
+        (
+            "a restrictive gate constant false beside the open grant",
+            "CREATE POLICY docs_read ON docs FOR SELECT USING (true);
+CREATE POLICY docs_read_bar ON docs AS RESTRICTIVE FOR SELECT USING (false);
+CREATE POLICY docs_write ON docs FOR UPDATE USING (true);
+CREATE POLICY docs_write_bar ON docs AS RESTRICTIVE FOR UPDATE USING (false);",
+        ),
+    ] {
+        let planned = denied_column_case(policies);
         assert!(
             denies(&planned, "docs", ActionStatement::Select),
             "{label}: the gate admits no row"
@@ -792,7 +598,7 @@ fn a_column_grant_beside_a_gate_admitting_no_row_stays_a_refusal() {
 /// Session grantees bind to the known DDL role.
 #[test]
 fn a_session_grantee_binds_to_the_ddl_time_role() {
-    let revoked = translate(&session_grantee_case(false));
+    let revoked = session_grantee_case(false);
     for statement in [
         ActionStatement::Select,
         ActionStatement::Insert,
@@ -807,7 +613,7 @@ fn a_session_grantee_binds_to_the_ddl_time_role() {
         denies(&revoked, "docs", ActionStatement::Update),
         "the revoked command is gone"
     );
-    let restored = translate(&session_grantee_case(true));
+    let restored = session_grantee_case(true);
     assert!(
         admits(&restored, "docs", ActionStatement::Update),
         "the restored command is held"
@@ -819,7 +625,7 @@ fn a_session_grantee_binds_to_the_ddl_time_role() {
 #[test]
 fn a_named_owner_holds_its_privileges_where_the_rules_bind_it() {
     for force in OWNER_FORCE {
-        let planned = translate(&named_owner_case(force));
+        let planned = named_owner_case(force);
         assert_eq!(
             expect_action_answer(&planned, "docs", ActionStatement::Select),
             &ActionAnswer::Unrestricted,
@@ -827,8 +633,8 @@ fn a_named_owner_holds_its_privileges_where_the_rules_bind_it() {
              row, {force}"
         );
     }
-    let forced = translate(&named_owner_case(OWNER_FORCE[0]));
-    let unforced = translate(&named_owner_case(OWNER_FORCE[1]));
+    let forced = named_owner_case(OWNER_FORCE[0]);
+    let unforced = named_owner_case(OWNER_FORCE[1]);
     assert!(
         !forced.notes().iter().any(|note| {
             matches!(note, TranslationNote::ActingRoleExempt { role, .. } if role == "app_owner")
@@ -848,9 +654,9 @@ fn a_named_owner_holds_its_privileges_where_the_rules_bind_it() {
 /// Public and quoted role grantees retain their SQL meanings.
 #[test]
 fn public_and_quoted_role_spellings_resolve_as_postgresql() {
-    let quoted = translate(&quoted_grantee_case("Reader"));
-    let unquoted = translate(&quoted_grantee_case("reader"));
-    let other = translate(&quoted_grantee_case("other"));
+    let quoted = quoted_grantee_case("Reader");
+    let unquoted = quoted_grantee_case("reader");
+    let other = quoted_grantee_case("other");
     for planned in [&quoted, &unquoted, &other] {
         // PUBLIC, in either spelling, reaches every role.
         assert!(
@@ -875,7 +681,22 @@ fn public_and_quoted_role_spellings_resolve_as_postgresql() {
 /// A column grant to `PUBLIC` holds the gate relation for the acting role it reaches.
 #[test]
 fn a_column_grant_to_public_holds_the_acting_role() {
-    let planned = translate(&public_column_case());
+    let planned = {
+        privilege_case(
+            Vec::new(),
+            &["app_user"],
+            "
+CREATE ROLE app_user NOLOGIN;
+CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
+ALTER TABLE docs OWNER TO keeper;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_read ON docs FOR SELECT USING (true);
+CREATE POLICY docs_write ON docs FOR UPDATE USING (true);
+GRANT SELECT ON docs TO PUBLIC;
+GRANT UPDATE (body) ON docs TO PUBLIC;
+",
+        )
+    };
     assert_eq!(
         by_column(&planned, "docs", ActionStatement::Update).commands,
         [column_relations(ColumnCommand::Update, "update", &["body"])]
@@ -890,7 +711,22 @@ fn a_column_grant_to_public_holds_the_acting_role() {
 /// Owner exemptions cannot restore a revoked privilege.
 #[test]
 fn a_revoked_owner_privilege_denies_the_owner_even_where_the_rules_exempt_it() {
-    let planned = translate(&revoked_owner_case());
+    let planned = {
+        privilege_case(
+            Vec::new(),
+            &["app_owner", "reader"],
+            "
+CREATE ROLE app_owner NOLOGIN;
+CREATE ROLE reader NOLOGIN;
+CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
+ALTER TABLE docs OWNER TO app_owner;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_all ON docs USING (true) WITH CHECK (true);
+GRANT SELECT, UPDATE ON docs TO reader;
+REVOKE UPDATE ON docs FROM app_owner;
+",
+        )
+    };
     assert!(
         planned.notes().iter().any(|note| matches!(
             note,
@@ -922,8 +758,7 @@ fn a_revoked_owner_privilege_denies_the_owner_even_where_the_rules_exempt_it() {
 /// Inherited privileges reach acting roles.
 #[test]
 fn grants_reach_the_acting_roles_through_their_inherited_roles() {
-    let planned = translate(&privilege_case(
-        "undeclared_grantee",
+    let planned = privilege_case(
         Vec::new(),
         &["anon", "authenticated"],
         "
@@ -939,7 +774,7 @@ GRANT SELECT ON docs TO anon, authenticated;
 GRANT INSERT ON docs TO writers;
 GRANT UPDATE ON docs TO ghost, authenticated;
 ",
-    ));
+    );
     assert!(admits(&planned, "docs", ActionStatement::Select));
     assert!(admits(&planned, "docs", ActionStatement::Insert));
     assert!(admits(&planned, "docs", ActionStatement::Update));
@@ -985,7 +820,23 @@ GRANT UPDATE ON docs TO ghost, authenticated;
 /// A holder that reaches every acting role opens every branch.
 #[test]
 fn a_holder_reaching_every_acting_role_opens_every_branch() {
-    let planned = translate(&inherited_members_case());
+    let planned = {
+        privilege_case(
+            Vec::new(),
+            &["anon", "authenticated"],
+            "
+CREATE ROLE anon NOLOGIN;
+CREATE ROLE authenticated NOLOGIN;
+CREATE ROLE members NOLOGIN;
+GRANT members TO anon, authenticated;
+CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
+ALTER TABLE docs OWNER TO keeper;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_all ON docs USING (true) WITH CHECK (true);
+GRANT SELECT ON docs TO members;
+",
+        )
+    };
     assert_eq!(
         expect_action_answer(&planned, "docs", ActionStatement::Select),
         &ActionAnswer::Unrestricted,
@@ -1000,7 +851,25 @@ fn a_holder_reaching_every_acting_role_opens_every_branch() {
 /// A holder outside the acting roles grants no command.
 #[test]
 fn a_holder_reaching_no_acting_role_denies_the_command() {
-    let planned = translate(&unrelated_member_case());
+    let planned = {
+        privilege_case(
+            Vec::new(),
+            &["anon", "authenticated"],
+            "
+CREATE ROLE anon NOLOGIN;
+CREATE ROLE authenticated NOLOGIN;
+CREATE ROLE members NOLOGIN;
+CREATE ROLE support_staff NOLOGIN;
+GRANT members TO anon, authenticated;
+CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT);
+ALTER TABLE docs OWNER TO keeper;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_all ON docs USING (true) WITH CHECK (true);
+GRANT SELECT ON docs TO members;
+GRANT DELETE ON docs TO support_staff;
+",
+        )
+    };
     assert_eq!(
         expect_action_answer(&planned, "docs", ActionStatement::Select),
         &ActionAnswer::Unrestricted,
@@ -1030,7 +899,21 @@ fn a_holder_reaching_no_acting_role_denies_the_command() {
 /// acting role, so the command is one no policy covers rather than one the threshold dropped.
 #[test]
 fn a_policy_reaching_only_the_role_lacking_the_command_leaves_it_unpolicied() {
-    let planned = translate(&policy_without_command_privilege_case());
+    let planned = {
+        privilege_case(
+            vec![user_id_setting()],
+            &["gen_r0", "gen_r1"],
+            "
+CREATE ROLE gen_r0 NOLOGIN;
+CREATE ROLE gen_r1 NOLOGIN;
+CREATE TABLE t0 (id INTEGER PRIMARY KEY, owner TEXT NOT NULL);
+ALTER TABLE t0 ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT, UPDATE, DELETE ON t0 TO gen_r0;
+GRANT SELECT, UPDATE, DELETE ON t0 TO gen_r1;
+CREATE POLICY p ON t0 FOR ALL TO gen_r1 USING (owner = current_setting('app.user_id', true));
+",
+        )
+    };
     assert!(
         denies(&planned, "t0", ActionStatement::Insert),
         "gen_r0 reaches no policy and gen_r1 holds no INSERT"
@@ -1051,7 +934,13 @@ fn a_policy_reaching_only_the_role_lacking_the_command_leaves_it_unpolicied() {
 
 #[test]
 fn a_keyless_table_without_privileges_needs_no_row_identity() {
-    let planned = translate(&keyless_denied_case());
+    let planned = {
+        privilege_case(
+            Vec::new(),
+            &["visitor"],
+            "CREATE ROLE visitor; CREATE TABLE scratch(note TEXT);",
+        )
+    };
     for statement in [
         ActionStatement::Select,
         ActionStatement::Insert,
@@ -1065,7 +954,16 @@ fn a_keyless_table_without_privileges_needs_no_row_identity() {
 
 #[test]
 fn a_keyless_unfiltered_table_keeps_role_permissions_row_independent() {
-    let planned = translate(&keyless_granted_case());
+    let planned = {
+        privilege_case(
+            Vec::new(),
+            &["reader", "stranger"],
+            "CREATE ROLE reader;
+         CREATE ROLE stranger;
+         CREATE TABLE scratch(note TEXT);
+         GRANT SELECT ON scratch TO reader;",
+        )
+    };
     assert!(admits(&planned, "scratch", ActionStatement::Select));
     assert!(denies(&planned, "scratch", ActionStatement::Update));
     let outputs = planned

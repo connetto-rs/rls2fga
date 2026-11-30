@@ -9,24 +9,9 @@ use rls2fga::types::{
 use crate::support::footgun::{db_of, relation_definition, translator};
 use crate::support::row;
 
-const DOC_ID: &str = "11111111-1111-1111-1111-111111111111";
-
-const OWNED_LIST: &str =
-    "owner_id = current_setting('app.user_id', true) AND status IN ('active', 'pending')";
 const LIST: &str = "status IN ('active', 'pending')";
-const REPEATED_LIST: &str = "status IN ('pending', 'active', 'active')";
 const ARRAY: &str = "status = ANY (ARRAY['active'::text, 'pending'::text])";
-const SINGLE_LIST: &str = "status IN ('published')";
-const SINGLE_EQUALITY: &str = "status = 'published'";
-const OTHER_LIST: &str = "status IN ('active', 'archived')";
-const EQUALITY: &str = "status = 'active'";
 const NUMERIC_LIST: &str = "priority IN (1, 2)";
-const NUMERIC_ORDERING: &str = "priority >= 3";
-const NEGATED_LIST: &str = "status NOT IN ('active', 'pending')";
-const OWNED_NEGATED_LIST: &str =
-    "owner_id = current_setting('app.user_id', true) AND status NOT IN ('active', 'pending')";
-const CALLER_LIST: &str = "owner_id = current_setting('app.user_id', true) \
-    AND status IN ('active', current_setting('app.status', true))";
 
 fn schema(clause: &str) -> String {
     format!(
@@ -36,37 +21,10 @@ fn schema(clause: &str) -> String {
     )
 }
 
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    [
-        OWNED_LIST,
-        LIST,
-        REPEATED_LIST,
-        ARRAY,
-        SINGLE_LIST,
-        SINGLE_EQUALITY,
-        OTHER_LIST,
-        EQUALITY,
-        NUMERIC_LIST,
-        NUMERIC_ORDERING,
-        NEGATED_LIST,
-        OWNED_NEGATED_LIST,
-        CALLER_LIST,
-    ]
-    .into_iter()
-    .map(|clause| crate::support::catalog::CatalogCase {
-        name: format!("attribute_in_list/{clause}"),
-        schema: format!("{}{}", crate::support::deployment::ROLES, schema(clause)),
-        translator: translator(ConfidenceLevel::B),
-        session_time_zone: None,
-    })
-    .collect()
-}
-
 fn outputs_for(clause: &str) -> Outputs {
     let schema = schema(clause);
-    translator(ConfidenceLevel::B)
-        .translate(&db_of(&schema))
+    db_of(&schema)
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
 }
@@ -103,7 +61,9 @@ fn gate_query<'a>(outputs: &'a Outputs, column: &str) -> Option<&'a TupleQuery> 
 
 #[test]
 fn an_in_list_beside_ownership_translates_both_halves() {
-    let outputs = outputs_for(OWNED_LIST);
+    let outputs = outputs_for(
+        "owner_id = current_setting('app.user_id', true) AND status IN ('active', 'pending')",
+    );
     let can_select = can_select(&outputs);
     assert!(
         can_select.starts_with("owner and public_where_status_"),
@@ -152,7 +112,10 @@ fn a_standalone_in_list_grants_the_rows_it_lists() {
 
 #[test]
 fn the_order_and_repeats_of_a_list_do_not_change_its_gate() {
-    assert_eq!(gate_for(REPEATED_LIST), gate_for(LIST),);
+    assert_eq!(
+        gate_for("status IN ('pending', 'active', 'active')"),
+        gate_for(LIST),
+    );
 }
 
 #[test]
@@ -162,14 +125,17 @@ fn the_dumped_any_array_spelling_is_the_same_gate() {
 
 #[test]
 fn a_one_element_list_is_the_equality_it_spells() {
-    assert_eq!(gate_for(SINGLE_LIST), gate_for(SINGLE_EQUALITY),);
+    assert_eq!(
+        gate_for("status IN ('published')"),
+        gate_for("status = 'published'"),
+    );
 }
 
 #[test]
 fn different_lists_are_different_gates() {
     let listed = gate_for(LIST);
-    assert_ne!(listed, gate_for(OTHER_LIST));
-    assert_ne!(listed, gate_for(EQUALITY));
+    assert_ne!(listed, gate_for("status IN ('active', 'archived')"));
+    assert_ne!(listed, gate_for("status = 'active'"));
     assert_ne!(listed, gate_for(NUMERIC_LIST));
 }
 
@@ -177,7 +143,7 @@ fn different_lists_are_different_gates() {
 fn the_report_names_the_guard_as_its_predicate_states_it() {
     for (clause, described) in [
         (LIST, "P9 (status IN ('active', 'pending'))"),
-        (NUMERIC_ORDERING, "P9 (priority >= 3)"),
+        ("priority >= 3", "P9 (priority >= 3)"),
     ] {
         let report = outputs_for(clause).report();
         assert!(report.contains(described), "`{clause}`:\n{report}");
@@ -204,8 +170,14 @@ fn the_gate_record_admits_exactly_the_listed_values() {
         "the row alone decides the list"
     );
     for (status, expected) in [("active", 1), ("pending", 1), ("archived", 0)] {
-        let records = records_from_row(description, &row(&[("id", DOC_ID), ("status", status)]))
-            .expect("the row decides its records");
+        let records = records_from_row(
+            description,
+            &row(&[
+                ("id", "11111111-1111-1111-1111-111111111111"),
+                ("status", status),
+            ]),
+        )
+        .expect("the row decides its records");
         assert_eq!(records.len(), expected, "status `{status}`: {records:?}");
     }
 }
@@ -213,7 +185,10 @@ fn the_gate_record_admits_exactly_the_listed_values() {
 /// A gate grants the wildcard, so a list that excludes rows must never open one.
 #[test]
 fn a_negated_list_never_opens_a_gate() {
-    for clause in [NEGATED_LIST, OWNED_NEGATED_LIST] {
+    for clause in [
+        "status NOT IN ('active', 'pending')",
+        "owner_id = current_setting('app.user_id', true) AND status NOT IN ('active', 'pending')",
+    ] {
         let outputs = outputs_for(clause);
         let can_select = can_select(&outputs);
         assert!(
@@ -226,7 +201,10 @@ fn a_negated_list_never_opens_a_gate() {
 /// A value the caller supplies would hand one caller's rows to everyone.
 #[test]
 fn a_list_naming_a_caller_value_never_opens_a_gate() {
-    let outputs = outputs_for(CALLER_LIST);
+    let outputs = outputs_for(
+        "owner_id = current_setting('app.user_id', true) \
+    AND status IN ('active', current_setting('app.status', true))",
+    );
     let can_select = can_select(&outputs);
     assert!(
         !can_select.contains("public_where_status"),

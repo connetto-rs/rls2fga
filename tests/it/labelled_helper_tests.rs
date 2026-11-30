@@ -87,7 +87,7 @@ fn translator() -> Translator {
 
 /// The `USING` classification of each of `policies` in `schema`, `helpers` declared.
 fn using_declaring(schema: &str, helpers: &[&str], policies: &[&str]) -> Vec<ClassifiedExpr> {
-    let classified = translator_declaring(helpers).classify(&db_of(schema));
+    let classified = db_of(schema).classify(&translator_declaring(helpers));
     policies
         .iter()
         .map(|policy| {
@@ -200,8 +200,8 @@ fn the_row_value_is_one_label_test_per_label_and_the_projection_every_label() {
 /// lookup table of roles makes each label a row.
 #[test]
 fn a_label_holds_only_the_keys_its_rows_pair_with_it() {
-    let model = translator()
-        .translate(&db_of(SHARES))
+    let model = db_of(SHARES)
+        .translate(&translator())
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -250,8 +250,8 @@ fn label_operands_are_columns_of_an_enum_or_literals() {
         panic!("the keys at 'reader', got {:?}", reader.pattern);
     };
     assert_eq!(helper.call.labels, ["'reader'"]);
-    let report = translator()
-        .translate(&db_of(&literal))
+    let report = db_of(&literal)
+        .translate(&translator())
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -426,8 +426,8 @@ fn a_literal_label_reads_the_pairs_returned_with_it() {
         panic!("the pairs at 'reader', got {:?}", read.pattern);
     };
     assert_eq!(row.pairs.labels, ["'reader'"]);
-    let report = translator()
-        .translate(&db_of(&reader))
+    let report = db_of(&reader)
+        .translate(&translator())
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -509,8 +509,8 @@ fn labels_read_off_rows_and_called_helpers_follow_the_label() {
             "{shape}: {:?}",
             delete.pattern
         );
-        let model = translator_declaring(helpers)
-            .translate(&db_of(schema))
+        let model = db_of(schema)
+            .translate(&translator_declaring(helpers))
             .expect("the schema plans")
             .outputs()
             .expect("the schema translates")
@@ -728,8 +728,8 @@ fn a_called_helper_returning_nothing_holds_no_key() {
         (within_admin, "resources_with_admin"),
         (no_folder, "_within_resources_with_writer"),
     ] {
-        let model = translator()
-            .translate(&db_of(&schema))
+        let model = db_of(&schema)
+            .translate(&translator())
             .expect("the schema plans")
             .outputs()
             .expect("the schema translates")
@@ -761,13 +761,14 @@ fn a_request_value_among_labels_is_refused() {
         .try_with_sql("authz.role")
         .and_then(|mut parser| parser.parse_data_type())
         .expect("a type name");
-    let classified = TranslatorBuilder::new(deployment([
-        caller("app.user_id"),
-        typed_scalar("app.role", role),
-    ]))
-    .with_registry(registry)
-    .build()
-    .classify(&db_of(&schema));
+    let classified = db_of(&schema).classify(
+        &TranslatorBuilder::new(deployment([
+            caller("app.user_id"),
+            typed_scalar("app.role", role),
+        ]))
+        .with_registry(registry)
+        .build(),
+    );
     let using = classified
         .iter()
         .find(|classified| classified.name() == "grants_listed")

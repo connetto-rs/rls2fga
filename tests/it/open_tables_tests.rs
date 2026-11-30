@@ -5,7 +5,7 @@
 //! policies refuse is answered with the refusal, and a guarded route stays judged.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use rls2fga::parser::sql_parser::ParserDB;
+use crate::support::catalog::Schema;
 use rls2fga::translator::{Outputs, Translation};
 use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::{ActionAnswer, ActionStatement, TranslationNote};
@@ -24,18 +24,6 @@ const EVERY_STATEMENT: [ActionStatement; 8] = [
     ActionStatement::InsertReturning,
     ActionStatement::UpdateWithoutWhere,
 ];
-
-/// A table the database filters nothing on.
-const NO_ROW_LEVEL_SECURITY: &str = "
-CREATE TABLE orders (id INT PRIMARY KEY, quantity BIGINT NOT NULL);
-";
-
-/// The state that must not collapse into the one above: row-level security on with no
-/// policy grants nobody, where off grants everybody.
-const ENABLED_WITHOUT_POLICY: &str = "
-CREATE TABLE orders (id INT PRIMARY KEY, quantity BIGINT NOT NULL);
-ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-";
 
 /// One guarded table beside one the database leaves open.
 const GUARDED_AND_OPEN: &str = "
@@ -56,59 +44,15 @@ CREATE POLICY d ON docs USING (project_id IN (
   SELECT project_id FROM project_members WHERE user_id = current_setting('app.user_id', true)));
 ";
 
-/// Reads open to every acting role, and no policy for any write, the manual's `all_view`.
-const OPEN_READS: &str = "
-CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT);
-ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY notes_read ON notes FOR SELECT USING (true);
-";
-
-/// Two tables canonicalizing to one type name, only one of them guarded.
-const COLLIDING_SPELLINGS: &str = "
-CREATE SCHEMA app;
-CREATE TABLE app.orders (id INT PRIMARY KEY, owner TEXT);
-CREATE TABLE public.orders (id INT PRIMARY KEY, quantity BIGINT);
-ALTER TABLE app.orders ENABLE ROW LEVEL SECURITY;
-CREATE POLICY o ON app.orders USING (owner = current_setting('app.user_id', true));
-";
-
-/// A partitioned root carrying the policy, its partitions carrying none, which is what
-/// `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` on a root leaves behind: the flag does not
-/// reach the partitions, and a read through the root filters their rows all the same.
-const GUARDED_PARTITION_ROOT: &str = "
-CREATE TABLE events(id INT, tenant TEXT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
-CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
-ALTER TABLE events ENABLE ROW LEVEL SECURITY;
-CREATE POLICY e ON events USING (tenant = current_setting('app.user_id', true));
-";
-
-/// The same shape with the policy on the partition instead. A read through the open root
-/// applies nothing, which `PostgreSQL` 18 confirms, so the root really is open.
-const OPEN_PARTITION_ROOT: &str = "
-CREATE TABLE events(id INT, tenant TEXT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
-CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
-ALTER TABLE events_2026 ENABLE ROW LEVEL SECURITY;
-CREATE POLICY e ON events_2026 USING (tenant = current_setting('app.user_id', true));
-";
-
-/// An `INHERITS` child of a guarded parent. A read through the parent applies the
-/// parent's policy to the child's rows, and the parent's own tuple queries read
-/// `FROM ONLY`, so nothing names those rows on the parent's type either.
-const GUARDED_INHERITANCE_PARENT: &str = "
-CREATE TABLE docs(id INT PRIMARY KEY, owner TEXT);
-CREATE TABLE secret_docs(extra TEXT) INHERITS (docs);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY d ON docs USING (owner = current_setting('app.user_id', true));
-";
-
 fn translator() -> rls2fga::translator::Translator {
     support::deployment::translator_builder()
         .with_min_confidence(ConfidenceLevel::B)
         .build()
 }
 
-fn translate(db: &ParserDB) -> Translation {
-    translator().translate(db).expect("translation should plan")
+fn translate(db: &Schema) -> Translation {
+    db.translate(&translator())
+        .expect("translation should plan")
 }
 
 /// Whether every statement on the type is the local grant.
@@ -130,7 +74,7 @@ fn judged_everywhere(planned: &Translation, type_name: &str) -> bool {
 }
 
 /// The outputs a translation loads its facts from.
-fn outputs(db: &ParserDB) -> Outputs {
+fn outputs(db: &Schema) -> Outputs {
     translate(db)
         .outputs()
         .expect("every clause should translate")
@@ -146,7 +90,11 @@ fn any_fact_names(outputs: &Outputs, needle: &str) -> bool {
 
 #[test]
 fn an_open_table_answers_every_statement_locally() {
-    let db: ParserDB = support::deployment::db(NO_ROW_LEVEL_SECURITY);
+    let db: Schema = support::deployment::db(
+        "
+CREATE TABLE orders (id INT PRIMARY KEY, quantity BIGINT NOT NULL);
+",
+    );
     let planned = translate(&db);
     assert!(
         unrestricted_everywhere(&planned, "orders"),
@@ -157,7 +105,12 @@ fn an_open_table_answers_every_statement_locally() {
 
 #[test]
 fn row_level_security_with_no_policy_denies_every_statement() {
-    let db: ParserDB = support::deployment::db(ENABLED_WITHOUT_POLICY);
+    let db: Schema = support::deployment::db(
+        "
+CREATE TABLE orders (id INT PRIMARY KEY, quantity BIGINT NOT NULL);
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+",
+    );
     let planned = translate(&db);
     for statement in EVERY_STATEMENT {
         assert_eq!(
@@ -172,7 +125,7 @@ fn row_level_security_with_no_policy_denies_every_statement() {
 /// the guarded one beside it stays judged.
 #[test]
 fn the_open_table_and_the_guarded_one_are_answered_apart() {
-    let db: ParserDB = support::deployment::db(GUARDED_AND_OPEN);
+    let db: Schema = support::deployment::db(GUARDED_AND_OPEN);
     let planned = translate(&db);
     assert!(
         unrestricted_everywhere(&planned, "orders"),
@@ -210,7 +163,13 @@ fn an_open_table_loads_no_facts() {
 /// write keeps its `no_access` relation, which a direct check answers as the refusal does.
 #[test]
 fn a_table_answered_by_grants_and_refusals_alone_loads_no_facts() {
-    let db = support::deployment::db(OPEN_READS);
+    let db = support::deployment::db(
+        "
+CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY notes_read ON notes FOR SELECT USING (true);
+",
+    );
     let planned = translate(&db);
     for statement in EVERY_STATEMENT {
         let expected = if statement == ActionStatement::Select {
@@ -267,7 +226,7 @@ fn an_open_table_a_policy_reads_loads_only_what_the_policy_needs() {
 /// A table the model reaches through another table's policy is answered by its own route.
 #[test]
 fn an_open_parent_is_answered_by_its_own_route() {
-    let db: ParserDB = support::deployment::db(OPEN_PARENT);
+    let db: Schema = support::deployment::db(OPEN_PARENT);
     let planned = translate(&db);
     assert!(
         unrestricted_everywhere(&planned, "projects"),
@@ -285,7 +244,15 @@ fn an_open_parent_is_answered_by_its_own_route() {
 /// names would not tell the two apart.
 #[test]
 fn two_tables_canonicalizing_alike_are_answered_apart() {
-    let db: ParserDB = support::deployment::db(COLLIDING_SPELLINGS);
+    let db: Schema = support::deployment::db(
+        "
+CREATE SCHEMA app;
+CREATE TABLE app.orders (id INT PRIMARY KEY, owner TEXT);
+CREATE TABLE public.orders (id INT PRIMARY KEY, quantity BIGINT);
+ALTER TABLE app.orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY o ON app.orders USING (owner = current_setting('app.user_id', true));
+",
+    );
     let planned = translate(&db);
     let type_of = |table: &str| {
         planned
@@ -313,7 +280,7 @@ fn two_tables_canonicalizing_alike_are_answered_apart() {
 /// to everybody.
 #[test]
 fn a_table_no_key_names_rows_of_answers_every_statement_locally() {
-    let db: ParserDB = support::deployment::db(KEYLESS);
+    let db: Schema = support::deployment::db("CREATE TABLE audit (message TEXT);");
     let planned = translate(&db);
     assert!(
         unrestricted_everywhere(&planned, "audit"),
@@ -328,7 +295,14 @@ fn a_table_no_key_names_rows_of_answers_every_statement_locally() {
 /// the partition returns both.
 #[test]
 fn a_partition_of_a_guarded_root_is_answered_through_the_root_route() {
-    let db: ParserDB = support::deployment::db(GUARDED_PARTITION_ROOT);
+    let db: Schema = support::deployment::db(
+        "
+CREATE TABLE events(id INT, tenant TEXT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
+CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+CREATE POLICY e ON events USING (tenant = current_setting('app.user_id', true));
+",
+    );
     let planned = translate(&db);
     assert!(
         judged_everywhere(&planned, "events"),
@@ -355,7 +329,14 @@ fn a_partition_of_a_guarded_root_is_answered_through_the_root_route() {
 /// the partition's policy to nothing and returns both rows.
 #[test]
 fn an_open_root_over_a_guarded_partition_answers_its_route_locally() {
-    let db: ParserDB = support::deployment::db(OPEN_PARTITION_ROOT);
+    let db: Schema = support::deployment::db(
+        "
+CREATE TABLE events(id INT, tenant TEXT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
+CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+ALTER TABLE events_2026 ENABLE ROW LEVEL SECURITY;
+CREATE POLICY e ON events_2026 USING (tenant = current_setting('app.user_id', true));
+",
+    );
     let planned = translate(&db);
     assert!(
         unrestricted_everywhere(&planned, "events"),
@@ -382,7 +363,14 @@ fn an_open_root_over_a_guarded_partition_answers_its_route_locally() {
 /// applies nothing.
 #[test]
 fn an_inheritance_child_of_a_guarded_parent_is_answered_by_its_own_route() {
-    let db: ParserDB = support::deployment::db(GUARDED_INHERITANCE_PARENT);
+    let db: Schema = support::deployment::db(
+        "
+CREATE TABLE docs(id INT PRIMARY KEY, owner TEXT);
+CREATE TABLE secret_docs(extra TEXT) INHERITS (docs);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON docs USING (owner = current_setting('app.user_id', true));
+",
+    );
     let planned = translate(&db);
     assert!(
         judged_everywhere(&planned, "docs"),
@@ -399,8 +387,15 @@ fn an_inheritance_child_of_a_guarded_parent_is_answered_by_its_own_route() {
 /// Two levels down, with the middle one open, so one step up is not enough.
 #[test]
 fn a_subpartition_of_a_guarded_root_is_answered_through_the_root_route() {
-    let sql = GUARDED_SUBPARTITION;
-    let db: ParserDB = support::deployment::db(sql);
+    let sql = "
+CREATE TABLE events(id INT, tenant TEXT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
+CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')
+  PARTITION BY RANGE (at);
+CREATE TABLE events_2026_h1 PARTITION OF events_2026 FOR VALUES FROM ('2026-01-01') TO ('2026-07-01');
+ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+CREATE POLICY e ON events USING (tenant = current_setting('app.user_id', true));
+";
+    let db: Schema = support::deployment::db(sql);
     let planned = translate(&db);
     assert!(
         judged_everywhere(&planned, "events"),
@@ -412,40 +407,4 @@ fn a_subpartition_of_a_guarded_root_is_answered_through_the_root_route() {
         "a direct read of the leaf applies no policy: {:?}",
         planned.action_relations()
     );
-}
-
-const KEYLESS: &str = "CREATE TABLE audit (message TEXT);";
-
-const GUARDED_SUBPARTITION: &str = "
-CREATE TABLE events(id INT, tenant TEXT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
-CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')
-  PARTITION BY RANGE (at);
-CREATE TABLE events_2026_h1 PARTITION OF events_2026 FOR VALUES FROM ('2026-01-01') TO ('2026-07-01');
-ALTER TABLE events ENABLE ROW LEVEL SECURITY;
-CREATE POLICY e ON events USING (tenant = current_setting('app.user_id', true));
-";
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
-    [
-        ("no_row_level_security", NO_ROW_LEVEL_SECURITY),
-        ("enabled_without_policy", ENABLED_WITHOUT_POLICY),
-        ("guarded_and_open", GUARDED_AND_OPEN),
-        ("open_parent", OPEN_PARENT),
-        ("open_reads", OPEN_READS),
-        ("colliding_spellings", COLLIDING_SPELLINGS),
-        ("guarded_partition_root", GUARDED_PARTITION_ROOT),
-        ("open_partition_root", OPEN_PARTITION_ROOT),
-        ("guarded_inheritance_parent", GUARDED_INHERITANCE_PARENT),
-        ("keyless", KEYLESS),
-        ("guarded_subpartition", GUARDED_SUBPARTITION),
-    ]
-    .into_iter()
-    .map(|(name, sql)| support::catalog::CatalogCase {
-        name: format!("open_tables/{name}"),
-        schema: format!("{}{sql}", support::deployment::ROLES),
-        translator: translator(),
-        session_time_zone: None,
-    })
-    .collect()
 }

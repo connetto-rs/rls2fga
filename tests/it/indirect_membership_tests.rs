@@ -16,17 +16,6 @@ const JOINED: &str = "EXISTS (
     WHERE a.ownable = orders.id AND m.member_id = current_setting('app.user_id', true)
     AND m.role = 'read')";
 
-const GROUPED_JOINED: &str = "EXISTS (
-    SELECT 1 FROM (ownable_ancestors a JOIN memberships m ON m.owner_id = a.owner)
-    WHERE a.ownable = orders.id AND m.member_id = current_setting('app.user_id', true)
-    AND m.role = 'read')";
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-const NESTED_IN: &str = "orders.id IN (
-    SELECT a.ownable FROM ownable_ancestors a WHERE a.owner IN (
-        SELECT m.owner_id FROM memberships m
-        WHERE m.member_id = current_setting('app.user_id', true) AND m.role = 'read'))";
-
 fn translator() -> rls2fga::translator::Translator {
     TranslatorBuilder::new(support::deployment::caller_deployment())
         .with_min_confidence(ConfidenceLevel::B)
@@ -35,8 +24,7 @@ fn translator() -> rls2fga::translator::Translator {
 
 fn outputs(schema: &str, policies: &str) -> Outputs {
     let db = support::deployment::db(&format!("{schema} {policies}"));
-    translator()
-        .translate(&db)
+    db.translate(&translator())
         .unwrap()
         .outputs_accepting_gaps()
 }
@@ -64,33 +52,11 @@ fn hop_policies(table: &str, guarded: bool) -> String {
     }
 }
 
-fn row_filter_schema() -> String {
-    let schema = SCHEMA.replace(
-        "ownable TEXT NOT NULL REFERENCES ownables(id),",
-        "ownable TEXT NOT NULL REFERENCES ownables(id), kind TEXT,",
-    );
-    let predicate = NESTED.replace(
-        "a.ownable = orders.id",
-        "a.ownable = orders.id AND a.kind = 'active'",
-    );
-    format!("{schema} {}", read_policy(&predicate))
-}
-
 fn sql_filter_predicate() -> String {
     NESTED.replace(
         "a.ownable = orders.id",
         "a.ownable = orders.id AND lower(a.ownable) = 'o1'",
     )
-}
-
-fn quoted_owner_schema() -> String {
-    let schema = SCHEMA.replace(
-        "owner TEXT NOT NULL REFERENCES owners(id),\n    PRIMARY KEY (ownable, owner)",
-        r#""Owner" TEXT NOT NULL REFERENCES owners(id),
-    PRIMARY KEY (ownable, "Owner")"#,
-    );
-    let predicate = NESTED.replace("m.owner_id = a.owner", r#"m.owner_id = a."Owner""#);
-    format!("{schema} {}", read_policy(&predicate))
 }
 
 fn split_policies() -> String {
@@ -100,71 +66,6 @@ fn split_policies() -> String {
          CREATE POLICY orders_delete ON orders FOR DELETE USING ({delete});"
     )
 }
-
-fn guarded_roles_schema() -> String {
-    let schema = SCHEMA.replace(
-        "PRIMARY KEY (owner_id, member_id));",
-        "active BOOLEAN,\n    PRIMARY KEY (owner_id, member_id));",
-    );
-    let predicate = NESTED.replace(
-        "m.role = 'read'",
-        "m.role IN ('read', 'write') AND m.active = true",
-    );
-    format!("{schema} {}", read_policy(&predicate))
-}
-
-fn definer_schema() -> String {
-    format!(
-        "{SCHEMA}
-        ALTER TABLE ownable_ancestors ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY hop_guarded ON ownable_ancestors FOR SELECT USING (current_user = 'restricted');
-        CREATE ROLE hop_owner BYPASSRLS;
-        CREATE FUNCTION closure_read(order_ownable TEXT) RETURNS BOOLEAN
-            LANGUAGE sql STABLE SECURITY DEFINER
-            SET search_path TO public, pg_catalog, pg_temp
-            AS 'SELECT EXISTS (
-                SELECT 1 FROM ownable_ancestors a WHERE a.ownable = order_ownable
-                AND EXISTS (SELECT 1 FROM memberships m WHERE m.owner_id = a.owner
-                    AND m.member_id = current_setting(''app.user_id'', true)
-                    AND m.role = ''read''))';
-        ALTER FUNCTION closure_read(TEXT) OWNER TO hop_owner;
-        CREATE POLICY orders_read ON orders FOR SELECT USING (closure_read(orders.id));"
-    )
-}
-
-fn quoted_link_schema() -> String {
-    let quoted_link = "\"ancestry|edge\nrow\"";
-    let schema = SCHEMA.replace("ownable_ancestors", quoted_link);
-    let predicate = NESTED.replace("ownable_ancestors", quoted_link);
-    format!("{schema} {}", read_policy(&predicate))
-}
-
-const COMPOSITE_GUARDED_SCHEMA: &str = "
-        CREATE TABLE principals (id TEXT PRIMARY KEY);
-        CREATE TABLE owners (id TEXT PRIMARY KEY);
-        CREATE TABLE ownables (id TEXT PRIMARY KEY, owner_id TEXT REFERENCES owners(id));
-        CREATE TABLE orders (
-            ownable TEXT NOT NULL REFERENCES ownables(id),
-            owner TEXT NOT NULL REFERENCES owners(id),
-            title TEXT,
-            PRIMARY KEY (ownable, owner));
-        CREATE TABLE ownable_ancestors (
-            ownable TEXT NOT NULL,
-            owner TEXT NOT NULL REFERENCES owners(id),
-            PRIMARY KEY (ownable, owner),
-            FOREIGN KEY (ownable, owner) REFERENCES orders (ownable, owner));
-        CREATE TABLE memberships (
-            owner_id TEXT NOT NULL REFERENCES owners(id),
-            member_id TEXT NOT NULL REFERENCES principals(id),
-            role TEXT NOT NULL,
-            PRIMARY KEY (owner_id, member_id));
-        ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY orders_read ON orders FOR SELECT USING (EXISTS (
-            SELECT 1 FROM ownable_ancestors a WHERE a.ownable = orders.ownable
-            AND a.owner = orders.owner
-            AND EXISTS (SELECT 1 FROM memberships m WHERE m.owner_id = a.owner
-                AND m.member_id = current_setting('app.user_id', true) AND m.role = 'read')));
-    ";
 
 /// The records a policy reads from `table_name`'s rows, excluding the records that
 /// name the table's own type.
@@ -184,7 +85,14 @@ fn row_records(outputs: &Outputs, table_name: &str, row: &serde_json::Value) -> 
 
 #[test]
 fn both_spellings_report_row_local_sources_and_nonlocal_permission() {
-    for predicate in [NESTED, JOINED, GROUPED_JOINED] {
+    for predicate in [
+        NESTED,
+        JOINED,
+        "EXISTS (
+    SELECT 1 FROM (ownable_ancestors a JOIN memberships m ON m.owner_id = a.owner)
+    WHERE a.ownable = orders.id AND m.member_id = current_setting('app.user_id', true)
+    AND m.role = 'read')",
+    ] {
         let outputs = outputs(SCHEMA, &read_policy(predicate));
         assert!(
             matches!(
@@ -351,7 +259,17 @@ async fn indirect_membership_live_parity() {
     use rls2fga::types::ActionStatement;
 
     let cluster = Cluster::start().await;
-    for (spelling, predicate) in [("nested", NESTED), ("joined", JOINED), ("in", NESTED_IN)] {
+    for (spelling, predicate) in [
+        ("nested", NESTED),
+        ("joined", JOINED),
+        (
+            "in",
+            "orders.id IN (
+    SELECT a.ownable FROM ownable_ancestors a WHERE a.owner IN (
+        SELECT m.owner_id FROM memberships m
+        WHERE m.member_id = current_setting('app.user_id', true) AND m.role = 'read'))",
+        ),
+    ] {
         for (label, roles, writer_allowed) in [
             ("all", None, true),
             ("read", Some("m.role = 'read'"), false),
@@ -743,7 +661,20 @@ fn an_unreadable_hop_denies_and_discloses_the_gap() {
 
 #[test]
 fn a_row_decidable_closure_filter_decides_the_record() {
-    let outputs = outputs(&row_filter_schema(), "");
+    let outputs = outputs(
+        &{
+            let schema = SCHEMA.replace(
+                "ownable TEXT NOT NULL REFERENCES ownables(id),",
+                "ownable TEXT NOT NULL REFERENCES ownables(id), kind TEXT,",
+            );
+            let predicate = NESTED.replace(
+                "a.ownable = orders.id",
+                "a.ownable = orders.id AND a.kind = 'active'",
+            );
+            format!("{schema} {}", read_policy(&predicate))
+        },
+        "",
+    );
     let closure = row_records(
         &outputs,
         "ownable_ancestors",
@@ -794,7 +725,35 @@ fn a_sql_only_closure_filter_replays_for_its_guarded_object() {
 
 #[test]
 fn a_composite_guarded_key_bridges_its_full_owner() {
-    let outputs = outputs(COMPOSITE_GUARDED_SCHEMA, "");
+    let outputs = outputs(
+        "
+        CREATE TABLE principals (id TEXT PRIMARY KEY);
+        CREATE TABLE owners (id TEXT PRIMARY KEY);
+        CREATE TABLE ownables (id TEXT PRIMARY KEY, owner_id TEXT REFERENCES owners(id));
+        CREATE TABLE orders (
+            ownable TEXT NOT NULL REFERENCES ownables(id),
+            owner TEXT NOT NULL REFERENCES owners(id),
+            title TEXT,
+            PRIMARY KEY (ownable, owner));
+        CREATE TABLE ownable_ancestors (
+            ownable TEXT NOT NULL,
+            owner TEXT NOT NULL REFERENCES owners(id),
+            PRIMARY KEY (ownable, owner),
+            FOREIGN KEY (ownable, owner) REFERENCES orders (ownable, owner));
+        CREATE TABLE memberships (
+            owner_id TEXT NOT NULL REFERENCES owners(id),
+            member_id TEXT NOT NULL REFERENCES principals(id),
+            role TEXT NOT NULL,
+            PRIMARY KEY (owner_id, member_id));
+        ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY orders_read ON orders FOR SELECT USING (EXISTS (
+            SELECT 1 FROM ownable_ancestors a WHERE a.ownable = orders.ownable
+            AND a.owner = orders.owner
+            AND EXISTS (SELECT 1 FROM memberships m WHERE m.owner_id = a.owner
+                AND m.member_id = current_setting('app.user_id', true) AND m.role = 'read')));
+    ",
+        "",
+    );
     let closure = row_records(
         &outputs,
         "ownable_ancestors",
@@ -833,7 +792,18 @@ fn a_composite_guarded_key_bridges_its_full_owner() {
 
 #[test]
 fn a_quoted_owner_column_stays_escaped_in_the_records() {
-    let outputs = outputs(&quoted_owner_schema(), "");
+    let outputs = outputs(
+        &{
+            let schema = SCHEMA.replace(
+                "owner TEXT NOT NULL REFERENCES owners(id),\n    PRIMARY KEY (ownable, owner)",
+                r#""Owner" TEXT NOT NULL REFERENCES owners(id),
+    PRIMARY KEY (ownable, "Owner")"#,
+            );
+            let predicate = NESTED.replace("m.owner_id = a.owner", r#"m.owner_id = a."Owner""#);
+            format!("{schema} {}", read_policy(&predicate))
+        },
+        "",
+    );
     let closure = row_records(
         &outputs,
         "ownable_ancestors",
@@ -905,7 +875,20 @@ fn two_closure_policies_share_the_link_and_split_the_members() {
 
 #[test]
 fn a_listed_role_with_a_guard_keeps_each_variant_separate() {
-    let outputs = outputs(&guarded_roles_schema(), "");
+    let outputs = outputs(
+        &{
+            let schema = SCHEMA.replace(
+                "PRIMARY KEY (owner_id, member_id));",
+                "active BOOLEAN,\n    PRIMARY KEY (owner_id, member_id));",
+            );
+            let predicate = NESTED.replace(
+                "m.role = 'read'",
+                "m.role IN ('read', 'write') AND m.active = true",
+            );
+            format!("{schema} {}", read_policy(&predicate))
+        },
+        "",
+    );
     let read = row_records(
         &outputs,
         "memberships",
@@ -934,7 +917,27 @@ fn a_listed_role_with_a_guard_keeps_each_variant_separate() {
 
 #[test]
 fn a_definer_bypass_reads_the_guarded_hop() {
-    let outputs = outputs(&definer_schema(), "");
+    let outputs = outputs(
+        &{
+            format!(
+        "{SCHEMA}
+        ALTER TABLE ownable_ancestors ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY hop_guarded ON ownable_ancestors FOR SELECT USING (current_user = 'restricted');
+        CREATE ROLE hop_owner BYPASSRLS;
+        CREATE FUNCTION closure_read(order_ownable TEXT) RETURNS BOOLEAN
+            LANGUAGE sql STABLE SECURITY DEFINER
+            SET search_path TO public, pg_catalog, pg_temp
+            AS 'SELECT EXISTS (
+                SELECT 1 FROM ownable_ancestors a WHERE a.ownable = order_ownable
+                AND EXISTS (SELECT 1 FROM memberships m WHERE m.owner_id = a.owner
+                    AND m.member_id = current_setting(''app.user_id'', true)
+                    AND m.role = ''read''))';
+        ALTER FUNCTION closure_read(TEXT) OWNER TO hop_owner;
+        CREATE POLICY orders_read ON orders FOR SELECT USING (closure_read(orders.id));"
+    )
+        },
+        "",
+    );
     assert!(
         !outputs.notes().iter().any(|note| matches!(
             note,
@@ -1154,7 +1157,15 @@ async fn indirect_membership_quoted_owner_column_live_parity() {
 
 #[test]
 fn membership_report_keeps_a_quoted_link_name_in_one_table_cell() {
-    let outputs = outputs(&quoted_link_schema(), "");
+    let outputs = outputs(
+        &{
+            let quoted_link = "\"ancestry|edge\nrow\"";
+            let schema = SCHEMA.replace("ownable_ancestors", quoted_link);
+            let predicate = NESTED.replace("ownable_ancestors", quoted_link);
+            format!("{schema} {}", read_policy(&predicate))
+        },
+        "",
+    );
     let report = outputs.report();
     let row = report
         .lines()
@@ -1166,60 +1177,4 @@ fn membership_report_keeps_a_quoted_link_name_in_one_table_cell() {
         .filter(|(index, _)| *index == 0 || row.as_bytes()[index - 1] != b'\\')
         .count();
     assert_eq!(delimiters, 5, "{report}");
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
-    let mut schemas = vec![
-        (
-            "nested".to_owned(),
-            format!("{SCHEMA} {}", read_policy(NESTED)),
-        ),
-        (
-            "joined".to_owned(),
-            format!("{SCHEMA} {}", read_policy(JOINED)),
-        ),
-        (
-            "grouped_joined".to_owned(),
-            format!("{SCHEMA} {}", read_policy(GROUPED_JOINED)),
-        ),
-        (
-            "listed_roles".to_owned(),
-            format!("{SCHEMA} {}", read_policy(&listed_roles())),
-        ),
-        ("row_filter".to_owned(), row_filter_schema()),
-        (
-            "sql_filter".to_owned(),
-            format!("{SCHEMA} {}", read_policy(&sql_filter_predicate())),
-        ),
-        (
-            "composite_guarded".to_owned(),
-            COMPOSITE_GUARDED_SCHEMA.to_owned(),
-        ),
-        ("quoted_owner".to_owned(), quoted_owner_schema()),
-        (
-            "split_policies".to_owned(),
-            format!("{SCHEMA} {}", split_policies()),
-        ),
-        ("guarded_roles".to_owned(), guarded_roles_schema()),
-        ("definer".to_owned(), definer_schema()),
-        ("quoted_link".to_owned(), quoted_link_schema()),
-    ];
-    for table in ["ownable_ancestors", "memberships"] {
-        for guarded in [false, true] {
-            schemas.push((
-                format!("hop/{table}/{guarded}"),
-                format!("{SCHEMA} {}", hop_policies(table, guarded)),
-            ));
-        }
-    }
-    schemas
-        .into_iter()
-        .map(|(name, schema)| support::catalog::CatalogCase {
-            name: format!("indirect_membership/{name}"),
-            schema: format!("{}{schema}", support::deployment::ROLES),
-            translator: translator(),
-            session_time_zone: None,
-        })
-        .collect()
 }

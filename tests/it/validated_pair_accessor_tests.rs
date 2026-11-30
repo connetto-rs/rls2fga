@@ -10,7 +10,6 @@ use rls2fga::translator::TranslatorBuilder;
 use rls2fga::types::ConfidenceLevel;
 use sqlparser::ast::DataType;
 
-use crate::support::catalog::CatalogCase;
 use crate::support::deployment::{deployment, typed_scalar};
 use crate::support::footgun::db_of;
 
@@ -80,10 +79,11 @@ fn pair(together: bool) -> Deployment {
 
 /// The policies `schema` classifies into under `deployment`.
 fn classified(deployment: Deployment, schema: &str) -> Vec<ClassifiedPolicy> {
-    TranslatorBuilder::new(deployment)
-        .with_min_confidence(ConfidenceLevel::B)
-        .build()
-        .classify(&db_of(schema))
+    db_of(schema).classify(
+        &TranslatorBuilder::new(deployment)
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+    )
 }
 
 /// The `USING` classification of the policy named `policy`.
@@ -262,7 +262,10 @@ fn a_body_reading_other_than_one_output_is_unread() {
             local_body(VALIDATOR, "SELECT id FROM objects"),
             "reads unqualified table 'objects'",
         ),
-        (table_lookup_schema(), "more than one row of 'objects'"),
+        (
+            local_body(VALIDATOR, "SELECT id FROM public.objects"),
+            "more than one row of 'objects'",
+        ),
     ] {
         let policies = classified(pair(true), &schema);
         let reason = refusal(&policies, "local_wrapped");
@@ -321,23 +324,4 @@ fn an_output_with_no_one_assignment_is_refused_naming_it() {
             "{validator}: {reason}"
         );
     }
-}
-
-fn table_lookup_schema() -> String {
-    local_body(VALIDATOR, "SELECT id FROM public.objects")
-}
-
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    vec![CatalogCase {
-        name: "validated_pair_accessor::table_lookup".into(),
-        schema: format!(
-            "{}{}",
-            crate::support::deployment::ROLES,
-            table_lookup_schema()
-        ),
-        translator: TranslatorBuilder::new(pair(true))
-            .with_min_confidence(ConfidenceLevel::B)
-            .build(),
-        session_time_zone: None,
-    }]
 }

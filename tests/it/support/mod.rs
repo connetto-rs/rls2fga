@@ -7,7 +7,6 @@ pub(crate) mod parity;
 #[cfg(not(target_os = "windows"))]
 pub(crate) mod containers;
 
-#[cfg(not(target_os = "windows"))]
 pub(crate) mod fixture_bootstrap;
 
 pub(crate) mod catalog;
@@ -22,10 +21,11 @@ use std::path::PathBuf;
 
 use rls2fga::classifier::function_registry::FunctionRegistry;
 use rls2fga::classifier::patterns::{ClassifiedExpr, ClassifiedPolicy};
-use rls2fga::classifier::policy_classifier;
 use rls2fga::parser::sql_parser::{Deployment, ParserDB};
-use rls2fga::translator::Translator;
+use rls2fga::translator::{Translator, TranslatorBuilder};
 use rls2fga::types::{ColumnKind, RowCell, RowList, RowValues};
+
+use catalog::Schema;
 
 /// The accessor registry the classification tests declare.
 pub(crate) const ACCESSOR_REGISTRY: &str =
@@ -185,9 +185,14 @@ pub(crate) fn read_fixture_sql(fixture: &str) -> String {
     std::fs::read_to_string(path).expect("fixture SQL should be readable")
 }
 
-/// The fixture's schema parsed after the suite's roles, the roles its deployment names.
-pub(crate) fn parse_fixture_db(fixture: &str) -> ParserDB {
-    deployment::db(&read_fixture_sql(fixture))
+/// The fixture's schema parsed after the roles and schemas it assumes exist.
+pub(crate) fn parse_fixture_db(fixture: &str) -> Schema {
+    Schema::parse(&format!(
+        "{}{}",
+        fixture_bootstrap::declarations(fixture),
+        read_fixture_sql(fixture)
+    ))
+    .expect("fixture schema should parse")
 }
 
 pub(crate) fn read_fixture_registry_json(fixture: &str) -> String {
@@ -203,20 +208,15 @@ pub(crate) fn load_fixture_registry(fixture: &str) -> FunctionRegistry {
     registry
 }
 
-pub(crate) fn load_fixture_db_and_registry(fixture: &str) -> (ParserDB, FunctionRegistry) {
+pub(crate) fn load_fixture_db_and_registry(fixture: &str) -> (Schema, FunctionRegistry) {
     (parse_fixture_db(fixture), load_fixture_registry(fixture))
 }
 
 pub(crate) fn load_fixture_classified(
     fixture: &str,
 ) -> (Vec<ClassifiedPolicy>, ParserDB, FunctionRegistry) {
-    let (db, registry) = load_fixture_db_and_registry(fixture);
-    let (classified, registry) = policy_classifier::classify_policies_with_effective_registry(
-        &db,
-        &registry,
-        &deployment::fixture_deployment(fixture),
-    );
-    (classified, db, registry)
+    let (schema, registry) = load_fixture_db_and_registry(fixture);
+    classify_schema(schema, &registry, &deployment::fixture_deployment(fixture))
 }
 
 pub(crate) fn try_load_fixture_registry(fixture: &str) -> FunctionRegistry {
@@ -239,8 +239,8 @@ pub(crate) fn classify_sql(
 
 /// The insert check `translator` classifies on `objects` in `sql`.
 pub(crate) fn objects_insert_check(translator: &Translator, sql: &str) -> ClassifiedExpr {
-    translator
-        .classify(&deployment::db(sql))
+    deployment::db(sql)
+        .classify(translator)
         .into_iter()
         .find(|policy| policy.table_name() == "objects")
         .and_then(|policy| policy.with_check_classification().cloned())
@@ -259,27 +259,27 @@ pub(crate) fn classify_with(
 
 /// Classify a parsed schema with the accessor metadata and the deployment it is read for.
 pub(crate) fn classify_db(
-    db: ParserDB,
+    schema: Schema,
     registry_json: Option<&str>,
     deployment: &Deployment,
 ) -> (Vec<ClassifiedPolicy>, ParserDB, FunctionRegistry) {
-    classify_db_declaring(db, registry_json, None, deployment)
+    classify_db_declaring(schema, registry_json, None, deployment)
 }
 
 /// [`classify_db`] with the `lc_monetary` the schema's `money` literals were written in.
 pub(crate) fn classify_db_declaring(
-    db: ParserDB,
+    schema: Schema,
     registry_json: Option<&str>,
     monetary_locale: Option<&str>,
     deployment: &Deployment,
 ) -> (Vec<ClassifiedPolicy>, ParserDB, FunctionRegistry) {
-    classify_db_confirming(db, registry_json, monetary_locale, &[], deployment)
+    classify_db_confirming(schema, registry_json, monetary_locale, &[], deployment)
 }
 
 /// [`classify_db_declaring`] confirming `attribute_columns` as the access attributes the
 /// schema compares, beside what the registry's `JSON` declares.
 pub(crate) fn classify_db_confirming(
-    db: ParserDB,
+    schema: Schema,
     registry_json: Option<&str>,
     monetary_locale: Option<&str>,
     attribute_columns: &[(String, String)],
@@ -297,22 +297,32 @@ pub(crate) fn classify_db_confirming(
     if let Some(locale) = monetary_locale {
         registry.declare_monetary_locale(locale);
     }
-    let (classified, registry) =
-        policy_classifier::classify_policies_with_effective_registry(&db, &registry, deployment);
+    classify_schema(schema, &registry, deployment)
+}
+
+/// Classify `schema` read for `deployment` with `registry`, returning the parsed database
+/// and the registry the classifier enriched from it.
+pub(crate) fn classify_schema(
+    schema: Schema,
+    registry: &FunctionRegistry,
+    deployment: &Deployment,
+) -> (Vec<ClassifiedPolicy>, ParserDB, FunctionRegistry) {
+    let translator = TranslatorBuilder::new(deployment.clone())
+        .with_registry(registry.clone())
+        .build();
+    let db = schema.checked(&translator);
+    let (classified, registry) = translator.classify_with_effective_registry(&db);
     (classified, db, registry)
 }
 
 pub(crate) fn try_load_fixture_classified(
     fixture: &str,
 ) -> (Vec<ClassifiedPolicy>, ParserDB, FunctionRegistry) {
-    let db = parse_fixture_db(fixture);
-    let registry = try_load_fixture_registry(fixture);
-    let (classified, registry) = policy_classifier::classify_policies_with_effective_registry(
-        &db,
-        &registry,
+    classify_schema(
+        parse_fixture_db(fixture),
+        &try_load_fixture_registry(fixture),
         &deployment::fixture_deployment(fixture),
-    );
-    (classified, db, registry)
+    )
 }
 
 /// One loaded fact, carrying the condition and context where its query yields them.

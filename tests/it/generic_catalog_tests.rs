@@ -8,8 +8,7 @@
 //! the surface fails to build.
 
 use crate::support;
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-use crate::support::catalog::CatalogCase;
+use crate::support::catalog::{rejected, Schema};
 
 use std::sync::Arc;
 
@@ -31,20 +30,11 @@ use rls2fga::classifier::policy_classifier::{classify_expr, classify_policies};
 use rls2fga::generator::model_generator::GeneratorSettings;
 use rls2fga::generator::tuple_generator::format_tuples;
 use rls2fga::parser::sql_parser::{
-    parse_schema, ColumnLike, DatabaseLike, ForeignKeyLike, ParserDB, PolicyLike, TableLike,
+    ColumnLike, DatabaseLike, ForeignKeyLike, ParserDB, PolicyLike, TableLike,
 };
 use rls2fga::translator::{Translation, Translator, TranslatorBuilder};
 use rls2fga::types::RelationShapes;
 use rls2fga::types::{ConfidenceLevel, PolicyCommand, TranslationNote};
-
-const SCHEMA: &str = "
-CREATE TABLE public.users (id UUID PRIMARY KEY);
-CREATE TABLE public.docs (id UUID PRIMARY KEY, owner_id TEXT);
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = auth_current_user_id());
-";
 
 fn surface_translator(
     deployment: rls2fga::parser::sql_parser::Deployment,
@@ -61,38 +51,6 @@ fn edge_translator() -> Translator {
         support::deployment::caller("app.user_id"),
     ]))
     .build()
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    let mut registry = FunctionRegistry::new();
-    registry
-        .load_from_json(support::ACCESSOR_REGISTRY)
-        .expect("the registry parses");
-    let mut cases = vec![CatalogCase {
-        name: "generic_catalog/surface".into(),
-        schema: format!("{}{SCHEMA}", support::deployment::ROLES),
-        translator: surface_translator(support::deployment::caller_deployment(), registry),
-        session_time_zone: None,
-    }];
-    for (name, edge, roles) in [
-        ("parsed_edge", LinkEdge::Valid, ""),
-        ("rebuilt_edge", LinkEdge::Valid, support::deployment::ROLES),
-        (
-            "unique_target",
-            LinkEdge::NoTargetKey,
-            support::deployment::ROLES,
-        ),
-    ] {
-        cases.push(CatalogCase {
-            name: format!("generic_catalog/{name}"),
-            schema: format!("{roles}{}", edge_ddl(edge)),
-            translator: edge_translator(),
-            session_time_zone: None,
-        });
-    }
-    // Dangling keys, mismatched key widths and policies on absent tables are invalid DDL.
-    cases
 }
 
 /// What the generic pass produced, so the assertions can see it answered rather than
@@ -198,7 +156,24 @@ fn drive<DB: DatabaseLike>(db: &DB) -> Driven {
 /// exercises.
 #[test]
 fn a_catalog_known_only_as_database_like_drives_the_whole_surface() {
-    let db = support::deployment::db(SCHEMA);
+    let mut registry = FunctionRegistry::new();
+    registry
+        .load_from_json(support::ACCESSOR_REGISTRY)
+        .expect("the registry parses");
+    let db = support::deployment::db(
+        "
+CREATE TABLE public.users (id UUID PRIMARY KEY);
+CREATE TABLE public.docs (id UUID PRIMARY KEY, owner_id TEXT);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = auth_current_user_id());
+",
+    )
+    .checked(&surface_translator(
+        support::deployment::caller_deployment(),
+        registry,
+    ));
     let driven = drive(&db);
 
     assert_eq!(driven.classified, 1);
@@ -325,8 +300,9 @@ ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 /// Rebuilds a catalog without schema-ingestion validation, holding the roles the suite's
 /// deployment resolves against.
 fn rebuilt_catalog(ddl: &str) -> ParserDB {
-    let dialect = *parse_schema("CREATE TABLE dialect_source (id TEXT PRIMARY KEY);")
+    let dialect = *Schema::parse("CREATE TABLE dialect_source (id TEXT PRIMARY KEY);")
         .expect("a catalog ingests")
+        .db()
         .dialect();
     let statements = Parser::parse_sql(
         &PostgreSqlDialect {},
@@ -511,7 +487,9 @@ fn assert_indirect_membership_refused(db: &ParserDB) {
 #[test]
 fn the_parsed_catalog_reaches_indirect_membership() {
     let ddl = edge_ddl(LinkEdge::Valid);
-    let db = parse_schema(&ddl).expect("the valid catalog ingests");
+    let db = Schema::parse(&ddl)
+        .expect("the valid catalog ingests")
+        .checked(&edge_translator());
     assert_indirect_payload(&classify_orders_read(&db));
 }
 
@@ -519,6 +497,7 @@ fn the_parsed_catalog_reaches_indirect_membership() {
 #[test]
 fn the_rebuilt_catalog_reaches_the_same_indirect_membership() {
     let ddl = edge_ddl(LinkEdge::Valid);
+    support::deployment::db(&ddl).checked(&edge_translator());
     assert_indirect_payload(&classify_orders_read(&rebuilt_catalog(&ddl)));
 }
 
@@ -527,10 +506,7 @@ fn the_rebuilt_catalog_reaches_the_same_indirect_membership() {
 fn a_host_list_naming_an_undeclared_column_fails_closed() {
     let edge = LinkEdge::DanglingHost;
     let ddl = edge_ddl(edge);
-    assert!(
-        parse_schema(&ddl).is_err(),
-        "ingestion must refuse the edge"
-    );
+    rejected(&ddl);
     let db = rebuilt_catalog(&ddl);
     assert!(
         matches!(
@@ -551,10 +527,7 @@ fn a_host_list_naming_an_undeclared_column_fails_closed() {
 fn a_key_reaching_an_absent_table_fails_closed() {
     let edge = LinkEdge::DanglingTarget;
     let ddl = edge_ddl(edge);
-    assert!(
-        parse_schema(&ddl).is_err(),
-        "ingestion must refuse the edge"
-    );
+    rejected(&ddl);
     let db = rebuilt_catalog(&ddl);
     assert!(
         matches!(
@@ -571,10 +544,7 @@ fn a_key_reaching_an_absent_table_fails_closed() {
 fn a_key_naming_an_absent_target_column_fails_closed() {
     let edge = LinkEdge::DanglingTargetColumn;
     let ddl = edge_ddl(edge);
-    assert!(
-        parse_schema(&ddl).is_err(),
-        "ingestion must refuse the edge"
-    );
+    rejected(&ddl);
     let db = rebuilt_catalog(&ddl);
     assert!(
         matches!(
@@ -595,10 +565,7 @@ fn a_key_naming_an_absent_target_column_fails_closed() {
 fn a_key_narrower_than_the_target_key_fails_closed() {
     let edge = LinkEdge::WiderTargetKey;
     let ddl = edge_ddl(edge);
-    assert!(
-        parse_schema(&ddl).is_err(),
-        "ingestion must refuse the edge"
-    );
+    rejected(&ddl);
     let db = rebuilt_catalog(&ddl);
     let key = the_named_key(&db);
     let host = key
@@ -621,7 +588,7 @@ fn a_key_narrower_than_the_target_key_fails_closed() {
 fn a_target_without_a_primary_key_fails_closed() {
     let edge = LinkEdge::NoTargetKey;
     let ddl = edge_ddl(edge);
-    assert!(parse_schema(&ddl).is_ok(), "the catalog is legal DDL");
+    support::deployment::db(&ddl).checked(&edge_translator());
     let db = rebuilt_catalog(&ddl);
     let target = db
         .table_by_stored_identity(None, "owners")
@@ -641,7 +608,7 @@ fn a_target_without_a_primary_key_fails_closed() {
 fn a_policy_on_an_absent_table_keeps_its_clause_and_is_refused() {
     let ddl = "CREATE TABLE docs (id UUID PRIMARY KEY, day_on DATE);
                CREATE POLICY p ON ghosts USING (day_on > '2026-01-01'::date);";
-    assert!(parse_schema(ddl).is_err(), "ingestion must refuse the edge");
+    rejected(ddl);
     let db = rebuilt_catalog(ddl);
     let classified = classify_policies(
         &db,

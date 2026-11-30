@@ -70,7 +70,7 @@ fn walk(dir: &Path, into: &mut Vec<PathBuf>) {
 /// Every `.rs` file under `tests`, as `(path, source)`, verbatim.
 ///
 /// The guards below read production code, because a test spells a name on purpose. This
-/// reads the test tree for the one guard that is about the test harness itself.
+/// reads the test tree for the guards about the test harness itself.
 fn test_modules() -> Vec<(String, String)> {
     let mut paths = Vec::new();
     walk(Path::new("tests"), &mut paths);
@@ -177,9 +177,14 @@ fn block_from(lines: &[&str], start: usize) -> (String, usize) {
 /// A guard counting a name proves the name is unique, never that the rule is. Two byte
 /// identical peelers lived under different names while `fn unwrap_cast_or_nested(`
 /// counted one, so a rule that must exist once has to be read off the body instead.
-fn fns_whose_body(mut accept: impl FnMut(&str) -> bool) -> Vec<String> {
+fn fns_whose_body(accept: impl FnMut(&str) -> bool) -> Vec<String> {
+    fns_in(src_modules(), accept)
+}
+
+/// Every function in `modules` whose body `accept` admits, as `path:line: name`.
+fn fns_in(modules: Vec<(String, String)>, mut accept: impl FnMut(&str) -> bool) -> Vec<String> {
     let mut found = Vec::new();
-    for (path, source) in src_modules() {
+    for (path, source) in modules {
         let lines: Vec<&str> = source.lines().collect();
         let mut index = 0;
         while index < lines.len() {
@@ -195,6 +200,75 @@ fn fns_whose_body(mut accept: impl FnMut(&str) -> bool) -> Vec<String> {
         }
     }
     found
+}
+
+/// Every schema an `it` test translates or classifies passes `support::catalog::Schema`,
+/// whose entry points run the live catalog differential, so a new test is checked against
+/// PostgreSQL without being registered anywhere.
+///
+/// The readers named below translate a database rebuilt in memory, which no DDL text
+/// describes.
+#[test]
+fn every_schema_reaches_the_live_catalog_hook() {
+    let bypasses = [
+        "parse_schema",
+        "parse_schema_in_time_zone",
+        "ParseOptions",
+        "classify_policies",
+        "classify_policies_with_effective_registry",
+        "Translation::plan",
+    ];
+    let calls = |body: &str, name: &str| {
+        [format!("{name}("), format!("{name}::")]
+            .iter()
+            .any(|call| {
+                body.match_indices(call.as_str()).any(|(at, _)| {
+                    !body[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|before| before.is_alphanumeric() || before == '_')
+                })
+            })
+    };
+    let test_files = test_modules()
+        .into_iter()
+        .filter(|(path, _)| path.starts_with("tests/it/") && !path.starts_with("tests/it/support/"))
+        .collect();
+    let bypassing = fns_in(test_files, |body| {
+        let code: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bypasses.iter().any(|name| calls(&code, name))
+    });
+    let readers = [
+        ("tests/it/generic_catalog_tests.rs", "drive"),
+        (
+            "tests/it/generic_catalog_tests.rs",
+            "a_policy_on_an_absent_table_keeps_its_clause_and_is_refused",
+        ),
+    ];
+    let named = |found: &str, (module, name): (&str, &str)| {
+        found.starts_with(&format!("{module}:")) && found.ends_with(&format!(": {name}"))
+    };
+    for expected in readers {
+        assert!(
+            bypassing.iter().any(|found| named(found, expected)),
+            "{} in {} no longer reads a rebuilt database, so it leaves the allowlist",
+            expected.1,
+            expected.0
+        );
+    }
+    let unexpected: Vec<&String> = bypassing
+        .iter()
+        .filter(|found| !readers.iter().any(|reader| named(found, *reader)))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "these tests parse or classify around support::catalog::Schema, so PostgreSQL never \
+         sees their schema: {unexpected:#?}"
+    );
 }
 
 /// The walk itself, since every guard below is vacuous if it returns nothing.
@@ -1130,7 +1204,12 @@ fn fenced_block(text: &str, language: &str) -> String {
     text[start..end].to_string()
 }
 
-fn readme_example_case() -> crate::support::catalog::CatalogCase {
+/// The README's example blocks are the crate's rustdoc landing page, and both had
+/// drifted from the real output once. The schema, the model and the tuple SQL are
+/// pinned together: the schema must appear in the usage fence, and the fga and sql
+/// fences must hold exactly what that schema yields.
+#[test]
+fn the_readme_example_blocks_match_the_output() {
     let schema = "
     CREATE ROLE authenticator LOGIN NOINHERIT;
     CREATE ROLE web_user NOLOGIN;
@@ -1152,43 +1231,22 @@ fn readme_example_case() -> crate::support::catalog::CatalogCase {
         .expect("a custom setting name");
     let deployment =
         Deployment::new("authenticator", ["web_user"], [caller]).expect("one acting role");
-    crate::support::catalog::CatalogCase {
-        name: "duplication_guard/readme_example".into(),
-        schema: schema.into(),
-        translator: rls2fga::translator::TranslatorBuilder::new(deployment)
-            .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
-            .build(),
-        session_time_zone: None,
-    }
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    vec![readme_example_case()]
-}
-
-/// The README's example blocks are the crate's rustdoc landing page, and both had
-/// drifted from the real output once. The schema, the model and the tuple SQL are
-/// pinned together: the schema must appear in the usage fence, and the fga and sql
-/// fences must hold exactly what that schema yields.
-#[test]
-fn the_readme_example_blocks_match_the_output() {
-    let case = readme_example_case();
-    let schema = case.schema.as_str();
+    let translator = rls2fga::translator::TranslatorBuilder::new(deployment)
+        .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
+        .build();
     let readme = read_module("README.md");
     assert!(
         readme.contains(schema),
         "the README usage fence no longer holds the schema this guard runs"
     );
 
-    let db = rls2fga::parser::sql_parser::parse_schema(schema).expect("the schema parses");
+    let db = crate::support::catalog::Schema::parse(schema).expect("the schema parses");
     assert!(
         readme.contains("SettingValue::Caller(DataType::Uuid)"),
         "the README usage fence no longer declares the caller this guard declares"
     );
-    let outputs = case
-        .translator
-        .translate(&db)
+    let outputs = db
+        .translate(&translator)
         .expect("the schema plans")
         .outputs()
         .expect("every clause translates");
