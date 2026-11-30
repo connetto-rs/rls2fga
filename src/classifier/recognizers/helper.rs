@@ -489,11 +489,11 @@ pub(crate) enum HelperRefusal {
         /// The table the arm joins.
         joined: String,
     },
-    /// A grant arm read where no row link reaches it keeps only the rows no row of another
-    /// table blocks.
+    /// A grant arm of a request-value set keeps only the rows no row of another table
+    /// blocks.
     #[error(
         "declared helper '{function}' keeps the rows of '{table}' only where no row of \
-         '{blocking}' blocks them, which neither a request-value gate nor a cap's pairs carry"
+         '{blocking}' blocks them, which no request-value gate carries"
     )]
     AntiJoined {
         /// The helper.
@@ -3130,8 +3130,8 @@ fn uncapped<DB: DatabaseLike>(
     }
 }
 
-/// Refuses an arm keeping only the rows that name a joined row meeting the join, that
-/// [`unblocked`] refuses, or that stay outside another helper's set.
+/// Refuses an arm keeping only the rows that name a joined row meeting the join, that no
+/// row of another table blocks, or that stay outside another helper's set.
 fn unjoined<DB: DatabaseLike>(
     function: &str,
     grant: &GrantArm<'_, DB>,
@@ -3144,28 +3144,19 @@ fn unjoined<DB: DatabaseLike>(
             joined: table_identity(joined.table()).to_string(),
         });
     }
-    unblocked(function, grant)?;
+    if let Some(anti_join) = grant.anti_joins().first() {
+        return Err(HelperRefusal::AntiJoined {
+            function: function.to_string(),
+            table: table(),
+            blocking: table_identity(anti_join.table()).to_string(),
+        });
+    }
     match grant.exclusions().first() {
         None => Ok(()),
         Some(excluded) => Err(HelperRefusal::Excluding {
             function: function.to_string(),
             table: table(),
             excluded: excluded.function().target_name().to_string(),
-        }),
-    }
-}
-
-/// Refuses an arm keeping only the rows that no row of another table blocks.
-fn unblocked<DB: DatabaseLike>(
-    function: &str,
-    grant: &GrantArm<'_, DB>,
-) -> Result<(), HelperRefusal> {
-    match grant.anti_joins().first() {
-        None => Ok(()),
-        Some(anti_join) => Err(HelperRefusal::AntiJoined {
-            function: function.to_string(),
-            table: table_identity(grant.table()).to_string(),
-            blocking: table_identity(anti_join.table()).to_string(),
         }),
     }
 }
@@ -3542,7 +3533,6 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
                 cap: name,
             });
         };
-        unblocked(&name, grant)?;
         arms.push(helper_grant(
             &name,
             grant,

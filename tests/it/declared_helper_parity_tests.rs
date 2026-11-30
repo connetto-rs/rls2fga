@@ -26,8 +26,8 @@ use crate::request_principal_tests::{principal_blocks, CALLER_OR_INSTALLATION};
 use crate::request_value_list_tests::INSTALLATION_PAIRS;
 use crate::row_cap_tests::{
     blocked_administered_teams, blocked_caps, called_pair_walk, nested_caps, pair_walk,
-    scoped_nested_caps, ADMINISTERED_TEAMS, FOUNDED_PAIRS, INSTALLATION_CAPS, PAIR_WALK,
-    PERSONAL_RESOURCES, POLICY_CAPS,
+    scoped_nested_caps, unblocked_administered_teams, ADMINISTERED_TEAMS, FOUNDED_PAIRS,
+    INSTALLATION_CAPS, PAIR_WALK, PERSONAL_RESOURCES, POLICY_CAPS,
 };
 use crate::support;
 use crate::support::parity::{
@@ -4089,6 +4089,93 @@ async fn a_joined_arm_returning_pairs_agrees_with_postgres() {
         for (subject, visible) in [
             ("operator", [true, false]),
             ("member", [false, false]),
+            ("anonymous", [false, false]),
+        ] {
+            for (local, allowed) in (1..=2).zip(visible) {
+                assert_postgres(
+                    &case,
+                    &run,
+                    subject,
+                    &format!("team_notes:{}", team_admin_note(local)),
+                    ActionStatement::Select,
+                    allowed,
+                );
+            }
+        }
+        assert_agrees(&case, &run);
+    }
+}
+
+/// `OPERATOR`, active in organizations A and B, administers team 1 of A and team 2 of B.
+/// `MEMBER`, deactivated in A and active in B, administers both teams too. The arm keeps
+/// the admin rows whose membership is not deactivated.
+fn unblocked_administered_teams_case(loading_from_rows: bool) -> ParityCase {
+    let team = |local: u8| format!("00000000-0000-0000-0000-0000000000e{local}");
+    let mut case = ParityCase::reading(
+        &format!(
+            "declared-helper-unblocked-administered-teams{}",
+            if loading_from_rows { "-rows" } else { "" }
+        ),
+        &unblocked_administered_teams(true),
+        &[
+            &format!(
+                "INSERT INTO organizations VALUES ('{a}', '{a}'), ('{a}', '{b}');
+                 INSERT INTO memberships VALUES
+                   ('{a}', '{a}', '{users}', '{OPERATOR}', 'active'),
+                   ('{a}', '{b}', '{users}', '{OPERATOR}', 'active'),
+                   ('{a}', '{a}', '{users}', '{MEMBER}', 'deactivated'),
+                   ('{a}', '{b}', '{users}', '{MEMBER}', 'active');
+                 INSERT INTO teams VALUES
+                   ('{b}', '{team1}', '{a}', '{a}'), ('{b}', '{team2}', '{a}', '{b}');
+                 INSERT INTO team_members VALUES
+                   ('{b}', '{team1}', '{a}', '{a}', '{users}', '{OPERATOR}', 'admin'),
+                   ('{b}', '{team2}', '{a}', '{b}', '{users}', '{OPERATOR}', 'admin'),
+                   ('{b}', '{team1}', '{a}', '{a}', '{users}', '{MEMBER}', 'admin'),
+                   ('{b}', '{team2}', '{a}', '{b}', '{users}', '{MEMBER}', 'admin');
+                 INSERT INTO team_notes VALUES
+                   ('{note1}', '{b}', '{team1}'),
+                   ('{note2}', '{b}', '{team2}')",
+                a = FOUNDED_NAMESPACE,
+                b = OTHER_NAMESPACE,
+                users = ADMINISTERED_USER_NAMESPACE,
+                team1 = team(1),
+                team2 = team(2),
+                note1 = team_admin_note(1),
+                note2 = team_admin_note(2),
+            ),
+            "CREATE ROLE app_reader LOGIN;
+             GRANT SELECT ON team_notes TO app_reader;
+             GRANT USAGE ON SCHEMA authz TO app_reader;
+             REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM PUBLIC;
+             GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app_reader",
+        ],
+        vec![
+            calling("operator", OPERATOR, None),
+            calling("member", MEMBER, None),
+            Principal::as_role("anonymous", "app_reader"),
+        ],
+    )
+    .with_settings([support::deployment::typed_caller(
+        "app.user_id",
+        DataType::Uuid,
+    )])
+    .with_registry(r#"{ "authz.administered_teams": { "kind": "declared_helper" } }"#);
+    case.loading_from_rows = loading_from_rows;
+    case
+}
+
+/// A deactivated membership takes away the admin row naming it alone, so the member still
+/// reads the notes of the team administered through an active membership.
+#[tokio::test]
+#[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
+async fn an_arm_returning_pairs_unblocked_by_a_keyed_row_agrees_with_postgres() {
+    let cluster = Cluster::start().await;
+    for loading_from_rows in [false, true] {
+        let case = unblocked_administered_teams_case(loading_from_rows);
+        let run = support::parity::run_before(&cluster, &case, Duration::from_secs(180)).await;
+        for (subject, visible) in [
+            ("operator", [true, true]),
+            ("member", [false, true]),
             ("anonymous", [false, false]),
         ] {
             for (local, allowed) in (1..=2).zip(visible) {

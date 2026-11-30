@@ -1489,6 +1489,78 @@ fn an_arm_returning_pairs_outside_a_set_on_other_columns_holds_them_through_its_
     }
 }
 
+/// [`ADMINISTERED_TEAMS`] keeping only the team members whose membership is not
+/// deactivated, through a `NOT EXISTS` correlated to every column of the membership's key
+/// where `keyed`, and to all of them but the user's namespace otherwise.
+pub(crate) fn unblocked_administered_teams(keyed: bool) -> String {
+    let correlation = if keyed {
+        "AND blocking.user_namespace_id = member.user_namespace_id\n      "
+    } else {
+        ""
+    };
+    let unblocked = ADMINISTERED_TEAMS.replace(ADMINISTERED_JOIN, "").replace(
+        " AND membership.state = 'active'\n",
+        &format!(
+            "
+    AND NOT EXISTS (SELECT 1 FROM public.memberships blocking
+      WHERE blocking.organization_namespace_id = member.organization_namespace_id
+      AND blocking.organization_id = member.organization_id
+      {correlation}AND blocking.user_id = member.user_id
+      AND blocking.state = 'deactivated')\n"
+        ),
+    );
+    assert!(
+        unblocked.contains("AND NOT EXISTS") && !unblocked.contains("JOIN"),
+        "the anti-join replaces the join: {unblocked}"
+    );
+    unblocked
+}
+
+/// An arm returning pairs from the rows no row of another table blocks, correlated to that
+/// table's whole key, holds each of its rows as its own object, which holds the grant but
+/// not while the row it names blocks it.
+#[test]
+fn an_arm_returning_pairs_unblocked_by_a_keyed_row_holds_them_through_its_rows() {
+    let schema = unblocked_administered_teams(true);
+    let using = using_of(&schema, ADMINISTERED_HELPERS, "team_notes_administered");
+    assert_eq!(using.confidence, ConfidenceLevel::A, "{:?}", using.pattern);
+    let model = installation_translator(ADMINISTERED_HELPERS)
+        .translate(&db_of(&schema))
+        .expect("the schema plans")
+        .outputs()
+        .expect("the schema translates")
+        .model();
+    assert_eq!(
+        relation_definition(&model, "administered_teams_pair", "administered_teams").as_deref(),
+        Some("team_members_without_memberships from team_members"),
+        "{model}"
+    );
+    let held = relation_definition(&model, "team_members", "team_members_without_memberships")
+        .unwrap_or_else(|| panic!("team_members holds its unblocked grant in\n{model}"));
+    assert!(
+        held.contains(" but not ") && held.ends_with(" from memberships"),
+        "{held}"
+    );
+}
+
+/// A blocking row the arm's row names by part of its key alone may be one of several, so
+/// no one row's gate takes the grant away.
+#[test]
+fn an_arm_returning_pairs_unblocked_off_the_blocking_key_is_refused() {
+    let using = using_of(
+        &unblocked_administered_teams(false),
+        ADMINISTERED_HELPERS,
+        "team_notes_administered",
+    );
+    match using.pattern {
+        PatternClass::Unknown(UnclassifiedExpr { reason, .. }) => assert!(
+            reason.contains("through columns other than the key of 'public.memberships'"),
+            "{reason}"
+        ),
+        other => panic!("an off-key anti-join should be refused, got {other:?}"),
+    }
+}
+
 pub(crate) const PAIR_WALK: &str = "
 CREATE ROLE authz_owner NOLOGIN BYPASSRLS;
 CREATE SCHEMA authz;
