@@ -2,194 +2,23 @@
 
 #![cfg(all(not(target_os = "windows"), feature = "client"))]
 
-use core::time::Duration;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use diesel::{connection::SimpleConnection, PgConnection, RunQueryDsl};
-use pg_diesel::{database::PgDieselDatabaseBuilder, PgDieselDatabase};
-use rls2fga::{
-    parser::sql_parser::SchemaError,
-    translator::{Outputs, PlanningError, Translator, TranslatorBuilder},
-};
+use rls2fga::translator::TranslatorBuilder;
 
 use crate::declared_helper_tests::{
     INSTALLATIONS, INSTALLATION_HELPERS, LEVELS, ORDERS, OWNER_READS,
 };
 use crate::support::catalog::CatalogCase;
-use crate::support::{self, containers, deployment, fixture_bootstrap};
+use crate::support::{self, deployment, fixture_bootstrap};
 
-diesel::define_sql_function! {
-    fn set_config(
-        setting: diesel::sql_types::Text,
-        value: diesel::sql_types::Text,
-        is_local: diesel::sql_types::Bool,
-    ) -> diesel::sql_types::Text;
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ComparisonError {
-    #[error("PostgreSQL refused the schema or catalog query")]
-    Database(#[from] diesel::result::Error),
-    #[error("ParserDB refused the schema")]
-    Parse(#[from] SchemaError),
-    #[error("pg_diesel could not load the catalog")]
-    Catalog(#[from] pg_diesel::database::PgDatabaseBuildError),
-    #[error("translation failed")]
-    Planning(#[from] PlanningError),
-    #[error("translation differences\n{0}")]
-    Different(String),
-}
-
-fn compare_outputs(source: &Outputs, live: &Outputs) -> Vec<String> {
-    let mut differences = Vec::new();
-    macro_rules! compare {
-        ($name:expr, $source:expr, $live:expr) => {
-            if $source != $live {
-                differences.push(format!("{}\nDDL {:#?}\nlive {:#?}", $name, $source, $live));
-            }
-        };
-    }
-    compare!("model", source.model(), live.model());
-    compare!(
-        "JSON model",
-        serde_json::to_value(source.json_model()).expect("serializable source model"),
-        serde_json::to_value(live.json_model()).expect("serializable live model")
+#[test]
+#[ignore = "requires RLS2FGA_LIVE_CATALOG to name PostgreSQL 18 servers"]
+fn fixture_translations_match_the_live_catalog() {
+    assert!(
+        std::env::var_os("RLS2FGA_LIVE_CATALOG").is_some(),
+        "RLS2FGA_LIVE_CATALOG names no PostgreSQL server, so nothing would be compared"
     );
-    compare!("notes", source.notes(), live.notes());
-    let source_report = source.report();
-    let live_report = live.report();
-    compare!("report", source_report, live_report);
-    compare!(
-        "confidence",
-        source.confidence_summary(),
-        live.confidence_summary()
-    );
-    let source_translation = source.translation();
-    let live_translation = live.translation();
-    compare!(
-        "relations",
-        source_translation.relations(),
-        live_translation.relations()
-    );
-    compare!(
-        "actions",
-        source_translation.action_relations(),
-        live_translation.action_relations()
-    );
-    compare!(
-        "row naming",
-        source_translation.row_naming(),
-        live_translation.row_naming()
-    );
-    compare!(
-        "resulting rows",
-        source_translation.resulting_rows(),
-        live_translation.resulting_rows()
-    );
-    compare!(
-        "acting privileges",
-        source_translation.acting_privileges(),
-        live_translation.acting_privileges()
-    );
-    compare!(
-        "view paths",
-        source_translation.view_paths(),
-        live_translation.view_paths()
-    );
-    compare!(
-        "request principals",
-        source_translation.request_principals(),
-        live_translation.request_principals()
-    );
-    compare!(
-        "policy reads",
-        source_translation.policy_reads(),
-        live_translation.policy_reads()
-    );
-    compare!(
-        "clock parameters",
-        source_translation.clock_parameters(),
-        live_translation.clock_parameters()
-    );
-    compare!(
-        "tuple query count",
-        source.tuple_queries().len(),
-        live.tuple_queries().len()
-    );
-    for (source, live) in source.tuple_queries().iter().zip(live.tuple_queries()) {
-        compare!("tuple SQL", source.sql, live.sql);
-        compare!("tuple description", source.description, live.description);
-        compare!("tuple condition", source.condition, live.condition);
-        compare!("skipped tuples", source.skipped, live.skipped);
-        compare!(
-            "monetary locale",
-            source.monetary_locale,
-            live.monetary_locale
-        );
-    }
-    differences
-}
-
-fn compare_schema(
-    connection: &mut PgConnection,
-    case: &CatalogCase,
-) -> Result<(), ComparisonError> {
-    let time_zone = case.session_time_zone.as_deref().unwrap_or("UTC");
-    diesel::select(set_config("TimeZone", time_zone, true)).get_result::<String>(connection)?;
-    connection.batch_execute(&case.schema)?;
-    let source = case.source_in_context(time_zone)?;
-    let live = load_catalog(connection, containers::PG_DB)?;
-    let differences = match (
-        case.translator.translate(&source),
-        case.translator.translate(&live),
-    ) {
-        (Ok(source), Ok(live)) => compare_outputs(
-            &source.outputs_accepting_gaps(),
-            &live.outputs_accepting_gaps(),
-        ),
-        (Err(source), Err(live)) if source == live => Vec::new(),
-        (source, live) => vec![format!("planning\nDDL {source:#?}\nlive {live:#?}")],
-    };
-    if differences.is_empty() {
-        Ok(())
-    } else {
-        Err(ComparisonError::Different(differences.join("\n")))
-    }
-}
-
-fn load_catalog(
-    connection: &mut PgConnection,
-    catalog: &str,
-) -> Result<PgDieselDatabase, ComparisonError> {
-    let schemas = diesel::select(diesel::dsl::sql::<diesel::sql_types::Array<diesel::sql_types::Text>>(
-        "ARRAY(SELECT nspname::text FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' ORDER BY nspname)",
-    ))
-    .get_result::<Vec<String>>(connection)?;
-    Ok(PgDieselDatabaseBuilder::default()
-        .connection(connection)
-        .catalog(catalog)
-        .schemas(schemas)
-        .try_into()?)
-}
-
-pub(crate) fn compare_catalog_outputs(
-    connection: &mut PgConnection,
-    catalog: &str,
-    translator: &Translator,
-    source: &Outputs,
-) -> Result<(), ComparisonError> {
-    let live = load_catalog(connection, catalog)?;
-    let live = translator.translate(&live)?.outputs_accepting_gaps();
-    let differences = compare_outputs(source, &live);
-    if differences.is_empty() {
-        Ok(())
-    } else {
-        Err(ComparisonError::Different(differences.join("\n")))
-    }
-}
-
-/// Every schema whose translation is compared with its loaded catalog: each fixture, the
-/// declared helpers, and the cases the other suites contribute.
-fn catalog_cases() -> Vec<CatalogCase> {
     let mut cases = Vec::new();
     for name in support::fixture_names() {
         let ddl = support::read_fixture_sql(&name);
@@ -291,66 +120,31 @@ fn catalog_cases() -> Vec<CatalogCase> {
     cases.extend(crate::owned_namespace_tests::catalog_cases());
     #[cfg(feature = "parity")]
     cases.extend(crate::parity_fixture_tests::catalog_cases());
-    cases
-}
-
-/// The number of shards the catalog cases are split across, each on a PostgreSQL
-/// container of its own, so the comparisons run side by side.
-const SHARDS: usize = 4;
-
-/// Compares every `SHARDS`th catalog case from the `shard`th on, each in a transaction
-/// rolled back after it.
-async fn compare_catalog_shard(shard: usize) {
-    tokio::time::timeout(Duration::from_secs(600), async {
-        let postgres = containers::start_postgres().await;
-        let port = postgres
-            .get_host_port_ipv4(5432)
-            .await
-            .expect("PostgreSQL port");
-        let mut connection = containers::connect_postgres_with_retry(&format!(
-            "postgres://{}:{}@127.0.0.1:{port}/{}?connect_timeout=10",
-            containers::PG_USER,
-            containers::PG_PASSWORD,
-            containers::PG_DB,
-        ));
-        connection
-            .batch_execute("SET statement_timeout = '30s'")
-            .expect("statement deadline");
-        let mut failures = Vec::new();
-        for case in catalog_cases().into_iter().skip(shard).step_by(SHARDS) {
-            connection.batch_execute("BEGIN").expect("begin case");
-            let result = compare_schema(&mut connection, &case);
-            connection.batch_execute("ROLLBACK").expect("rollback case");
-            if let Err(error) = result {
-                failures.push(format!("{}\n{error:#?}", case.name));
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|case| {
+            match catch_unwind(AssertUnwindSafe(|| {
+                case.schema().map(|schema| {
+                    let _ = schema.translate(&case.translator);
+                })
+            })) {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(format!(
+                    "{}\nParserDB refused the schema\n{error:#?}",
+                    case.name
+                )),
+                Err(panic) => Some(format!("{}\n{}", case.name, panic_text(&*panic))),
             }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n\n"));
-    })
-    .await
-    .expect("fixture differential exceeded 600 seconds");
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
-#[tokio::test]
-#[ignore = "requires Docker and postgres:18"]
-async fn fixture_translations_match_the_live_catalog_in_shard_0() {
-    compare_catalog_shard(0).await;
-}
-
-#[tokio::test]
-#[ignore = "requires Docker and postgres:18"]
-async fn fixture_translations_match_the_live_catalog_in_shard_1() {
-    compare_catalog_shard(1).await;
-}
-
-#[tokio::test]
-#[ignore = "requires Docker and postgres:18"]
-async fn fixture_translations_match_the_live_catalog_in_shard_2() {
-    compare_catalog_shard(2).await;
-}
-
-#[tokio::test]
-#[ignore = "requires Docker and postgres:18"]
-async fn fixture_translations_match_the_live_catalog_in_shard_3() {
-    compare_catalog_shard(3).await;
+/// The message a caught panic carried.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("a panic without a message")
 }

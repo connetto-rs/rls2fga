@@ -1797,7 +1797,7 @@ async fn run_in(
 ) -> Run {
     apply_case(conn, case);
     let (planned, disclosed, translator) = plan_case(case, expectation);
-    crate::live_catalog_tests::compare_catalog_outputs(conn, database, &translator, &planned)
+    crate::support::catalog::compare_catalog_outputs(conn, database, &translator, &planned)
         .unwrap_or_else(|error| panic!("{} live catalog differential\n{error:#?}", case.name));
     let sources = DeclaredSources::of(translator.deployment());
 
