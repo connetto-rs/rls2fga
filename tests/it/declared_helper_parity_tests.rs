@@ -21,7 +21,7 @@ use crate::declared_helper_tests::{
     EXTENSIONS, FOUNDED, GRANTEES, GROUPS, INSTALLATIONS, INVITATIONS, KIND_RESELECTION, LEVELS,
     MEMBERSHIP_STATES, ORDERS, OWNER_READS, PRESENTED_ROWS, REQUEST_VALUES, RESOURCES, SIGNED_IN,
 };
-use crate::labelled_helper_tests::SHARES;
+use crate::labelled_helper_tests::{NAMESPACED, SHARES};
 use crate::request_principal_tests::{principal_blocks, CALLER_OR_INSTALLATION};
 use crate::request_value_list_tests::INSTALLATION_PAIRS;
 use crate::row_cap_tests::{
@@ -3418,6 +3418,147 @@ async fn grants_shared_by_label_agree_with_postgres() {
         expect("bob", "r3|alice", ActionStatement::Delete, true);
         expect("bob", "r2|alice", ActionStatement::Select, false);
         expect("carol", "r1|alice", ActionStatement::Select, false);
+        assert_agrees(&case, &run);
+    }
+}
+
+/// Resource `r1` sits in namespaces `n1` and `n2`, letting writers share only in `n2`.
+/// `alice` administers `n1/r1` and reads `n2/r1`, `bob` writes both and `carol`
+/// administers `n2/r1`, each grant read through `schema` and the helpers `registry`
+/// declares.
+fn namespaced_shares_case(
+    (name, schema, registry): (&str, &str, &str),
+    loading_from_rows: bool,
+) -> ParityCase {
+    let mut case = ParityCase::reading(
+        &format!("{name}{}", if loading_from_rows { "-rows" } else { "" }),
+        schema,
+        &[
+            "INSERT INTO resources VALUES ('n1', 'r1', false), ('n2', 'r1', true);
+             INSERT INTO grants VALUES
+               ('n1', 'r1', 'alice', 'admin'), ('n2', 'r1', 'alice', 'reader'),
+               ('n1', 'r1', 'bob', 'writer'), ('n2', 'r1', 'bob', 'writer'),
+               ('n2', 'r1', 'carol', 'admin')",
+            "CREATE ROLE app_reader LOGIN;
+             GRANT SELECT, DELETE ON grants TO app_reader;
+             GRANT USAGE ON SCHEMA authz TO app_reader;
+             REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM PUBLIC;
+             GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app_reader",
+        ],
+        ["alice", "bob", "carol"].into_iter().map(caller).collect(),
+    )
+    .with_settings([support::deployment::caller("app.user_id")])
+    .with_registry(registry);
+    case.loading_from_rows = loading_from_rows;
+    case
+}
+
+const HELD_ROLES_HELPERS: &str = r#"{
+    "authz.held_roles": { "kind": "declared_helper" },
+    "authz.resources_with": { "kind": "declared_helper" },
+    "authz.sharable_grants": { "kind": "declared_helper" }
+}"#;
+
+/// [`NAMESPACED`] where a caller also shares the role it holds, read through a helper
+/// returning the role between the namespace and the resource.
+fn held_roles_shared() -> String {
+    NAMESPACED
+        .replace(
+            "CREATE FUNCTION authz.sharable_grants()",
+            "CREATE FUNCTION authz.held_roles()
+             RETURNS TABLE (namespace_id TEXT, role authz.role, id TEXT)
+             LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+               SELECT g.namespace_id, g.role, g.resource_id FROM public.grants g
+               WHERE g.principal_id = current_setting('app.user_id', true)
+             $$;
+             ALTER FUNCTION authz.held_roles() OWNER TO authz_owner;
+             CREATE FUNCTION authz.sharable_grants()",
+        )
+        .replace(
+            "(SELECT * FROM authz.resources_with('writer'))\n$$;",
+            "(SELECT * FROM authz.resources_with('writer'))
+  UNION
+  SELECT held.namespace_id, held.id, held.role FROM authz.held_roles() held
+$$;",
+        )
+}
+
+/// A grant's namespace and resource name one resource, so sharing a role on `r1` in one
+/// namespace shares nothing on `r1` in the other, and a writer shares only reader and
+/// writer where its namespace's resource lets writers share. A caller reads the grants on
+/// the resources it holds a role on.
+#[tokio::test]
+#[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
+async fn grants_shared_by_label_in_one_namespace_agree_with_postgres() {
+    let cluster = Cluster::start().await;
+    for loading_from_rows in [false, true] {
+        let case = namespaced_shares_case(
+            (
+                "declared-helper-labelled-namespaced-shares",
+                NAMESPACED,
+                SHARE_HELPERS_JSON,
+            ),
+            loading_from_rows,
+        );
+        let run = support::parity::run_before(&cluster, &case, Duration::from_secs(180)).await;
+        let expect = |subject: &str, grant: &str, statement, allowed| {
+            assert_postgres(
+                &case,
+                &run,
+                subject,
+                &format!("grants:{grant}"),
+                statement,
+                allowed,
+            );
+        };
+        expect("alice", "n2|r1|bob", ActionStatement::Select, true);
+        expect("carol", "n1|r1|bob", ActionStatement::Select, false);
+        expect("alice", "n1|r1|bob", ActionStatement::Delete, true);
+        expect("alice", "n1|r1|alice", ActionStatement::Delete, true);
+        expect("alice", "n2|r1|bob", ActionStatement::Delete, false);
+        expect("alice", "n2|r1|carol", ActionStatement::Delete, false);
+        expect("bob", "n2|r1|alice", ActionStatement::Delete, true);
+        expect("bob", "n2|r1|bob", ActionStatement::Delete, true);
+        expect("bob", "n2|r1|carol", ActionStatement::Delete, false);
+        expect("bob", "n1|r1|alice", ActionStatement::Delete, false);
+        expect("bob", "n1|r1|bob", ActionStatement::Delete, false);
+        expect("carol", "n2|r1|bob", ActionStatement::Delete, true);
+        assert_agrees(&case, &run);
+    }
+}
+
+/// A helper returning the role between the namespace and the resource, read at each label
+/// in its middle column, pairs the namespace with the resource, so a caller shares the
+/// role it holds on the resource in that namespace alone.
+#[tokio::test]
+#[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
+async fn a_label_read_between_the_pair_columns_agrees_with_postgres() {
+    let cluster = Cluster::start().await;
+    let schema = held_roles_shared();
+    for loading_from_rows in [false, true] {
+        let case = namespaced_shares_case(
+            (
+                "declared-helper-labelled-namespaced-held-roles",
+                &schema,
+                HELD_ROLES_HELPERS,
+            ),
+            loading_from_rows,
+        );
+        let run = support::parity::run_before(&cluster, &case, Duration::from_secs(180)).await;
+        let expect = |subject: &str, grant: &str, allowed| {
+            assert_postgres(
+                &case,
+                &run,
+                subject,
+                &format!("grants:{grant}"),
+                ActionStatement::Delete,
+                allowed,
+            );
+        };
+        expect("alice", "n2|r1|alice", true);
+        expect("alice", "n2|r1|bob", false);
+        expect("bob", "n1|r1|bob", true);
+        expect("bob", "n1|r1|alice", false);
         assert_agrees(&case, &run);
     }
 }

@@ -195,12 +195,16 @@ fn row_in_pairs_text(pattern: &RowInHelperPairs) -> String {
         .collect();
     operands.sort_unstable_by_key(|(at, _)| *at);
     let operands: Vec<String> = operands.into_iter().map(|(_, operand)| operand).collect();
-    format!(
+    let mut text = format!(
         "({}) in {}({})",
         operands.join(", "),
         pairs.function,
         pairs.arguments.join(", ")
-    )
+    );
+    if !pairs.labels.is_empty() {
+        let _ = write!(text, " at {}", pairs.labels.join(", "));
+    }
+    text
 }
 
 /// The end of `edges` naming each edge's parent, `table.column` for each of its columns.

@@ -904,6 +904,11 @@ pub struct HelperPairs {
     pub function: String,
     /// Its arguments, each a literal as SQL spells it.
     pub arguments: Vec<String>,
+    /// The label each column of labels the helper returns beside its pairs is read at,
+    /// each a literal as SQL spells it, in the order the helper returns those columns,
+    /// its pairs then the columns holding no labels. Empty where the helper returns no
+    /// labels or is read at any.
+    pub labels: Vec<String>,
     /// The rows returning the pairs, each keyed by its columns in the order the helper
     /// returns them, none where the helper returns nothing.
     pub arms: Vec<HelperGrant>,
@@ -928,6 +933,12 @@ pub struct CalledPairs {
 }
 
 impl HelperPairs {
+    /// Whether the call returns no pair, holding no arm and no helper called for pairs,
+    /// since a walk adds pairs next to the ones those return.
+    pub(crate) fn returns_none(&self) -> bool {
+        self.arms.is_empty() && self.called.is_empty()
+    }
+
     /// Each table whose rows return a pair, beside its columns holding the pair in the
     /// order the helper returns it, the arms' rows, the edge rows each walk adds a pair
     /// through and the rows returning a pair to each helper called.
