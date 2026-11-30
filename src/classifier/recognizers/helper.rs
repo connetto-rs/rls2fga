@@ -33,6 +33,7 @@ use crate::generator::db_lookup::{
 };
 use crate::generator::model_bounds::MAX_CONDITIONS;
 use crate::parser::expr::{peel_noting_casts, CastChain};
+use crate::parser::implied_casts::without_implied_casts;
 use crate::parser::names::{
     lookup_table, lookup_table_id, stored_ident_name, stored_identifier, stored_relation_name,
     table_identity,
@@ -3056,7 +3057,9 @@ fn split_column<DB: DatabaseLike>(
             if !check.is_validated(db)? {
                 continue;
             }
-            if let Some(values) = closed_domain(check.expression(db), &name) {
+            // A catalog casts each listed literal to the column's type, which DDL leaves implied.
+            let expression = without_implied_casts(check.expression(db), table, db);
+            if let Some(values) = closed_domain(&expression, &name) {
                 domain = Some(values);
                 break;
             }
