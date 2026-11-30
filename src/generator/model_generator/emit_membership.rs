@@ -3005,10 +3005,7 @@ fn kept_grant_parts<DB: DatabaseLike>(
             }
         };
         name.push_str(side);
-        name.push_str(&helper_call_relation_name(
-            &cap.pairs.function,
-            &cap.pairs.arguments,
-        ));
+        name.push_str(&pairs_relation_name(&cap.pairs));
     }
     if kept.is_empty() && outside.is_empty() {
         return parts;
@@ -3111,10 +3108,7 @@ fn held_grant_expr<DB: DatabaseLike>(
             }
         };
         name.push_str(side);
-        name.push_str(&helper_call_relation_name(
-            &cap.pairs.function,
-            &cap.pairs.arguments,
-        ));
+        name.push_str(&pairs_relation_name(&cap.pairs));
     }
     let mut rule = combine_intersection(kept)?;
     if let Some(subtract) = combine_union(blocking) {
@@ -3274,10 +3268,7 @@ fn held_cap_expr<DB: DatabaseLike>(
         all_types,
     )?;
     let joined_plan = helper_level_plan(&joined_type, Some(&joined.table), table_plan, all_types);
-    let within = joined_plan.ensure_computed(
-        helper_call_relation_name(&cap.pairs.function, &cap.pairs.arguments),
-        capped,
-    );
+    let within = joined_plan.ensure_computed(pairs_relation_name(&cap.pairs), capped);
     let row_plan = helper_level_plan(row_type, Some(&grant.table), table_plan, all_types);
     Some(UsersetExpr::TupleToUserset {
         tupleset: joined_row_link(grant, held, joined, &joined_type, row_plan),
@@ -3428,7 +3419,7 @@ fn pairs_holder<DB: DatabaseLike>(
     if held.is_empty() {
         return None;
     }
-    let name = helper_call_relation_name(&pairs.function, &pairs.arguments);
+    let name = pairs_relation_name(pairs);
     if pairs.walks.is_empty() {
         let held = combine_union(held)?;
         return Some(
@@ -3567,7 +3558,7 @@ fn reached_pairs<DB: DatabaseLike>(
                 ctx.db,
             );
             let at_key = key_plan.ensure_computed(
-                helper_call_relation_name(&pairs.function, &pairs.arguments),
+                pairs_relation_name(pairs),
                 UsersetExpr::TupleToUserset {
                     tupleset: linked,
                     computed: holder,
@@ -3581,6 +3572,13 @@ fn reached_pairs<DB: DatabaseLike>(
             }
         }
     }
+}
+
+/// The relation holding whoever the call `pairs` makes returns a pair to, at the labels it
+/// is read at, `sharable_grants_reader` for the pairs `authz.sharable_grants()` returns
+/// beside `'reader'`.
+fn pairs_relation_name(pairs: &HelperPairs) -> String {
+    helper_call_relation_name(&pairs.function, pairs.arguments.iter().chain(&pairs.labels))
 }
 
 /// The type named after the call `pairs` makes and `suffix`, `capped_kinds_reader_pair`

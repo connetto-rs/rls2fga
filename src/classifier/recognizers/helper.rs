@@ -856,19 +856,33 @@ fn row_in_helper_pairs<DB: DatabaseLike>(
     db: &DB,
     registry: &FunctionRegistry,
 ) -> Result<RowInHelperPairs, HelperRefusal> {
-    let (pairs, rows) = helper_pairs(&Capped::Policy, function, values, set, db, registry)?;
+    let (pairs, rows) = helper_pairs(&Capped::Policy, function, values, set, None, db, registry)?;
+    let declared = function.returned_columns(db).map(|(_, declared)| declared);
+    row_in_pairs(
+        operands.iter().zip(declared),
+        (pairs, &rows),
+        (table, guarded),
+        db,
+    )
+}
+
+/// `operands` of `table`, each beside the type the helper declares the column of `pairs`
+/// it pairs with at its position in, compared with `pairs`, which `rows` return, each a
+/// column of `table` or a literal, plain or cast to that type.
+fn row_in_pairs<'o, DB: DatabaseLike + 'o>(
+    operands: impl Iterator<Item = (&'o Expr, &'o DB::DataType)>,
+    (pairs, rows): (HelperPairs, &[PairArm<'_, '_, DB>]),
+    (table, guarded): (&str, &DB::Table),
+    db: &DB,
+) -> Result<RowInHelperPairs, HelperRefusal> {
     let arms = CapArms {
         capped: &Capped::Policy,
         cap: &pairs.function,
-        pairs: &rows,
+        pairs: rows,
     };
-    let mut columns = Vec::with_capacity(operands.len());
+    let mut columns = Vec::new();
     let mut literals = Vec::new();
-    for ((position, operand), (_, declared)) in operands
-        .iter()
-        .enumerate()
-        .zip(function.returned_columns(db))
-    {
+    for (position, (operand, declared)) in operands.enumerate() {
         if let Some(name) = compared_column(operand, table) {
             let column = guarded
                 .columns(db)?
@@ -900,10 +914,25 @@ fn row_in_helper_pairs<DB: DatabaseLike>(
 /// guarded table it is, `None` for a literal, beside the labels it can hold.
 type LabelChoice = (usize, Option<ColumnName>, Vec<String>);
 
-/// `operands` of `table` compared with the rows one call of `function` returns, one column
-/// of keys beside columns of labels, as the disjunction over every label each label operand
-/// can hold of that operand holding it and the key operand being among the keys the rows
-/// pair with those labels.
+/// How the operands of a row compared with a helper returning labels beside its keys read
+/// the keys the rows pair with each label.
+enum LabelledKeys<'f, DB: DatabaseLike> {
+    /// One column of keys, the column of the guarded table at `position` among the
+    /// operands, naming rows of `level`.
+    One {
+        position: usize,
+        column: ColumnName,
+        level: TableId,
+    },
+    /// Several columns of keys, each at its position among the operands beside the type
+    /// the helper declares it in, read as the pairs the rows return beside each label.
+    Pairs(Vec<(usize, &'f DB::DataType)>),
+}
+
+/// `operands` of `table` compared with the rows one call of `function` returns, columns of
+/// keys beside columns of labels, as the disjunction over every label each label operand
+/// can hold of that operand holding it and the key operands naming keys the rows pair with
+/// those labels, the keys of one column, or the pairs of several.
 ///
 /// A label operand is a column of an enum type, which holds one of its labels, or a literal
 /// naming one, and `PostgreSQL` compares a row holding `NULL` with no row, as the
@@ -917,17 +946,6 @@ fn row_in_labelled_rows<DB: DatabaseLike>(
     registry: &FunctionRegistry,
 ) -> Result<ClassifiedExpr, HelperRefusal> {
     let name = registry.resolved_target_name(&function.target_name());
-    let mut keys = operands
-        .iter()
-        .zip(labelled)
-        .enumerate()
-        .filter(|(_, (_, labels))| !**labels);
-    let (Some((key, (key_operand, _))), None) = (keys.next(), keys.next()) else {
-        return Err(HelperRefusal::SeveralKeys {
-            function: name,
-            keys: labelled.iter().filter(|labels| !**labels).count(),
-        });
-    };
     let operand_refusal = |operand: &Expr| HelperRefusal::CapOperand {
         capped: Capped::Policy,
         cap: name.clone(),
@@ -938,15 +956,49 @@ fn row_in_labelled_rows<DB: DatabaseLike>(
             .columns(db)?
             .find(|candidate| candidate.stored_column_name() == column.as_str()))
     };
-    let key_column =
-        compared_column(key_operand, table).ok_or_else(|| HelperRefusal::CapLiteralsBeside {
-            capped: Capped::Policy,
-            table: table_identity(guarded).to_string(),
-            cap: name.clone(),
-        })?;
-    let compared = guarded_column(&key_column)?.ok_or_else(|| operand_refusal(key_operand))?;
-    let level =
-        rows_named_by(guarded, compared, db)?.ok_or_else(|| names_no_rows(guarded, compared))?;
+    let keys: Vec<(usize, &Expr)> = operands
+        .iter()
+        .zip(labelled)
+        .enumerate()
+        .filter(|(_, (_, labels))| !**labels)
+        .map(|(position, (operand, _))| (position, operand))
+        .collect();
+    let read: LabelledKeys<'_, DB> = match keys.as_slice() {
+        [] => {
+            return Err(HelperRefusal::SeveralKeys {
+                function: name,
+                keys: 0,
+            })
+        }
+        [(position, key_operand)] => {
+            let column = compared_column(key_operand, table).ok_or_else(|| {
+                HelperRefusal::CapLiteralsBeside {
+                    capped: Capped::Policy,
+                    table: table_identity(guarded).to_string(),
+                    cap: name.clone(),
+                }
+            })?;
+            let compared = guarded_column(&column)?.ok_or_else(|| operand_refusal(key_operand))?;
+            let level = rows_named_by(guarded, compared, db)?
+                .ok_or_else(|| names_no_rows(guarded, compared))?;
+            LabelledKeys::One {
+                position: *position,
+                column,
+                level,
+            }
+        }
+        _ => {
+            let declared: Vec<&DB::DataType> = function
+                .returned_columns(db)
+                .map(|(_, declared)| declared)
+                .collect();
+            LabelledKeys::Pairs(
+                keys.iter()
+                    .filter_map(|(position, _)| Some((*position, *declared.get(*position)?)))
+                    .collect(),
+            )
+        }
+    };
     let mut choices: Vec<LabelChoice> = Vec::new();
     for (((position, operand), (_, declared)), _) in operands
         .iter()
@@ -986,24 +1038,60 @@ fn row_in_labelled_rows<DB: DatabaseLike>(
     }
     let mut disjuncts = Vec::with_capacity(assignments.len());
     for assignment in assignments {
-        let selection = Selection {
-            key,
-            labels: assignment
-                .iter()
-                .map(|(position, _, label)| (*position, Value::SingleQuotedString((*label).into())))
-                .collect(),
+        let labels: Vec<(usize, Value)> = assignment
+            .iter()
+            .map(|(position, _, label)| (*position, Value::SingleQuotedString((*label).into())))
+            .collect();
+        let keyed = match &read {
+            LabelledKeys::One {
+                position,
+                column,
+                level,
+            } => {
+                let selection = Selection {
+                    key: *position,
+                    labels,
+                };
+                let call = helper_call(
+                    (function, values, set),
+                    &selection,
+                    column,
+                    level,
+                    db,
+                    registry,
+                )?;
+                if call.arms.is_empty() {
+                    continue;
+                }
+                PatternClass::P20DeclaredHelper(DeclaredHelper {
+                    column: column.clone(),
+                    call,
+                })
+            }
+            LabelledKeys::Pairs(declared) => {
+                let (pairs, rows) = helper_pairs(
+                    &Capped::Policy,
+                    function,
+                    values,
+                    set,
+                    Some(&labels),
+                    db,
+                    registry,
+                )?;
+                if pairs.returns_none() {
+                    continue;
+                }
+                let operands = declared
+                    .iter()
+                    .filter_map(|(position, declared)| Some((operands.get(*position)?, *declared)));
+                PatternClass::P30RowInHelperPairs(row_in_pairs(
+                    operands,
+                    (pairs, &rows),
+                    (table, guarded),
+                    db,
+                )?)
+            }
         };
-        let call = helper_call(
-            (function, values, set),
-            &selection,
-            &key_column,
-            &level,
-            db,
-            registry,
-        )?;
-        if call.arms.is_empty() {
-            continue;
-        }
         let mut parts: Vec<ClassifiedExpr> = assignment
             .iter()
             .filter_map(|(_, column, label)| {
@@ -1011,10 +1099,7 @@ fn row_in_labelled_rows<DB: DatabaseLike>(
             })
             .collect();
         parts.push(ClassifiedExpr {
-            pattern: PatternClass::P20DeclaredHelper(DeclaredHelper {
-                column: key_column.clone(),
-                call,
-            }),
+            pattern: keyed,
             confidence: ConfidenceLevel::A,
         });
         disjuncts.push(joined(BoolOp::And, parts));
@@ -3509,7 +3594,15 @@ fn paired_cap<'db, DB: DatabaseLike, L>(
         }
     }
     let capped = Capped::Helper(function.to_string());
-    let (pairs, rows) = helper_pairs(&capped, called, call.arguments, call.set, db, registry)?;
+    let (pairs, rows) = helper_pairs(
+        &capped,
+        called,
+        call.arguments,
+        call.set,
+        None,
+        db,
+        registry,
+    )?;
     if call.keeps == CapKeeps::Outside {
         if let Some(source) = nullable_pairs(&pairs, db) {
             return Err(nullable(source));
@@ -3549,15 +3642,22 @@ fn paired_cap<'db, DB: DatabaseLike, L>(
 /// adds it through, or from the pairs of a declared helper an arm calls, beside the grant
 /// arms, the called helpers' among them, for the checks pairing operands with their
 /// columns.
+///
+/// `labels` reads a helper returning labels at the label each column it lists holds, and
+/// at any label in every other column of labels, the pairs then being the columns holding
+/// none. A cap reads no labels, its pairs every column the helper returns.
 fn helper_pairs<'set, 'db, DB: DatabaseLike>(
     capped: &Capped,
     called: &DB::Function,
     arguments: &[Value],
     set: &'set HelperSet<'db, DB>,
+    labels: Option<&[(usize, Value)]>,
     db: &DB,
     registry: &FunctionRegistry,
 ) -> Result<(HelperPairs, Vec<PairArm<'set, 'db, DB>>), HelperRefusal> {
     let name = registry.resolved_target_name(&called.target_name());
+    let keys = labels.map(|labels| pair_columns(called, set, labels, db));
+    let selected = labels.unwrap_or_default();
     let mut arms = Vec::with_capacity(set.arms().len());
     let mut rows = Vec::with_capacity(set.arms().len());
     let mut walked = Vec::new();
@@ -3580,31 +3680,29 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
                 });
             }
         };
-        let Some(columns) = grant
-            .returned()
-            .iter()
-            .map(|returned| match returned {
-                Returned::Read(column) => Some(*column),
-                Returned::Labels(_) => None,
-            })
-            .collect::<Option<Vec<_>>>()
+        let Some((columns, read)) =
+            pair_at(grant.returned(), keys.as_deref(), selected, (capped, &name))?
         else {
-            return Err(HelperRefusal::CapByLabels {
-                capped: capped.clone(),
-                cap: name,
-            });
+            continue;
         };
+        let read_labels = read
+            .iter()
+            .map(|(read, label)| AttributePredicate {
+                column: ColumnName::from_stored(read.stored_column_name()),
+                test: AttributeTest::In(literal(label).into_iter().collect()),
+            })
+            .collect();
         arms.push(helper_grant(
             &name,
             grant,
-            (&columns, Vec::new()),
+            (&columns, read_labels),
             None,
             db,
             registry,
         )?);
         rows.push(PairArm {
             grant,
-            columns: None,
+            columns: keys.clone(),
         });
     }
     let mut called_pairs = Vec::with_capacity(calls.len());
@@ -3616,22 +3714,45 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
                 called: registry.resolved_target_name(&helper.target_name()),
             });
         }
-        let Some(returned) = call
-            .returned()
-            .iter()
-            .map(|returned| match returned {
-                Returned::Read(position) => Some(*position),
-                Returned::Labels(_) => None,
-            })
-            .collect::<Option<Vec<_>>>()
+        let Some((columns, read)) =
+            pair_at(call.returned(), keys.as_deref(), selected, (capped, &name))?
         else {
-            return Err(HelperRefusal::CapByLabels {
-                capped: capped.clone(),
-                cap: name,
-            });
+            continue;
         };
-        let (pairs, called_rows) =
-            helper_pairs(capped, helper, call.arguments(), call.set(), db, registry)?;
+        // The called helper's own columns of labels, each read at the label read off it.
+        let mut called_labels: Vec<(usize, Value)> = Vec::with_capacity(read.len());
+        let mut read_twice = false;
+        for (position, label) in read {
+            match called_labels.iter().find(|(held, _)| *held == position) {
+                Some((_, held)) => read_twice |= held != label,
+                None => called_labels.push((position, label.clone())),
+            }
+        }
+        if read_twice {
+            continue;
+        }
+        called_labels.sort_unstable_by_key(|(position, _)| *position);
+        let called_keys = labels.map(|_| pair_columns(helper, call.set(), &called_labels, db));
+        let returned = match &called_keys {
+            None => columns,
+            Some(called_keys) => columns
+                .iter()
+                .map(|position| called_keys.iter().position(|key| key == position))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| cap_by_labels(capped, &name))?,
+        };
+        let (pairs, called_rows) = helper_pairs(
+            capped,
+            helper,
+            call.arguments(),
+            call.set(),
+            labels.map(|_| called_labels.as_slice()),
+            db,
+            registry,
+        )?;
+        if pairs.returns_none() {
+            continue;
+        }
         rows.extend(called_rows.into_iter().filter_map(|row| {
             let columns = returned.iter().map(|position| row.column(*position));
             columns.collect::<Option<Vec<_>>>().map(|columns| PairArm {
@@ -3659,12 +3780,81 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
         HelperPairs {
             function: name,
             arguments: arguments.iter().map(ToString::to_string).collect(),
+            labels: selected
+                .iter()
+                .map(|(_, label)| label.to_string())
+                .collect(),
             arms,
             walks,
             called: called_pairs,
         },
         rows,
     ))
+}
+
+/// The positions of the columns `function` returns that no arm of `set`, its rows, returns
+/// labels in and `labels` reads no label in, the columns of its pairs where it is read at
+/// `labels`.
+fn pair_columns<DB: DatabaseLike>(
+    function: &DB::Function,
+    set: &HelperSet<'_, DB>,
+    labels: &[(usize, Value)],
+    db: &DB,
+) -> Vec<usize> {
+    let width = function.returned_columns(db).count().max(1);
+    label_columns(set, width, db)
+        .iter()
+        .enumerate()
+        .filter(|(position, labelled)| {
+            !**labelled && !labels.iter().any(|(read, _)| read == position)
+        })
+        .map(|(position, _)| position)
+        .collect()
+}
+
+/// The columns an arm returns a pair in, in order, beside each column it reads at a label
+/// and that label.
+type PairAt<'l, S> = (Vec<S>, Vec<(S, &'l Value)>);
+
+/// What an arm returning `returned` returns at `labels`: its columns at `keys`, every one
+/// where there are none, in order, beside each column it reads where `labels` reads a
+/// label and that label, `None` where it lists labels without the one `labels` reads.
+/// Labels in a column of `keys`, which no row holds, are refused as returned by `cap`
+/// where it caps `capped`.
+///
+/// A column of labels `labels` does not read holds any of them.
+fn pair_at<'l, S: Copy>(
+    returned: &[Returned<S>],
+    keys: Option<&[usize]>,
+    labels: &'l [(usize, Value)],
+    (capped, cap): (&Capped, &str),
+) -> Result<Option<PairAt<'l, S>>, HelperRefusal> {
+    let mut columns = Vec::with_capacity(returned.len());
+    let mut read = Vec::new();
+    for (position, returned) in returned.iter().enumerate() {
+        let key = keys.is_none_or(|keys| keys.contains(&position));
+        let label = labels
+            .iter()
+            .find(|(at, _)| *at == position)
+            .map(|(_, label)| label);
+        match (returned, label) {
+            (Returned::Read(column), Some(label)) => read.push((*column, label)),
+            (Returned::Read(column), None) if key => columns.push(*column),
+            (Returned::Labels(listed), Some(label)) if !listed.contains(label) => return Ok(None),
+            (Returned::Labels(_), None) if key => return Err(cap_by_labels(capped, cap)),
+            (Returned::Read(_) | Returned::Labels(_), _) => {}
+        }
+    }
+    Ok(Some((columns, read)))
+}
+
+/// The refusal of `cap` capping `capped` while returning labels beside the values its rows
+/// hold.
+fn cap_by_labels(capped: &Capped, cap: &str) -> HelperRefusal {
+    HelperRefusal::CapByLabels {
+        capped: capped.clone(),
+        cap: cap.to_string(),
+    }
 }
 
 /// The declared value, one value or the caller, whose presence in the request decides a

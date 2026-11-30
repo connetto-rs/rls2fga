@@ -1,5 +1,5 @@
-//! A declared `TABLE` helper returning a key beside an enum label, read as the keys it pairs
-//! with each label.
+//! A declared `TABLE` helper returning a key, or a pair of keys, beside an enum label, read
+//! as the keys or pairs it returns with each label.
 
 use rls2fga::classifier::function_registry::FunctionRegistry;
 use rls2fga::classifier::patterns::{
@@ -289,31 +289,160 @@ fn label_operands_are_columns_of_an_enum_or_literals() {
     }
 }
 
-/// A helper returning two columns of keys beside labels names no one key.
+pub(crate) const NAMESPACED: &str = "
+CREATE ROLE authz_owner NOLOGIN BYPASSRLS;
+CREATE SCHEMA authz;
+GRANT USAGE ON SCHEMA authz TO authz_owner;
+CREATE TYPE authz.role AS ENUM ('reader', 'writer', 'admin');
+CREATE TABLE resources (
+  namespace_id TEXT NOT NULL, id TEXT NOT NULL,
+  writers_can_share BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY (namespace_id, id));
+CREATE TABLE grants (
+  namespace_id TEXT NOT NULL, resource_id TEXT NOT NULL, principal_id TEXT NOT NULL,
+  role authz.role NOT NULL, PRIMARY KEY (namespace_id, resource_id, principal_id),
+  FOREIGN KEY (namespace_id, resource_id) REFERENCES resources (namespace_id, id));
+GRANT SELECT ON resources, grants TO authz_owner;
+CREATE FUNCTION authz.resources_with(min_role authz.role)
+RETURNS TABLE (namespace_id TEXT, id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT g.namespace_id, g.resource_id FROM public.grants g
+  WHERE g.principal_id = current_setting('app.user_id', true) AND g.role >= min_role
+$$;
+CREATE FUNCTION authz.sharable_grants()
+RETURNS TABLE (namespace_id TEXT, id TEXT, role authz.role)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT resource.namespace_id, resource.id, allowed.role
+  FROM authz.resources_with('admin') resource
+  CROSS JOIN unnest(enum_range(NULL::authz.role)) allowed(role)
+  UNION
+  SELECT resource.namespace_id, resource.id, allowed.role FROM public.resources resource
+  CROSS JOIN (VALUES ('reader'::authz.role), ('writer'::authz.role)) allowed(role)
+  WHERE resource.writers_can_share
+    AND (resource.namespace_id, resource.id) IN (SELECT * FROM authz.resources_with('writer'))
+$$;
+ALTER FUNCTION authz.resources_with(authz.role) OWNER TO authz_owner;
+ALTER FUNCTION authz.sharable_grants() OWNER TO authz_owner;
+ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
+CREATE POLICY grants_select ON grants FOR SELECT
+  USING ((namespace_id, resource_id) IN (SELECT * FROM authz.resources_with('reader')));
+CREATE POLICY grants_delete ON grants FOR DELETE
+  USING ((namespace_id, resource_id, role) IN (SELECT * FROM authz.sharable_grants()));
+";
+
+const NAMESPACED_CALLED_ARM: &str = "SELECT resource.namespace_id, resource.id, allowed.role
+  FROM authz.resources_with('admin') resource
+  CROSS JOIN unnest(enum_range(NULL::authz.role)) allowed(role)
+  UNION
+  ";
+
+const NAMESPACED_USING: &str =
+    "(namespace_id, resource_id, role) IN (SELECT * FROM authz.sharable_grants())";
+
+/// A helper returning a resource's namespace and id beside a label reads as one test of
+/// the role per label beside the pairs of both columns the helper returns with that label,
+/// and a label no arm returns holds no pair.
 #[test]
-fn labelled_rows_with_two_columns_of_keys_are_refused() {
-    let schema = SHARES.replace(
-        "ALTER TABLE grants ENABLE",
-        "CREATE FUNCTION authz.grant_triples()
-         RETURNS TABLE (resource_id TEXT, principal_id TEXT, role authz.role)
-         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
-           SELECT g.resource_id, g.principal_id, allowed.role FROM public.grants g
-           CROSS JOIN (VALUES ('reader'::authz.role)) allowed(role)
-           WHERE g.principal_id = current_setting('app.user_id', true)
-         $$;
-         ALTER FUNCTION authz.grant_triples() OWNER TO authz_owner;
-         CREATE POLICY grants_triples ON grants FOR UPDATE
-           USING ((resource_id, principal_id, role) IN (SELECT * FROM authz.grant_triples()));
-         ALTER TABLE grants ENABLE",
-    );
-    let refused = refusal_of(
-        &schema,
-        &[SHARE_HELPERS, &["authz.grant_triples"]].concat(),
-        "grants_triples",
-    );
+fn labelled_pairs_read_each_label_beside_the_pairs_it_returns_with_it() {
+    let without_admin = NAMESPACED.replace(NAMESPACED_CALLED_ARM, "");
+    for (schema, labels) in [
+        (
+            NAMESPACED.to_string(),
+            &["'reader'", "'writer'", "'admin'"][..],
+        ),
+        (without_admin, &["'reader'", "'writer'"][..]),
+    ] {
+        let [delete] = <[ClassifiedExpr; 1]>::try_from(using_of(&schema, &["grants_delete"]))
+            .expect("one policy");
+        assert_eq!(
+            delete.confidence,
+            ConfidenceLevel::A,
+            "{:?}",
+            delete.pattern
+        );
+        let PatternClass::P8Composite(Composite {
+            op: BoolOp::Or,
+            parts,
+        }) = &delete.pattern
+        else {
+            panic!("one part per label, got {:?}", delete.pattern);
+        };
+        let read: Vec<(String, Vec<String>, Vec<String>)> = parts
+            .iter()
+            .map(|part| match &part.pattern {
+                PatternClass::P8Composite(Composite {
+                    op: BoolOp::And,
+                    parts,
+                }) => match parts.as_slice() {
+                    [ClassifiedExpr {
+                        pattern: PatternClass::P9AttributeCondition(tested),
+                        ..
+                    }, ClassifiedExpr {
+                        pattern: PatternClass::P30RowInHelperPairs(row),
+                        ..
+                    }] => (
+                        tested.value_description.clone(),
+                        row.pairs.labels.clone(),
+                        row.columns
+                            .iter()
+                            .map(|(_, column)| column.as_str().to_string())
+                            .collect(),
+                    ),
+                    other => panic!("a label test beside the pairs, got {other:?}"),
+                },
+                other => panic!("a label test beside the pairs, got {other:?}"),
+            })
+            .collect();
+        let expected: Vec<(String, Vec<String>, Vec<String>)> = labels
+            .iter()
+            .map(|label| {
+                (
+                    (*label).to_string(),
+                    vec![(*label).to_string()],
+                    vec!["namespace_id".to_string(), "resource_id".to_string()],
+                )
+            })
+            .collect();
+        assert_eq!(read, expected);
+    }
+}
+
+/// A literal label reads the pairs the helper returns with it alone, and none where no arm
+/// returns it, the report naming the label.
+#[test]
+fn a_literal_label_reads_the_pairs_returned_with_it() {
+    let reading = |label: &str| {
+        NAMESPACED.replace(
+            NAMESPACED_USING,
+            &format!(
+                "(namespace_id, resource_id, '{label}'::authz.role) IN \
+                 (SELECT * FROM authz.sharable_grants())"
+            ),
+        )
+    };
+    let reader = reading("reader");
+    let [read] =
+        <[ClassifiedExpr; 1]>::try_from(using_of(&reader, &["grants_delete"])).expect("one policy");
+    let PatternClass::P30RowInHelperPairs(row) = &read.pattern else {
+        panic!("the pairs at 'reader', got {:?}", read.pattern);
+    };
+    assert_eq!(row.pairs.labels, ["'reader'"]);
+    let report = translator()
+        .translate(&db_of(&reader))
+        .expect("the schema plans")
+        .outputs()
+        .expect("the schema translates")
+        .report();
     assert!(
-        refused.contains("returns 2 columns no arm returns labels in"),
-        "{refused}"
+        report.contains("(namespace_id, resource_id) in authz.sharable_grants() at 'reader'"),
+        "{report}"
+    );
+    let never = reading("admin").replace(NAMESPACED_CALLED_ARM, "");
+    let [admin] =
+        <[ClassifiedExpr; 1]>::try_from(using_of(&never, &["grants_delete"])).expect("one policy");
+    assert!(
+        matches!(&admin.pattern, PatternClass::P10ConstantBool(constant) if !constant.value),
+        "{:?}",
+        admin.pattern
     );
 }
 
