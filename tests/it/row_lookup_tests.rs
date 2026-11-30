@@ -13,7 +13,8 @@ use rls2fga::types::{ColumnName, ConfidenceLevel};
 use sqlparser::ast::DataType;
 
 use crate::support::catalog::CatalogCase;
-use crate::support::deployment::{db, typed_caller, typed_scalar, ROLES};
+use crate::support::objects_insert_check;
+use crate::support::deployment::{typed_caller, typed_scalar, ROLES};
 
 const USER_ARM: &str = "(SELECT authz.caller_id()) IS NOT NULL \
     AND (n.user_namespace_id, n.user_id) = \
@@ -105,12 +106,7 @@ fn translator(settings: Vec<SessionSetting>) -> Translator {
 }
 
 fn classified_for(sql: &str, settings: Vec<SessionSetting>) -> ClassifiedExpr {
-    translator(settings)
-        .classify(&db(sql))
-        .into_iter()
-        .find(|policy| policy.table_name() == "objects")
-        .and_then(|policy| policy.with_check_classification().cloned())
-        .expect("the insert check classifies")
+    objects_insert_check(&translator(settings), sql)
 }
 
 fn refusal(classified: &ClassifiedExpr) -> &str {

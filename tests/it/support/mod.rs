@@ -21,9 +21,10 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use rls2fga::classifier::function_registry::FunctionRegistry;
-use rls2fga::classifier::patterns::ClassifiedPolicy;
+use rls2fga::classifier::patterns::{ClassifiedExpr, ClassifiedPolicy};
 use rls2fga::classifier::policy_classifier;
 use rls2fga::parser::sql_parser::{Deployment, ParserDB};
+use rls2fga::translator::Translator;
 use rls2fga::types::{ColumnKind, RowCell, RowList, RowValues};
 
 /// The accessor registry the classification tests declare.
@@ -234,6 +235,16 @@ pub(crate) fn classify_sql(
     registry_json: Option<&str>,
 ) -> (Vec<ClassifiedPolicy>, ParserDB, FunctionRegistry) {
     classify_with(sql, registry_json, &deployment::caller_deployment())
+}
+
+/// The insert check `translator` classifies on `objects` in `sql`.
+pub(crate) fn objects_insert_check(translator: &Translator, sql: &str) -> ClassifiedExpr {
+    translator
+        .classify(&deployment::db(sql))
+        .into_iter()
+        .find(|policy| policy.table_name() == "objects")
+        .and_then(|policy| policy.with_check_classification().cloned())
+        .expect("the insert check classifies")
 }
 
 /// Classify SQL with the accessor metadata and the deployment it is read for, the schema

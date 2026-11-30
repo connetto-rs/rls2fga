@@ -7,7 +7,7 @@ use rls2fga::classifier::patterns::{PatternClass, UnclassifiedExpr};
 use rls2fga::generator::tuple_generator::{format_tuples, TupleQuery};
 use rls2fga::generator::well_known::{NOBODY_TYPE, USER_TYPE};
 use rls2fga::parser::sql_parser::ParserDB;
-use rls2fga::translator::{Outputs, Translator};
+use rls2fga::translator::{Translation, Translator};
 use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::RelationName;
 use rls2fga::types::TranslationNote;
@@ -138,18 +138,28 @@ pub(crate) fn relation_definition(dsl: &str, type_name: &str, relation: &str) ->
         .map(|(_, body)| body.to_string())
 }
 
-/// The answer `outputs` gives `statement` on `type_name`, as a consumer reads it.
+/// The answer `translation` gives `statement` on `type_name`, as a consumer reads it, or
+/// `None` where the model never answers it.
 pub(crate) fn action_answer<'a>(
-    outputs: &'a Outputs,
+    translation: &'a Translation,
     type_name: &str,
     statement: ActionStatement,
 ) -> Option<&'a ActionAnswer> {
-    outputs
-        .translation()
+    translation
         .action_relations()
         .iter()
         .find(|entry| entry.type_name.as_str() == type_name && entry.statement == statement)
         .map(|entry| &entry.answer)
+}
+
+/// The answer `translation` gives `statement` on `type_name`, failing where it gives none.
+pub(crate) fn expect_action_answer<'a>(
+    translation: &'a Translation,
+    type_name: &str,
+    statement: ActionStatement,
+) -> &'a ActionAnswer {
+    action_answer(translation, type_name, statement)
+        .unwrap_or_else(|| panic!("{type_name} answers {statement:?}"))
 }
 
 /// The tupleset a `docs#can_delete` walks and the relation it reads, which `docs` must define.

@@ -291,20 +291,7 @@ fn a_read_cycle_through_a_restrictive_policy_denies_both() {
 /// so a clause whose literal's stored value is unknown here still carries one.
 #[test]
 fn a_read_cycle_through_a_clause_whose_literal_cannot_be_read_denies_both() {
-    // Live catalog creation rejects this input because `PostgreSQL` has no `uuid = name` operator for `current_user`.
-    let db = db_of(
-        r"
-CREATE TABLE a(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER, expires TIMESTAMPTZ);
-CREATE TABLE b(id INTEGER PRIMARY KEY, owner_id TEXT, nx INTEGER REFERENCES a(id));
-ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (nx) REFERENCES b(id);
-ALTER TABLE a ENABLE ROW LEVEL SECURITY;
-ALTER TABLE b ENABLE ROW LEVEL SECURITY;
-CREATE POLICY pa ON a FOR SELECT USING (expires > '2026-01-01 09:00'
-  AND EXISTS (SELECT 1 FROM b WHERE b.id = a.nx AND b.owner_id = current_user));
-CREATE POLICY pb ON b FOR SELECT USING (owner_id = current_user
-  OR EXISTS (SELECT 1 FROM a WHERE a.id = b.nx AND a.owner_id = current_user));
-",
-    );
+    let db = db_of(unknown_timestamp_cycle_schema());
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -1260,31 +1247,6 @@ ALTER TABLE m ENABLE ROW LEVEL SECURITY;
 CREATE POLICY pm ON m FOR SELECT USING (EXISTS (SELECT 1 FROM m m2 WHERE m2.user_id = current_setting('app.user_id', true)));
 CREATE POLICY pd ON docs FOR SELECT USING (EXISTS (SELECT 1 FROM m WHERE m.user_id = current_setting('app.user_id', true)));
 "
-}
-
-#[test]
-fn a_read_cycle_through_an_unknown_timestamp_with_text_owners_denies_both() {
-    let db = db_of(unknown_timestamp_cycle_schema());
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
-        .expect("translation should plan")
-        .outputs_accepting_gaps();
-    let dsl = outputs.model();
-    for table in ["a", "b"] {
-        assert_eq!(
-            relation_definition(&dsl, table, "can_select").as_deref(),
-            Some("no_access"),
-            "every read of '{table}' raises infinite recursion:\n{dsl}"
-        );
-        assert!(
-            outputs.notes().iter().any(|note| {
-                note.subject() == format!("public.{table}")
-                    && note.message().contains("infinite recursion")
-            }),
-            "no note walks the loop for '{table}', got {:#?}",
-            outputs.notes()
-        );
-    }
 }
 
 fn unknown_timestamp_cycle_schema() -> &'static str {

@@ -164,7 +164,7 @@ fn constant_fixtures_answer_their_reads_locally() {
         let (classified, db, registry) = support::try_load_fixture_classified(fixture);
         let outputs = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
         assert_eq!(
-            support::footgun::action_answer(&outputs, "docs", ActionStatement::Select),
+            support::footgun::action_answer(outputs.translation(), "docs", ActionStatement::Select),
             Some(&expected),
             "{fixture}"
         );
@@ -204,7 +204,7 @@ fn pg_has_role_is_the_constant_the_memberships_decide() {
     );
     let model = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
     assert_eq!(
-        support::footgun::action_answer(&model, "docs", ActionStatement::Select),
+        support::footgun::action_answer(model.translation(), "docs", ActionStatement::Select),
         Some(&ActionAnswer::Unrestricted),
         "the membership admits every row"
     );

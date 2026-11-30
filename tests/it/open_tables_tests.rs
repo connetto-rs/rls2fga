@@ -111,23 +111,10 @@ fn translate(db: &ParserDB) -> Translation {
     translator().translate(db).expect("translation should plan")
 }
 
-/// The answer a type gives one statement, `None` where the model never answers it.
-fn answer<'a>(
-    planned: &'a Translation,
-    type_name: &str,
-    statement: ActionStatement,
-) -> Option<&'a ActionAnswer> {
-    planned
-        .action_relations()
-        .iter()
-        .find(|entry| entry.type_name.as_str() == type_name && entry.statement == statement)
-        .map(|entry| &entry.answer)
-}
-
 /// Whether every statement on the type is the local grant.
 fn unrestricted_everywhere(planned: &Translation, type_name: &str) -> bool {
     EVERY_STATEMENT.iter().all(|statement| {
-        answer(planned, type_name, *statement) == Some(&ActionAnswer::Unrestricted)
+        support::footgun::action_answer(planned, type_name, *statement) == Some(&ActionAnswer::Unrestricted)
     })
 }
 
@@ -135,7 +122,7 @@ fn unrestricted_everywhere(planned: &Translation, type_name: &str) -> bool {
 fn judged_everywhere(planned: &Translation, type_name: &str) -> bool {
     EVERY_STATEMENT.iter().all(|statement| {
         matches!(
-            answer(planned, type_name, *statement),
+            support::footgun::action_answer(planned, type_name, *statement),
             Some(ActionAnswer::Judged(judgements)) if !judgements.is_empty()
         )
     })
@@ -173,7 +160,7 @@ fn row_level_security_with_no_policy_denies_every_statement() {
     let planned = translate(&db);
     for statement in EVERY_STATEMENT {
         assert_eq!(
-            answer(&planned, "orders", statement),
+            support::footgun::action_answer(&planned, "orders", statement),
             Some(&ActionAnswer::Denied),
             "row-level security on with no policy refuses {statement:?}, it does not leave it open"
         );
@@ -230,7 +217,7 @@ fn a_table_answered_by_grants_and_refusals_alone_loads_no_facts() {
         } else {
             ActionAnswer::Denied
         };
-        assert_eq!(answer(&planned, "notes", statement), Some(&expected));
+        assert_eq!(support::footgun::action_answer(&planned, "notes", statement), Some(&expected));
     }
     let outputs = outputs(&db);
     for needle in [r#"FROM "public"."notes""#, "'request_gate:notes'"] {

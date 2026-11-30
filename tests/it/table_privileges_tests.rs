@@ -17,7 +17,7 @@ use rls2fga::types::{
 use sqlparser::ast::DataType;
 
 use crate::support::catalog::CatalogCase;
-use crate::support::footgun::relation_definition;
+use crate::support::footgun::{expect_action_answer, relation_definition};
 
 /// The login role and a neutral table owner no deployment acts as.
 const PREAMBLE: &str = "
@@ -439,31 +439,15 @@ pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
     cases
 }
 
-/// The answer a type gives one statement, as the consumer reads it.
-fn answer<'a>(
-    planned: &'a Translation,
-    type_name: &str,
-    statement: ActionStatement,
-) -> &'a ActionAnswer {
-    planned
-        .action_relations()
-        .iter()
-        .find(|entry| entry.type_name.as_str() == type_name && entry.statement == statement)
-        .map_or_else(
-            || panic!("{type_name} answers {statement:?}"),
-            |entry| &entry.answer,
-        )
-}
-
 /// Whether the model refuses the statement for every row.
 fn denies(planned: &Translation, type_name: &str, statement: ActionStatement) -> bool {
-    answer(planned, type_name, statement) == &ActionAnswer::Denied
+    expect_action_answer(planned, type_name, statement) == &ActionAnswer::Denied
 }
 
 /// Whether a local grant or a satisfiable relation admits the statement.
 fn admits(planned: &Translation, type_name: &str, statement: ActionStatement) -> bool {
     matches!(
-        answer(planned, type_name, statement),
+        expect_action_answer(planned, type_name, statement),
         ActionAnswer::Unrestricted | ActionAnswer::Judged(_)
     )
 }
@@ -480,7 +464,7 @@ fn by_column<'a>(
     type_name: &str,
     statement: ActionStatement,
 ) -> &'a ColumnAnswer {
-    match answer(planned, type_name, statement) {
+    match expect_action_answer(planned, type_name, statement) {
         ActionAnswer::ByColumn(columns) => columns,
         other => panic!("{type_name} answers {statement:?} without columns: {other:?}"),
     }
@@ -641,7 +625,7 @@ fn public_all_privileges_and_a_revoke_gate_their_commands_per_acting_role() {
 fn a_command_no_acting_role_holds_is_denied() {
     let planned = translate(&public_select_case());
     assert_eq!(
-        answer(&planned, "docs", ActionStatement::Select),
+        expect_action_answer(&planned, "docs", ActionStatement::Select),
         &ActionAnswer::Unrestricted,
         "the one acting role reads every row through PUBLIC"
     );
@@ -706,7 +690,7 @@ fn acting_privileges_tell_a_missing_privilege_from_a_policy_refusal() {
 fn a_column_grant_answers_the_command_per_column() {
     let planned = translate(&column_write_case());
     assert_eq!(
-        answer(&planned, "docs", ActionStatement::Select),
+        expect_action_answer(&planned, "docs", ActionStatement::Select),
         &ActionAnswer::Unrestricted,
         "SELECT is held on the table, so no column is asked"
     );
@@ -718,7 +702,7 @@ fn a_column_grant_answers_the_command_per_column() {
         [column_relations(ColumnCommand::Update, "update", &["body"])]
     );
     assert_eq!(
-        answer(&planned, "docs", ActionStatement::SelectForUpdate),
+        expect_action_answer(&planned, "docs", ActionStatement::SelectForUpdate),
         &ActionAnswer::Unrestricted,
         "UPDATE on one column is enough for a locking read"
     );
@@ -837,7 +821,7 @@ fn a_named_owner_holds_its_privileges_where_the_rules_bind_it() {
     for force in OWNER_FORCE {
         let planned = translate(&named_owner_case(force));
         assert_eq!(
-            answer(&planned, "docs", ActionStatement::Select),
+            expect_action_answer(&planned, "docs", ActionStatement::Select),
             &ActionAnswer::Unrestricted,
             "the owner through its owner entry and the reader through its grant read every \
              row, {force}"
@@ -1003,7 +987,7 @@ GRANT UPDATE ON docs TO ghost, authenticated;
 fn a_holder_reaching_every_acting_role_opens_every_branch() {
     let planned = translate(&inherited_members_case());
     assert_eq!(
-        answer(&planned, "docs", ActionStatement::Select),
+        expect_action_answer(&planned, "docs", ActionStatement::Select),
         &ActionAnswer::Unrestricted,
         "the holder reaches every acting role"
     );
@@ -1018,7 +1002,7 @@ fn a_holder_reaching_every_acting_role_opens_every_branch() {
 fn a_holder_reaching_no_acting_role_denies_the_command() {
     let planned = translate(&unrelated_member_case());
     assert_eq!(
-        answer(&planned, "docs", ActionStatement::Select),
+        expect_action_answer(&planned, "docs", ActionStatement::Select),
         &ActionAnswer::Unrestricted,
         "members reaches both acting roles"
     );

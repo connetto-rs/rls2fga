@@ -385,13 +385,18 @@ fn membership_readable_by_public_keeps_the_grant_unscoped() {
 /// `user_id` is NULL, and both filter the row out. So all three must translate alike.
 #[test]
 fn the_caller_inside_a_membership_subquery_translates_like_the_exists_spelling() {
+    assert_translates_like_the_exists_spelling(&CALLER_IN_CLAUSES);
+}
+
+/// Asserts every clause yields the model and tuples of [`MEMBERSHIP_EXISTS`].
+fn assert_translates_like_the_exists_spelling(clauses: &[&str]) {
     let (expected_dsl, expected_tuples) = membership_translation(MEMBERSHIP_EXISTS);
     assert!(
         !expected_dsl.contains("can_select: no_access"),
         "guard precondition: the EXISTS spelling must translate:\n{expected_dsl}"
     );
 
-    for clause in CALLER_IN_CLAUSES {
+    for clause in clauses {
         let (dsl, tuples) = membership_translation(clause);
         assert_eq!(
             dsl, expected_dsl,
@@ -534,23 +539,7 @@ fn a_correlated_membership_check_does_not_become_a_holder() {
 /// the tuples have to match byte for byte, or the fix has narrowed the shape.
 #[test]
 fn the_object_key_in_subquery_translates_like_the_exists_spelling() {
-    let (expected_dsl, expected_tuples) = membership_translation(MEMBERSHIP_EXISTS);
-    assert!(
-        !expected_dsl.contains("can_select: no_access"),
-        "guard precondition: the EXISTS spelling must translate:\n{expected_dsl}"
-    );
-
-    for clause in OBJECT_IN_CLAUSES {
-        let (dsl, tuples) = membership_translation(clause);
-        assert_eq!(
-            dsl, expected_dsl,
-            "`{clause}` must yield the same model as the EXISTS spelling"
-        );
-        assert_eq!(
-            tuples, expected_tuples,
-            "`{clause}` must yield the same tuples as the EXISTS spelling"
-        );
-    }
+    assert_translates_like_the_exists_spelling(&OBJECT_IN_CLAUSES);
 }
 
 /// A residual predicate is what tells the operator the relation is wider than the policy,

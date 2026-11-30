@@ -1,5 +1,5 @@
 use core::fmt::Write as _;
-use rls2fga::classifier::patterns::{MembershipExclusion, PatternClass};
+use rls2fga::classifier::patterns::{ClassifiedExpr, MembershipExclusion, PatternClass};
 use rls2fga::parser::sql_parser::parse_schema;
 use rls2fga::translator::{Translation, TranslatorBuilder};
 use rls2fga::types::{records_from_row, ConfidenceLevel, Record, TableId};
@@ -38,6 +38,51 @@ fn translate(sql: &str) -> Translation {
     translator()
         .translate(&support::deployment::db(sql))
         .expect("translation plans")
+}
+
+/// The classification of the restrictive `docs_blocks` clause in `sql`.
+fn blocks_classification(sql: &str) -> ClassifiedExpr {
+    translator()
+        .classify(&parse_schema(sql).expect("schema parses"))
+        .iter()
+        .find(|policy| policy.name() == "docs_blocks")
+        .and_then(|policy| policy.using_classification())
+        .cloned()
+        .expect("the restrictive clause classifies")
+}
+
+/// Asserts the restrictive `docs_blocks` clause in `sql` is refused.
+fn assert_blocks_refused(sql: &str) {
+    let blocks = blocks_classification(sql);
+    assert_eq!(
+        blocks.confidence,
+        ConfidenceLevel::D,
+        "{:?}",
+        blocks.pattern
+    );
+}
+
+/// Whether the translated model denies every read of `docs`.
+fn docs_select_denied(translated: Translation) -> bool {
+    support::footgun::relation_denies(
+        &translated.outputs_accepting_gaps().model(),
+        "docs",
+        "can_select",
+    )
+}
+
+/// Asserts `sql` translates with a refused expression and a denied read of `docs`.
+fn assert_refused_and_denied(sql: &str) {
+    let translated = translate(sql);
+    assert!(
+        translated.notes().iter().any(|note| matches!(
+            note,
+            rls2fga::types::TranslationNote::ExpressionRefused { .. }
+        )),
+        "{:?}",
+        translated.notes()
+    );
+    assert!(docs_select_denied(translated));
 }
 
 fn records(translation: &Translation, table: &str, doc: &str, user: &str) -> Vec<Record> {
@@ -95,21 +140,10 @@ fn the_report_names_the_blocklist_table() {
 #[test]
 fn a_restrictive_blocklist_wrapped_in_a_function_matches_the_inline_clause() {
     let (inline_sql, wrapped_sql) = wrapped_exclusion_schemas();
-    let translator = translator();
-    let inline = translator.classify(&parse_schema(&inline_sql).expect("schema parses"));
-    let wrapped = translator.classify(&parse_schema(&wrapped_sql).expect("schema parses"));
-    let inline_blocks = inline
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("inline restrictive clause classifies");
-    let wrapped_blocks = wrapped
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("function-wrapped restrictive clause classifies");
+    let inline_blocks = blocks_classification(&inline_sql);
+    let wrapped_blocks = blocks_classification(&wrapped_sql);
     assert_eq!(wrapped_blocks.confidence, inline_blocks.confidence);
-    let translated = translator
+    let translated = translator()
         .translate(&support::deployment::db(&wrapped_sql))
         .expect("translation plans");
     assert!(
@@ -132,19 +166,8 @@ fn a_restrictive_blocklist_wrapped_in_a_function_matches_the_inline_clause() {
 #[test]
 fn a_restrictive_blocklist_behind_a_chain_of_functions_matches_the_inline_clause() {
     let (inline_sql, chained_sql) = chained_exclusion_schemas();
-    let translator = translator();
-    let inline = translator.classify(&parse_schema(&inline_sql).expect("schema parses"));
-    let chained = translator.classify(&parse_schema(&chained_sql).expect("schema parses"));
-    let inline_blocks = inline
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("inline restrictive clause classifies");
-    let chained_blocks = chained
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("function-chained restrictive clause classifies");
+    let inline_blocks = blocks_classification(&inline_sql);
+    let chained_blocks = blocks_classification(&chained_sql);
     assert_eq!(chained_blocks.confidence, inline_blocks.confidence);
     assert!(
         matches!(
@@ -154,7 +177,7 @@ fn a_restrictive_blocklist_behind_a_chain_of_functions_matches_the_inline_clause
         "{:?}",
         chained_blocks.pattern
     );
-    let translated = translator
+    let translated = translator()
         .translate(&support::deployment::db(&chained_sql))
         .expect("translation plans");
     assert!(
@@ -170,19 +193,8 @@ fn a_restrictive_blocklist_behind_a_chain_of_functions_matches_the_inline_clause
 #[test]
 fn an_and_mixed_function_wrapped_exclusion_keeps_its_base_and_subtract() {
     let (inline_sql, mixed_sql) = mixed_exclusion_schemas();
-    let translator = translator();
-    let inline = translator.classify(&parse_schema(&inline_sql).expect("schema parses"));
-    let mixed = translator.classify(&parse_schema(&mixed_sql).expect("schema parses"));
-    let inline_blocks = inline
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("inline restrictive clause classifies");
-    let mixed_blocks = mixed
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("AND-mixed restrictive clause classifies");
+    let inline_blocks = blocks_classification(&inline_sql);
+    let mixed_blocks = blocks_classification(&mixed_sql);
     assert_eq!(mixed_blocks.confidence, inline_blocks.confidence);
     assert!(
         matches!(
@@ -192,7 +204,7 @@ fn an_and_mixed_function_wrapped_exclusion_keeps_its_base_and_subtract() {
         "{:?}",
         mixed_blocks.pattern
     );
-    let translated = translator
+    let translated = translator()
         .translate(&support::deployment::db(&mixed_sql))
         .expect("translation plans");
     assert!(
@@ -215,13 +227,7 @@ fn an_and_mixed_function_wrapped_exclusion_keeps_its_base_and_subtract() {
 #[test]
 fn a_restrictive_exclusion_with_two_positive_conjuncts_folds_its_base() {
     let sql = positive_conjuncts_schema();
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
+    let blocks = blocks_classification(&sql);
     assert!(
         matches!(
             &blocks.pattern,
@@ -246,19 +252,8 @@ fn a_restrictive_exclusion_with_two_positive_conjuncts_folds_its_base() {
 #[test]
 fn an_is_true_wrapped_restrictive_exclusion_matches_the_bare_clause() {
     let (bare_sql, is_true_sql) = is_true_schemas();
-    let translator = translator();
-    let bare = translator.classify(&parse_schema(&bare_sql).expect("schema parses"));
-    let is_true = translator.classify(&parse_schema(&is_true_sql).expect("schema parses"));
-    let bare_blocks = bare
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("bare restrictive clause classifies");
-    let is_true_blocks = is_true
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("IS TRUE restrictive clause classifies");
+    let bare_blocks = blocks_classification(&bare_sql);
+    let is_true_blocks = blocks_classification(&is_true_sql);
     assert_eq!(is_true_blocks.confidence, bare_blocks.confidence);
     assert!(
         matches!(
@@ -272,14 +267,7 @@ fn an_is_true_wrapped_restrictive_exclusion_matches_the_bare_clause() {
 
 #[test]
 fn a_security_definer_blocklist_function_reads_as_the_owner() {
-    let sql = definer_schema();
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
+    let blocks = blocks_classification(&definer_schema());
     assert!(
         matches!(
             &blocks.pattern,
@@ -293,32 +281,12 @@ fn a_security_definer_blocklist_function_reads_as_the_owner() {
 
 #[test]
 fn a_restrictive_exclusion_past_the_classifier_depth_bound_refuses() {
-    let sql = deep_right_schema();
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&deep_right_schema());
 }
 
 #[test]
 fn a_restrictive_exclusion_at_exactly_the_left_chain_depth_bound_still_classifies() {
-    let sql = left_bound_schema();
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
+    let blocks = blocks_classification(&left_bound_schema());
     assert!(
         matches!(
             &blocks.pattern,
@@ -331,38 +299,12 @@ fn a_restrictive_exclusion_at_exactly_the_left_chain_depth_bound_still_classifie
 
 #[test]
 fn a_restrictive_exclusion_one_past_the_left_chain_depth_bound_refuses() {
-    let sql = past_left_bound_schema();
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&past_left_bound_schema());
 }
 
 #[test]
 fn a_restrictive_exclusion_past_the_nested_chain_depth_bound_refuses() {
-    let sql = nested_bound_schema();
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&nested_bound_schema());
 }
 
 #[test]
@@ -374,103 +316,32 @@ fn a_restrictive_or_past_the_left_chain_depth_bound_refuses() {
          CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
              USING ({OWNER}{deep_arms} OR NOT {BLOCKED});"
     );
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&sql);
 }
 
 #[test]
 fn a_restrictive_exclusion_past_the_is_true_chain_depth_bound_refuses() {
-    let sql = is_true_bound_schema();
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&is_true_bound_schema());
 }
 
 #[test]
 fn a_restrictive_exclusion_past_the_and_right_chain_depth_bound_refuses() {
-    let sql = and_right_function_bound_schema();
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&and_right_function_bound_schema());
 }
 
 #[test]
 fn a_restrictive_exclusion_past_the_function_chain_depth_bound_refuses() {
-    let sql = function_bound_schema();
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&function_bound_schema());
 }
 
 #[test]
 fn a_restrictive_exclusion_past_the_function_chain_depth_bound_within_budget_refuses() {
-    let sql = function_budget_schema();
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&function_budget_schema());
 }
 
 #[test]
 fn an_is_true_wrapped_conjunct_outside_the_restrictive_top_stays_opaque() {
-    let sql = opaque_conjunct_schema();
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
+    let blocks = blocks_classification(&opaque_conjunct_schema());
     assert!(
         matches!(
             &blocks.pattern,
@@ -527,14 +398,7 @@ fn unsafe_exclusion_shapes_stay_below_the_threshold() {
                 .any(|note| note.severity().diverges_from_database()),
             "{clause}"
         );
-        assert!(
-            support::footgun::relation_denies(
-                &translated.outputs_accepting_gaps().model(),
-                "docs",
-                "can_select"
-            ),
-            "{clause}"
-        );
+        assert!(docs_select_denied(translated), "{clause}");
     }
     for sql in table_cases {
         let translated = translate(&sql);
@@ -545,14 +409,7 @@ fn unsafe_exclusion_shapes_stay_below_the_threshold() {
                 .any(|note| note.severity().diverges_from_database()),
             "{sql}"
         );
-        assert!(
-            support::footgun::relation_denies(
-                &translated.outputs_accepting_gaps().model(),
-                "docs",
-                "can_select"
-            ),
-            "{sql}"
-        );
+        assert!(docs_select_denied(translated), "{sql}");
     }
 }
 
@@ -561,43 +418,18 @@ fn an_inherited_blocklist_guard_resolves_its_public_parent_outside_the_search_pa
     for guarded in [false, true] {
         let sql = inherited_blocklist_schema(guarded);
         let translated = translate(&sql);
-        let model = translated.outputs_accepting_gaps().model();
-        assert_eq!(
-            support::footgun::relation_denies(&model, "docs", "can_select"),
-            guarded,
-            "{model}"
-        );
+        assert_eq!(docs_select_denied(translated), guarded, "{sql}");
     }
 }
 
 #[test]
 fn a_failed_blocklist_witness_denies_its_positive_grant() {
-    let sql = failed_witness_schema();
-    let translated = translate(&sql);
-    assert!(translated.notes().iter().any(|note| matches!(
-        note,
-        rls2fga::types::TranslationNote::ExpressionRefused { .. }
-    )));
-    assert!(support::footgun::relation_denies(
-        &translated.outputs_accepting_gaps().model(),
-        "docs",
-        "can_select"
-    ));
+    assert_refused_and_denied(&failed_witness_schema());
 }
 
 #[test]
 fn unkeyed_equality_clock_blocklist_requires_a_monotone_witness() {
-    let sql = equality_clock_schema();
-    let translated = translate(&sql);
-    assert!(translated.notes().iter().any(|note| matches!(
-        note,
-        rls2fga::types::TranslationNote::ExpressionRefused { .. }
-    )));
-    assert!(support::footgun::relation_denies(
-        &translated.outputs_accepting_gaps().model(),
-        "docs",
-        "can_select"
-    ));
+    assert_refused_and_denied(&equality_clock_schema());
 }
 
 #[test]
@@ -612,11 +444,7 @@ fn cast_caller_blocklist_without_declared_identity_is_refused() {
         "{:?}",
         translated.notes()
     );
-    assert!(support::footgun::relation_denies(
-        &translated.outputs_accepting_gaps().model(),
-        "docs",
-        "can_select"
-    ));
+    assert!(docs_select_denied(translated));
 }
 
 #[test]
@@ -651,11 +479,7 @@ fn stacked_caller_cast_blocklist_is_refused_despite_a_matching_outer_cast() {
         "{:?}",
         translated.notes()
     );
-    assert!(support::footgun::relation_denies(
-        &translated.outputs_accepting_gaps().model(),
-        "docs",
-        "can_select"
-    ));
+    assert!(docs_select_denied(translated));
 }
 
 /// `::integer::text` renders a canonical integer back to the text it was sent as, so
@@ -675,11 +499,7 @@ fn stacked_caller_cast_blocklist_is_accepted_under_a_declared_inner_cast() {
         "{:?}",
         translated.notes()
     );
-    assert!(!support::footgun::relation_denies(
-        &translated.outputs_accepting_gaps().model(),
-        "docs",
-        "can_select"
-    ));
+    assert!(!docs_select_denied(translated));
 }
 
 #[test]

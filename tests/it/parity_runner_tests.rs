@@ -19,8 +19,8 @@ use crate::support;
 use crate::support::deployment::{caller, delimited_set};
 
 use crate::support::footgun::{
-    QUOTED_NESTED_MEMBERSHIP_SCHEMA, TWO_MEMBERSHIP_COLUMNS_SCHEMA, TWO_ROLE_THRESHOLD_REGISTRY,
-    TWO_ROLE_THRESHOLD_SCHEMA,
+    expect_action_answer, QUOTED_NESTED_MEMBERSHIP_SCHEMA, TWO_MEMBERSHIP_COLUMNS_SCHEMA,
+    TWO_ROLE_THRESHOLD_REGISTRY, TWO_ROLE_THRESHOLD_SCHEMA,
 };
 use crate::support::parity::{assert_agrees, ClauseKind, Cluster, ParityCase, Principal, Side};
 use crate::support::EXPIRING_SHARE_SCHEMA;
@@ -1186,30 +1186,14 @@ fn translated(case: &ParityCase) -> Translation {
         .expect("the case translation plans")
 }
 
-/// The answer a type gives one statement, as the consumer reads it.
-fn answer<'a>(
-    planned: &'a Translation,
-    type_name: &str,
-    statement: ActionStatement,
-) -> &'a ActionAnswer {
-    planned
-        .action_relations()
-        .iter()
-        .find(|entry| entry.type_name.as_str() == type_name && entry.statement == statement)
-        .map_or_else(
-            || panic!("{type_name} answers {statement:?}"),
-            |entry| &entry.answer,
-        )
-}
-
 /// Whether the answer is the local grant, which no row or request condition can take away.
 fn unrestricted(planned: &Translation, type_name: &str, statement: ActionStatement) -> bool {
-    answer(planned, type_name, statement) == &ActionAnswer::Unrestricted
+    expect_action_answer(planned, type_name, statement) == &ActionAnswer::Unrestricted
 }
 
 /// Whether the answer stays a relation a request can satisfy.
 fn judged(planned: &Translation, type_name: &str, statement: ActionStatement) -> bool {
-    match answer(planned, type_name, statement) {
+    match expect_action_answer(planned, type_name, statement) {
         ActionAnswer::Judged(_) => true,
         other => panic!("{type_name} answers {statement:?} as {other:?}, not judged"),
     }
@@ -1217,7 +1201,7 @@ fn judged(planned: &Translation, type_name: &str, statement: ActionStatement) ->
 
 /// Whether the model refuses the statement for every row.
 fn denied(planned: &Translation, type_name: &str, statement: ActionStatement) -> bool {
-    answer(planned, type_name, statement) == &ActionAnswer::Denied
+    expect_action_answer(planned, type_name, statement) == &ActionAnswer::Denied
 }
 
 const OWNERSHIP: &str = "

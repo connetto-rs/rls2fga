@@ -13,6 +13,7 @@ use rls2fga::types::{ConfidenceLevel, TranslationNote};
 use sqlparser::ast::DataType;
 
 use crate::support::catalog::CatalogCase;
+use crate::support::objects_insert_check;
 use crate::support::deployment::{db, json_setting, principal, typed_caller, typed_scalar, ROLES};
 
 const RESERVED: &str = "'bc3cf2e2-768c-4af9-bf86-65f23378a212'";
@@ -157,12 +158,7 @@ fn translator(deployment: Deployment) -> Translator {
 }
 
 fn classified_under(deployment: Deployment, sql: &str) -> ClassifiedExpr {
-    translator(deployment)
-        .classify(&db(sql))
-        .into_iter()
-        .find(|policy| policy.table_name() == "objects")
-        .and_then(|policy| policy.with_check_classification().cloned())
-        .expect("the insert check classifies")
+    objects_insert_check(&translator(deployment), sql)
 }
 
 fn installation_lookups() -> [String; 2] {
@@ -606,12 +602,7 @@ fn blocks_translator(deployment: Deployment) -> Translator {
 }
 
 fn classified_blocked_under(deployment: Deployment, sql: &str) -> ClassifiedExpr {
-    blocks_translator(deployment)
-        .classify(&db(sql))
-        .into_iter()
-        .find(|policy| policy.table_name() == "objects")
-        .and_then(|policy| policy.with_check_classification().cloned())
-        .expect("the insert check classifies")
+    objects_insert_check(&blocks_translator(deployment), sql)
 }
 
 fn classified_blocked(sql: &str) -> ClassifiedExpr {

@@ -645,7 +645,7 @@ fn the_creation_role_limits_only_its_policy_members() {
             .expect("the creator-scoped policy plans")
             .outputs_accepting_gaps();
         assert_eq!(
-            action_answer(&outputs, "docs", ActionStatement::Select)
+            action_answer(outputs.translation(), "docs", ActionStatement::Select)
                 == Some(&ActionAnswer::Unrestricted),
             !member
         );
@@ -884,7 +884,7 @@ fn a_role_gate_the_schema_answers_yes_keeps_only_the_to_scope() {
         .expect("translation should plan")
         .outputs_accepting_gaps();
     assert_eq!(
-        action_answer(&outputs, "docs", ActionStatement::Select),
+        action_answer(outputs.translation(), "docs", ActionStatement::Select),
         Some(&ActionAnswer::Unrestricted),
         "the gate is a constant the schema answers, so the TO clause alone decides"
     );

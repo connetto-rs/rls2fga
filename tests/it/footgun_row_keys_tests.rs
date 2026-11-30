@@ -207,49 +207,28 @@ fn not_null_unique_column_identifies_objects_without_a_primary_key() {
 /// table gets no tuple query at all and the operator has a model they cannot populate.
 #[test]
 fn a_primary_key_declared_by_alter_table_identifies_rows() {
-    let schema = primary_key_schema;
-    let (inline_dsl, inline_tuples) = translation(&schema("PRIMARY KEY", ""));
-    assert!(
-        inline_tuples.contains("FROM \"public\".\"docs\""),
-        "guard precondition: the inline spelling must emit an ownership query:\n{inline_tuples}"
-    );
-
-    let (dsl, tuples) = translation(&schema(
-        "NOT NULL",
-        "ALTER TABLE ONLY docs ADD CONSTRAINT docs_pkey PRIMARY KEY (id);\n",
-    ));
-    assert_eq!(
-        dsl, inline_dsl,
-        "a key declared by ALTER TABLE is the same key"
-    );
-    assert_eq!(
-        tuples, inline_tuples,
-        "a key declared by ALTER TABLE still identifies the object"
-    );
+    assert_alter_table_spelling_identifies_rows(PRIMARY_KEY_SPELLINGS);
 }
 
 /// The `id` fallback needs the column to be unique and `NOT NULL` before it will name a
 /// row, and `pg_dump` declares uniqueness the same separate way.
 #[test]
 fn a_unique_constraint_declared_by_alter_table_identifies_rows() {
-    let schema = unique_key_schema;
-    let (inline_dsl, inline_tuples) = translation(&schema("UNIQUE", ""));
+    assert_alter_table_spelling_identifies_rows(UNIQUE_KEY_SPELLINGS);
+}
+
+/// Asserts the `ALTER TABLE` spelling of a key translates like its inline spelling.
+fn assert_alter_table_spelling_identifies_rows([inline, altered]: [(&str, &str); 2]) {
+    let (inline_dsl, inline_tuples) = translation(&keyed_schema("TEXT", inline));
     assert!(
         inline_tuples.contains("FROM \"public\".\"docs\""),
         "guard precondition: the inline spelling must emit an ownership query:\n{inline_tuples}"
     );
-
-    let (dsl, tuples) = translation(&schema(
-        "",
-        "ALTER TABLE ONLY docs ADD CONSTRAINT docs_id_key UNIQUE (id);\n",
-    ));
-    assert_eq!(
-        dsl, inline_dsl,
-        "a unique constraint declared by ALTER TABLE is the same constraint"
-    );
+    let (dsl, tuples) = translation(&keyed_schema("TEXT", altered));
+    assert_eq!(dsl, inline_dsl, "a key declared by ALTER TABLE is the same key");
     assert_eq!(
         tuples, inline_tuples,
-        "a unique NOT NULL id still identifies the object"
+        "a key declared by ALTER TABLE still identifies the object"
     );
 }
 
@@ -630,35 +609,17 @@ pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
         UNIQUE_ROW_KEY.into(),
         translator(ConfidenceLevel::A),
     );
-    for (index, arguments) in [
-        ("PRIMARY KEY", ""),
-        (
-            "NOT NULL",
-            "ALTER TABLE ONLY docs ADD CONSTRAINT docs_pkey PRIMARY KEY (id);\n",
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (index, spelling) in PRIMARY_KEY_SPELLINGS.into_iter().enumerate() {
         add(
             format!("primary_key_schema_{index}"),
-            primary_key_schema(arguments.0, arguments.1),
+            keyed_schema("TEXT", spelling),
             translator(ConfidenceLevel::B),
         );
     }
-    for (index, arguments) in [
-        ("UNIQUE", ""),
-        (
-            "",
-            "ALTER TABLE ONLY docs ADD CONSTRAINT docs_id_key UNIQUE (id);\n",
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (index, spelling) in UNIQUE_KEY_SPELLINGS.into_iter().enumerate() {
         add(
             format!("unique_key_schema_{index}"),
-            unique_key_schema(arguments.0, arguments.1),
+            keyed_schema("TEXT", spelling),
             translator(ConfidenceLevel::B),
         );
     }
@@ -679,21 +640,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app
 
 #[test]
 fn composite_row_key_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        COMPOSITE_ROW_KEY_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
-    assert!(
-        matches!(
-            error,
-            rls2fga::parser::sql_parser::SchemaError::Schema(
-                sql_traits::errors::Error::UnresolvedOperator { .. }
-            )
-        ),
-        "{error:?}"
-    );
+    assert_unresolved_operator(COMPOSITE_ROW_KEY_INVALID);
 }
 
 const NON_UNIQUE_ROW_KEY_INVALID: &str = r"
@@ -710,21 +657,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app
 
 #[test]
 fn non_unique_row_key_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        NON_UNIQUE_ROW_KEY_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
-    assert!(
-        matches!(
-            error,
-            rls2fga::parser::sql_parser::SchemaError::Schema(
-                sql_traits::errors::Error::UnresolvedOperator { .. }
-            )
-        ),
-        "{error:?}"
-    );
+    assert_unresolved_operator(NON_UNIQUE_ROW_KEY_INVALID);
 }
 
 const UNIQUE_ROW_KEY_INVALID: &str = r"
@@ -741,10 +674,14 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app
 
 #[test]
 fn unique_row_key_invalid_is_rejected() {
+    assert_unresolved_operator(UNIQUE_ROW_KEY_INVALID);
+}
+
+/// Asserts `PostgreSQL` rejects `schema` for comparing a `uuid` owner with the caller's text.
+fn assert_unresolved_operator(schema: &str) {
     let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        UNIQUE_ROW_KEY_INVALID
+        "{}{schema}",
+        crate::support::deployment::ROLES
     ))
     .expect_err("invalid policy must be rejected");
     assert!(
@@ -758,98 +695,39 @@ fn unique_row_key_invalid_is_rejected() {
     );
 }
 
-fn primary_key_schema_invalid(key: &str, constraint: &str) -> String {
-    format!(
-            "CREATE TABLE public.users (id UUID PRIMARY KEY);\n\
-             CREATE TABLE public.docs (id UUID {key}, owner_id UUID NOT NULL REFERENCES users(id));\n\
-             {constraint}\
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-             CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));\n"
-        )
-}
+/// The inline and the `pg_dump` spelling of a primary key on `docs.id`.
+const PRIMARY_KEY_SPELLINGS: [(&str, &str); 2] = [
+    ("PRIMARY KEY", ""),
+    (
+        "NOT NULL",
+        "ALTER TABLE ONLY docs ADD CONSTRAINT docs_pkey PRIMARY KEY (id);\n",
+    ),
+];
 
-fn primary_key_schema(key: &str, constraint: &str) -> String {
+/// The inline and the `pg_dump` spelling of a unique `NOT NULL` `docs.id`.
+const UNIQUE_KEY_SPELLINGS: [(&str, &str); 2] = [
+    ("NOT NULL UNIQUE", ""),
+    (
+        "NOT NULL",
+        "ALTER TABLE ONLY docs ADD CONSTRAINT docs_id_key UNIQUE (id);\n",
+    ),
+];
+
+/// A schema keying `docs.id` by `key` and `constraint`, its owners typed `owner_type`.
+fn keyed_schema(owner_type: &str, (key, constraint): (&str, &str)) -> String {
     format!(
-            "CREATE TABLE public.users (id TEXT PRIMARY KEY);\n\
-             CREATE TABLE public.docs (id UUID {key}, owner_id TEXT NOT NULL REFERENCES users(id));\n\
-             {constraint}\
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-             CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));\n"
-        )
+        "CREATE TABLE public.users (id {owner_type} PRIMARY KEY);\n\
+         CREATE TABLE public.docs (id UUID {key}, \
+         owner_id {owner_type} NOT NULL REFERENCES users(id));\n\
+         {constraint}\
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+         CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));\n"
+    )
 }
 
 #[test]
-fn primary_key_schema_rejects_invalid_policy() {
-    for arguments in [
-        ("PRIMARY KEY", ""),
-        (
-            "NOT NULL",
-            "ALTER TABLE ONLY docs ADD CONSTRAINT docs_pkey PRIMARY KEY (id);\n",
-        ),
-    ] {
-        let schema = primary_key_schema_invalid(arguments.0, arguments.1);
-        let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-            "{}{schema}",
-            crate::support::deployment::ROLES
-        ))
-        .expect_err("invalid policy must be rejected");
-        assert!(
-            matches!(
-                error,
-                rls2fga::parser::sql_parser::SchemaError::Schema(
-                    sql_traits::errors::Error::UnresolvedOperator { .. }
-                )
-            ),
-            "{error:?}"
-        );
-    }
-}
-
-fn unique_key_schema_invalid(unique: &str, constraint: &str) -> String {
-    format!(
-            "CREATE TABLE public.users (id UUID PRIMARY KEY);\n\
-             CREATE TABLE public.docs (id UUID NOT NULL {unique}, \
-             owner_id UUID NOT NULL REFERENCES users(id));\n\
-             {constraint}\
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-             CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));\n"
-        )
-}
-
-fn unique_key_schema(unique: &str, constraint: &str) -> String {
-    format!(
-            "CREATE TABLE public.users (id TEXT PRIMARY KEY);\n\
-             CREATE TABLE public.docs (id UUID NOT NULL {unique}, \
-             owner_id TEXT NOT NULL REFERENCES users(id));\n\
-             {constraint}\
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-             CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));\n"
-        )
-}
-
-#[test]
-fn unique_key_schema_rejects_invalid_policy() {
-    for arguments in [
-        ("UNIQUE", ""),
-        (
-            "",
-            "ALTER TABLE ONLY docs ADD CONSTRAINT docs_id_key UNIQUE (id);\n",
-        ),
-    ] {
-        let schema = unique_key_schema_invalid(arguments.0, arguments.1);
-        let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-            "{}{schema}",
-            crate::support::deployment::ROLES
-        ))
-        .expect_err("invalid policy must be rejected");
-        assert!(
-            matches!(
-                error,
-                rls2fga::parser::sql_parser::SchemaError::Schema(
-                    sql_traits::errors::Error::UnresolvedOperator { .. }
-                )
-            ),
-            "{error:?}"
-        );
+fn a_uuid_owner_rejects_the_policy_under_every_key_spelling() {
+    for spelling in PRIMARY_KEY_SPELLINGS.into_iter().chain(UNIQUE_KEY_SPELLINGS) {
+        assert_unresolved_operator(&keyed_schema("UUID", spelling));
     }
 }

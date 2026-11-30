@@ -356,7 +356,7 @@ fn owner_bound_accessor_quote_identity_does_not_block_other_function() {
         .outputs_accepting_gaps();
 
     assert_eq!(
-        action_answer(&model, "docs", ActionStatement::Select),
+        action_answer(model.translation(), "docs", ActionStatement::Select),
         Some(&ActionAnswer::Unrestricted),
         "the other function folds to true, so every acting role reads every row"
     );

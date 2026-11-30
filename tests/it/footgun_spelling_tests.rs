@@ -350,7 +350,7 @@ fn a_cast_role_literal_in_pg_has_role_classifies_as_the_plain_one() {
         ConfidenceLevel::B,
     );
     assert_eq!(
-        action_answer(&plain, "docs", ActionStatement::Select),
+        action_answer(plain.translation(), "docs", ActionStatement::Select),
         Some(&ActionAnswer::Unrestricted),
         "the grant the schema records decides the call, or this proves nothing"
     );
