@@ -1205,8 +1205,12 @@ impl Substitute<'_> {
 
     /// The guarded row's own column `field`, where the parameter stored as `argument`
     /// takes that row whole.
-    fn whole_row_field(&self, argument: &str, field: &Ident) -> Option<Expr> {
+    ///
+    /// A field of any other argument fails the substitution, since the name left as
+    /// written would read the guarded table's column of that name.
+    fn argument_field(&mut self, argument: &str, field: &Ident) -> Option<Expr> {
         let Expr::QualifiedWildcard(relation, _) = self.argument_for(argument)? else {
+            self.failed = Some("reads a field of an argument other than the guarded row");
             return None;
         };
         let mut parts: Vec<Ident> = relation
@@ -1258,13 +1262,13 @@ impl VisitorMut for Substitute<'_> {
                     {
                         Some(argument.clone())
                     } else {
-                        self.whole_row_field(&qualifier, name)
+                        self.argument_field(&qualifier, name)
                     }
                 }
                 [function, argument, name]
                     if stored_ident_name(function) == self.function_terminal =>
                 {
-                    self.whole_row_field(&stored_ident_name(argument), name)
+                    self.argument_field(&stored_ident_name(argument), name)
                 }
                 _ => None,
             },
