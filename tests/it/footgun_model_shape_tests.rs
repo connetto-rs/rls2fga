@@ -616,10 +616,14 @@ fn every_fixture_model_is_internally_consistent() {
     }
 }
 
+/// The number of shards the row security flags of every fixture are split across, so the
+/// variants of the larger fixtures are checked side by side.
+const FLAG_SHARDS: usize = 4;
+
 /// Row security off on one table must not leave a reference to a type nothing declares,
-/// which is how a delegation to an unrestricted parent escaped every other check.
-#[test]
-fn every_fixture_stays_consistent_without_one_row_security_flag() {
+/// which is how a delegation to an unrestricted parent escaped every other check. Checks
+/// the variants dropping every `FLAG_SHARDS`th flag of each fixture from the `shard`th on.
+fn assert_consistent_without_each_flag_in_shard(shard: usize) {
     for fixture in support::fixture_names() {
         let sql = support::read_fixture_sql(&fixture);
         let flags: Vec<usize> = sql
@@ -630,7 +634,13 @@ fn every_fixture_stays_consistent_without_one_row_security_flag() {
                     .contains("ENABLE ROW LEVEL SECURITY")
             })
             .map(|(index, _)| index)
+            .skip(shard)
+            .step_by(FLAG_SHARDS)
             .collect();
+        if flags.is_empty() {
+            continue;
+        }
+        let registry = support::try_load_fixture_classified(&fixture).2;
         for dropped in flags {
             let mut variant = String::with_capacity(sql.len());
             for (_, line) in sql
@@ -647,7 +657,6 @@ fn every_fixture_stays_consistent_without_one_row_security_flag() {
             else {
                 continue;
             };
-            let registry = support::try_load_fixture_classified(&fixture).2;
             let classified = rls2fga::classifier::policy_classifier::classify_policies(
                 &db,
                 &registry,
@@ -657,6 +666,26 @@ fn every_fixture_stays_consistent_without_one_row_security_flag() {
             assert_model_is_internally_consistent(&outputs.json_model());
         }
     }
+}
+
+#[test]
+fn every_fixture_stays_consistent_without_one_row_security_flag_in_shard_0() {
+    assert_consistent_without_each_flag_in_shard(0);
+}
+
+#[test]
+fn every_fixture_stays_consistent_without_one_row_security_flag_in_shard_1() {
+    assert_consistent_without_each_flag_in_shard(1);
+}
+
+#[test]
+fn every_fixture_stays_consistent_without_one_row_security_flag_in_shard_2() {
+    assert_consistent_without_each_flag_in_shard(2);
+}
+
+#[test]
+fn every_fixture_stays_consistent_without_one_row_security_flag_in_shard_3() {
+    assert_consistent_without_each_flag_in_shard(3);
 }
 
 const NO_TUPLE_QUERY_FEEDS_A_RELATION_NO_PERMISSION_REACHES_SCHEMA: &str = r"
