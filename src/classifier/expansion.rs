@@ -12,9 +12,9 @@ use core::cell::{Cell, RefCell};
 use core::ops::ControlFlow;
 
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, FunctionCalledOnNull,
-    FunctionSecurity, FunctionSetValue, Ident, ObjectName, ObjectNamePart, Query, TableFactor,
-    Value, Visit, VisitMut, Visitor, VisitorMut,
+    helpers::attached_token::AttachedToken, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArguments, FunctionCalledOnNull, FunctionSecurity, FunctionSetValue, Ident, ObjectName,
+    ObjectNamePart, Query, TableFactor, Value, Visit, VisitMut, Visitor, VisitorMut,
 };
 
 use crate::classifier::function_registry::FunctionRegistry;
@@ -199,10 +199,10 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
     }
     let mut call_args = Vec::with_capacity(arg_list.args.len());
     for arg in &arg_list.args {
-        let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = arg else {
+        let FunctionArg::Unnamed(arg) = arg else {
             return None;
         };
-        call_args.push(value.clone());
+        call_args.push(call_argument(arg, db, table)?);
     }
 
     let call_name = func.name.to_string();
@@ -404,15 +404,19 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
     let outer_parts = qualifier_idents(table);
     let outer_stored = stored_relation_name(table);
     let capture_prone = call_args.iter().any(|arg| match arg {
-        Expr::Identifier(_) => scan.scope_names.contains(&outer_stored),
-        Expr::CompoundIdentifier(parts) => parts.first().is_some_and(|qualifier| {
-            let qualifier = stored_ident_name(qualifier);
-            scan.scope_names.iter().any(|name| *name == qualifier)
-        }),
-        Expr::Value(_) => false,
+        CallArgument::WholeRow | CallArgument::Value(Expr::Identifier(_)) => {
+            scan.scope_names.contains(&outer_stored)
+        }
+        CallArgument::Value(Expr::CompoundIdentifier(parts)) => {
+            parts.first().is_some_and(|qualifier| {
+                let qualifier = stored_ident_name(qualifier);
+                scan.scope_names.iter().any(|name| *name == qualifier)
+            })
+        }
+        CallArgument::Value(Expr::Value(_)) => false,
         // A computed argument carries the same hazards through its inner references.
         // A query-bearing one is left for the substitution loop's own refusal.
-        wrapped => {
+        CallArgument::Value(wrapped) => {
             !contains_query(wrapped) && {
                 let columns = argument_columns(wrapped);
                 (columns.has_bare_column && scan.scope_names.contains(&outer_stored))
@@ -433,13 +437,19 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
     let mut replacements: Vec<Expr> = Vec::with_capacity(call_args.len());
     for arg in &call_args {
         let replacement = match arg {
-            Expr::Identifier(column) => {
+            CallArgument::WholeRow => Expr::QualifiedWildcard(
+                ObjectName::from(outer_parts.clone()),
+                AttachedToken::empty(),
+            ),
+            CallArgument::Value(Expr::Identifier(column)) => {
                 let mut parts = outer_parts.clone();
                 parts.push(column.clone());
                 Expr::CompoundIdentifier(parts)
             }
-            Expr::CompoundIdentifier(_) | Expr::Value(_) => arg.clone(),
-            wrapped => {
+            CallArgument::Value(arg @ (Expr::CompoundIdentifier(_) | Expr::Value(_))) => {
+                Expr::clone(arg)
+            }
+            CallArgument::Value(wrapped) => {
                 let Some(qualified) = qualify_argument_columns(wrapped, &outer_parts) else {
                     return Some(refused(format!(
                         "Argument '{wrapped}' of '{function_name}' contains a subquery, \
@@ -460,6 +470,11 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
     let mut has_null_literal = false;
     if null_short_circuits {
         for arg in &call_args {
+            // A row a policy reads is never `NULL` itself, so passing it whole
+            // short-circuits nothing.
+            let CallArgument::Value(arg) = arg else {
+                continue;
+            };
             if let Some(column) = call_argument_column(arg, table) {
                 if !presence_columns.contains(&column) {
                     presence_columns.push(column);
@@ -520,6 +535,40 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
 
 fn refused(reason: String) -> Expansion {
     Expansion::Refused { reason }
+}
+
+/// What one argument of an expanded call passes.
+enum CallArgument<'call> {
+    /// The guarded row whole, spelled by the table's name or as the `orders.*` that
+    /// `PostgreSQL` stores for it.
+    WholeRow,
+    /// Any other value, read in the policy's scope.
+    Value(&'call Expr),
+}
+
+/// What `arg` passes, or `None` where it is no plain value of the policy's scope.
+///
+/// A bare name reads the guarded table's column before the row itself, as `PostgreSQL`
+/// resolves it.
+fn call_argument<'call, DB: DatabaseLike>(
+    arg: &'call FunctionArgExpr,
+    db: &DB,
+    table: &str,
+) -> Option<CallArgument<'call>> {
+    let relation = match arg {
+        FunctionArgExpr::QualifiedWildcard(relation)
+        | FunctionArgExpr::Expr(Expr::QualifiedWildcard(relation, _)) => relation,
+        FunctionArgExpr::Expr(Expr::Identifier(name))
+            if names_policy_table([name], table)
+                && !table_has_column(db, table, &stored_ident_name(name)) =>
+        {
+            return Some(CallArgument::WholeRow);
+        }
+        FunctionArgExpr::Expr(value) => return Some(CallArgument::Value(value)),
+        FunctionArgExpr::Wildcard | FunctionArgExpr::WildcardWithOptions(_) => return None,
+    };
+    names_policy_table(relation.0.iter().map(object_name_part_ident), table)
+        .then_some(CallArgument::WholeRow)
 }
 
 /// Why the body of a declared function is not read as the value a call to it returns.
@@ -968,25 +1017,34 @@ fn qualify_argument_columns(expr: &Expr, outer_parts: &[Ident]) -> Option<Expr> 
     Some(rewritten)
 }
 
+/// Whether `qualifiers` name the policy table `table`, spelled whole or by its own name.
+fn names_policy_table<'a, I>(qualifiers: I, table: &str) -> bool
+where
+    I: IntoIterator<Item = &'a Ident>,
+    I::IntoIter: ExactSizeIterator,
+{
+    let mut qualifiers = qualifiers.into_iter();
+    let expected = qualifier_idents(table);
+    let same = |left: &Ident, right: &Ident| stored_ident_name(left) == stored_ident_name(right);
+    if qualifiers.len() == 1 {
+        return qualifiers
+            .next()
+            .zip(expected.last())
+            .is_some_and(|(left, right)| same(left, right));
+    }
+    qualifiers.len() == expected.len()
+        && qualifiers
+            .zip(&expected)
+            .all(|(left, right)| same(left, right))
+}
+
 /// The guarded table's column `arg` reads, bare or qualified by the policy table's name.
 pub(crate) fn call_argument_column(arg: &Expr, table: &str) -> Option<ColumnName> {
     let column = match arg {
         Expr::Identifier(column) => column,
         Expr::CompoundIdentifier(parts) => {
             let (column, qualifiers) = parts.split_last()?;
-            let expected = qualifier_idents(table);
-            let exact = qualifiers.len() == expected.len()
-                && qualifiers
-                    .iter()
-                    .zip(&expected)
-                    .all(|(left, right)| stored_ident_name(left) == stored_ident_name(right));
-            let terminal = qualifiers
-                .first()
-                .zip(expected.last())
-                .is_some_and(|(left, right)| {
-                    qualifiers.len() == 1 && stored_ident_name(left) == stored_ident_name(right)
-                });
-            if !exact && !terminal {
+            if !names_policy_table(qualifiers, table) {
                 return None;
             }
             column
@@ -1144,6 +1202,22 @@ impl Substitute<'_> {
             .find(|(_, name)| name == stored)
             .and_then(|(index, _)| self.replacements.get(*index))
     }
+
+    /// The guarded row's own column `field`, where the parameter stored as `argument`
+    /// takes that row whole.
+    fn whole_row_field(&self, argument: &str, field: &Ident) -> Option<Expr> {
+        let Expr::QualifiedWildcard(relation, _) = self.argument_for(argument)? else {
+            return None;
+        };
+        let mut parts: Vec<Ident> = relation
+            .0
+            .iter()
+            .map(object_name_part_ident)
+            .cloned()
+            .collect();
+        parts.push(field.clone());
+        Some(Expr::CompoundIdentifier(parts))
+    }
 }
 
 impl VisitorMut for Substitute<'_> {
@@ -1171,16 +1245,26 @@ impl VisitorMut for Substitute<'_> {
             Expr::Identifier(ident) => self
                 .argument_for(stored_ident_name(ident).as_ref())
                 .cloned(),
+            // `PostgreSQL` reads a table of the body's scope first, then a parameter
+            // named through the function, then a field of a parameter.
             Expr::CompoundIdentifier(parts) => match parts.as_slice() {
                 [qualifier, name] => {
                     let qualifier = stored_ident_name(qualifier);
                     if self.scope_names.iter().any(|held| *held == qualifier) {
                         None
-                    } else if qualifier == self.function_terminal {
-                        self.argument_for(stored_ident_name(name).as_ref()).cloned()
+                    } else if let Some(argument) = (qualifier == self.function_terminal)
+                        .then(|| self.argument_for(stored_ident_name(name).as_ref()))
+                        .flatten()
+                    {
+                        Some(argument.clone())
                     } else {
-                        None
+                        self.whole_row_field(&qualifier, name)
                     }
+                }
+                [function, argument, name]
+                    if stored_ident_name(function) == self.function_terminal =>
+                {
+                    self.whole_row_field(&stored_ident_name(argument), name)
                 }
                 _ => None,
             },

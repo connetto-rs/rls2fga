@@ -3,7 +3,8 @@
 //! translates from the dump alone. Every guard refuses by falling closed.
 
 use rls2fga::classifier::patterns::{
-    ClassifiedPolicy, ExistsMembership, ExpandedFunction, PatternClass, UnclassifiedExpr,
+    AttributeCondition, ClassifiedPolicy, ExistsMembership, ExpandedFunction, PatternClass,
+    UnclassifiedExpr,
 };
 use rls2fga::parser::sql_parser::Deployment;
 use rls2fga::translator::{Translator, TranslatorBuilder};
@@ -1567,5 +1568,229 @@ pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
                 )
             }),
     );
+    cases.extend(WHOLE_ROW_ARGUMENTS.into_iter().flat_map(|argument| {
+        let spelling = argument.replace(".*", "_star");
+        let strict = (
+            format!("strict_{spelling}"),
+            whole_row_strict_schema(argument),
+        );
+        whole_row_bodies()
+            .map(move |(name, body)| {
+                (
+                    format!("{name}_{spelling}"),
+                    whole_row_schema(argument, body),
+                )
+            })
+            .chain([strict])
+            .map(|(name, schema)| {
+                catalog_case(
+                    &format!("whole_row_{name}"),
+                    schema,
+                    translator(ConfidenceLevel::B),
+                )
+            })
+    }));
     cases
+}
+
+fn whole_row_schema(argument: &str, body: &str) -> String {
+    format!(
+        r"
+CREATE TABLE orders(id INT PRIMARY KEY, quantity INT);
+CREATE TABLE order_members(order_id INT, user_id UUID);
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE FUNCTION public.inner_rule(p orders) RETURNS BOOLEAN LANGUAGE sql IMMUTABLE
+AS 'SELECT p.quantity > 0';
+CREATE FUNCTION public.row_rule(o orders) RETURNS BOOLEAN LANGUAGE sql STABLE
+SET search_path TO public, pg_catalog, pg_temp AS '{body}';
+CREATE POLICY whole_row ON orders FOR SELECT USING (public.row_rule({argument}));
+"
+    )
+}
+
+fn whole_row_strict_schema(argument: &str) -> String {
+    whole_row_schema(argument, WHOLE_ROW_ATTRIBUTE).replace("STABLE", "STABLE STRICT")
+}
+
+const WHOLE_ROW_ARGUMENTS: [&str; 2] = ["orders", "orders.*"];
+
+const WHOLE_ROW_ATTRIBUTE: &str = "SELECT o.quantity > 0";
+
+const WHOLE_ROW_MEMBERSHIPS: [&str; 2] = [
+    "SELECT EXISTS (SELECT 1 FROM order_members m WHERE m.order_id = o.id AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)",
+    "SELECT EXISTS (SELECT 1 FROM order_members m WHERE m.order_id = row_rule.o.id AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)",
+];
+
+const WHOLE_ROW_CAPTURE: &str =
+    "SELECT EXISTS (SELECT 1 FROM orders WHERE orders.id = o.id AND orders.quantity > 0)";
+
+const WHOLE_ROW_PASSED_ON: [&str; 2] = ["SELECT inner_rule(o)", "SELECT inner_rule($1)"];
+
+fn whole_row_bodies() -> impl Iterator<Item = (&'static str, &'static str)> {
+    [
+        ("attribute", WHOLE_ROW_ATTRIBUTE),
+        ("membership", WHOLE_ROW_MEMBERSHIPS[0]),
+        ("qualified_membership", WHOLE_ROW_MEMBERSHIPS[1]),
+        ("capture", WHOLE_ROW_CAPTURE),
+        ("passed_on", WHOLE_ROW_PASSED_ON[0]),
+        ("positional_passed_on", WHOLE_ROW_PASSED_ON[1]),
+    ]
+    .into_iter()
+}
+
+/// `PostgreSQL` stores a whole row passed by the table's name as `orders.*`, so a clause
+/// written in a schema and the one a catalog holds must read as one call.
+#[test]
+fn a_whole_row_argument_expands_to_the_field_its_body_reads() {
+    for argument in WHOLE_ROW_ARGUMENTS {
+        let db = db_of(&whole_row_schema(argument, WHOLE_ROW_ATTRIBUTE));
+        let classified = translator(ConfidenceLevel::B).classify(&db);
+        let using = classified[0]
+            .using_classification()
+            .expect("USING should classify");
+        assert_eq!(
+            using.confidence,
+            ConfidenceLevel::B,
+            "`{argument}`: {:?}",
+            using.pattern
+        );
+        assert!(
+            matches!(
+                &using.pattern,
+                PatternClass::ExpandedFunction(ExpandedFunction { function, inner, .. })
+                    if function == "public.row_rule"
+                        && matches!(
+                            &inner.pattern,
+                            PatternClass::P9AttributeCondition(AttributeCondition { column, .. })
+                                if *column == "quantity"
+                        )
+            ),
+            "`{argument}` should expand to the row's own quantity, got {:?}",
+            using.pattern
+        );
+    }
+}
+
+#[test]
+fn both_whole_row_spellings_translate_alike() {
+    let [written, stored] = WHOLE_ROW_ARGUMENTS.map(|argument| {
+        let db = db_of(&whole_row_schema(argument, WHOLE_ROW_ATTRIBUTE));
+        translator(ConfidenceLevel::B)
+            .translate(&db)
+            .expect("translation should plan")
+            .outputs_accepting_gaps()
+    });
+    assert_eq!(written.model(), stored.model());
+    assert_eq!(written.notes(), stored.notes());
+}
+
+/// A field of the whole row read inside the body's subquery is the guarded row's own
+/// column, so it keys the membership as a column argument would.
+#[test]
+fn a_whole_rows_field_keys_the_membership_its_body_reads() {
+    for argument in WHOLE_ROW_ARGUMENTS {
+        for body in WHOLE_ROW_MEMBERSHIPS {
+            let db = db_of(&whole_row_schema(argument, body));
+            let classified = translator(ConfidenceLevel::B).classify(&db);
+            let pattern = &classified[0]
+                .using_classification()
+                .expect("USING should classify")
+                .pattern;
+            assert!(
+                matches!(
+                        pattern,
+                        PatternClass::ExpandedFunction(ExpandedFunction { inner, .. })
+                            if matches!(
+                                &inner.pattern,
+                                PatternClass::P4ExistsMembership(ExistsMembership { join_table, pairs, .. })
+                                    if join_table.name() == "order_members"
+                                        && matches!(
+                                            pairs.as_slice(),
+                                            [pair] if pair.join_column == "order_id"
+                                                && pair.outer_column == "id"
+                                        )
+                            )
+                ),
+                "`{argument}` with `{body}` should key the membership on the row's id, got \
+                 {pattern:?}"
+            );
+        }
+    }
+}
+
+/// The body scans the whole row's table unaliased, so the row's field cannot be spelled
+/// from inside: the scan's own name claims it.
+#[test]
+fn a_body_scanning_the_whole_rows_table_refuses_the_capture() {
+    for argument in WHOLE_ROW_ARGUMENTS {
+        let db = db_of(&whole_row_schema(argument, WHOLE_ROW_CAPTURE));
+        let classified = translator(ConfidenceLevel::B).classify(&db);
+        let pattern = &classified[0]
+            .using_classification()
+            .expect("USING should classify")
+            .pattern;
+        assert!(
+            matches!(
+                pattern,
+                PatternClass::Unknown(UnclassifiedExpr { reason, .. }) if reason.contains("captured")
+            ),
+            "`{argument}`: an unspellable outer reference falls closed: {pattern:?}"
+        );
+    }
+}
+
+/// A row a policy reads is never `NULL` itself, so a `STRICT` body taking it whole
+/// checks no column for presence.
+#[test]
+fn a_strict_function_taking_the_whole_row_checks_no_column() {
+    for argument in WHOLE_ROW_ARGUMENTS {
+        let sql = whole_row_strict_schema(argument);
+        let db = db_of(&sql);
+        let classified = translator(ConfidenceLevel::B).classify(&db);
+        let pattern = &classified[0]
+            .using_classification()
+            .expect("USING should classify")
+            .pattern;
+        assert!(
+            matches!(
+                pattern,
+                PatternClass::ExpandedFunction(ExpandedFunction { presence_columns, inner, .. })
+                    if presence_columns.is_empty()
+                        && matches!(&inner.pattern, PatternClass::P9AttributeCondition(_))
+            ),
+            "`{argument}`: {pattern:?}"
+        );
+    }
+}
+
+/// The body hands its whole row to another function, which reads it as the same row.
+#[test]
+fn a_whole_row_passed_on_expands_through_the_called_function() {
+    for argument in WHOLE_ROW_ARGUMENTS {
+        for body in WHOLE_ROW_PASSED_ON {
+            let db = db_of(&whole_row_schema(argument, body));
+            let classified = translator(ConfidenceLevel::B).classify(&db);
+            let pattern = &classified[0]
+                .using_classification()
+                .expect("USING should classify")
+                .pattern;
+            assert!(
+                matches!(
+                    pattern,
+                    PatternClass::ExpandedFunction(ExpandedFunction { inner, .. })
+                        if matches!(
+                            &inner.pattern,
+                            PatternClass::ExpandedFunction(ExpandedFunction { function, inner, .. })
+                                if function == "public.inner_rule"
+                                    && matches!(
+                                        &inner.pattern,
+                                        PatternClass::P9AttributeCondition(AttributeCondition { column, .. })
+                                            if *column == "quantity"
+                                    )
+                        )
+                ),
+                "`{argument}` with `{body}` should reach the row's own quantity, got {pattern:?}"
+            );
+        }
+    }
 }
