@@ -33,6 +33,10 @@ fn reads(entry: &PolicyReads) -> Vec<String> {
     entry.reads.iter().map(ToString::to_string).collect()
 }
 
+fn columns(entry: &PolicyReads) -> Vec<&str> {
+    entry.guarded_columns.iter().map(String::as_str).collect()
+}
+
 /// The request's reproduction, a membership subquery in the shape share policies take.
 const MEMBERSHIP: &str = "
 CREATE TABLE docs (id uuid PRIMARY KEY, owner_id uuid, title text);
@@ -222,6 +226,135 @@ CREATE POLICY d ON docs
     );
 }
 
+/// The request's worked examples, each column of `orders` a clause reads reached its own way.
+#[test]
+fn each_way_a_clause_reaches_a_guarded_column_names_it() {
+    let translation = translate(GUARDED_COLUMNS);
+    for (policy, expected) in [
+        ("direct", &["quantity"][..]),
+        ("through_argument", &["quantity"]),
+        ("through_body", &["id", "status"]),
+        ("membership", &["id"]),
+        (
+            "whole_row",
+            &["id", "owner_id", "price", "quantity", "status"],
+        ),
+    ] {
+        let entry = entry(&translation, policy);
+        assert_eq!(columns(entry), expected, "{policy}");
+        assert!(
+            entry.unresolved.is_empty(),
+            "{policy}: {:?}",
+            entry.unresolved
+        );
+    }
+}
+
+/// A name binds where `PostgreSQL` binds it, so a column of another table spelled like a
+/// guarded one is not a guarded read.
+#[test]
+fn a_column_of_another_table_sharing_a_guarded_name_is_not_named() {
+    let translation = translate(SHADOWED_NAMES);
+    assert_eq!(columns(entry(&translation, "d")), ["owner_id"]);
+}
+
+/// Every row of the guarded table a subquery reads is a row an update can change, so the
+/// columns read through another name for the table count too.
+#[test]
+fn a_subquery_reading_the_guarded_table_again_names_what_it_reads() {
+    let translation = translate(SELF_READS);
+    assert_eq!(
+        columns(entry(&translation, "above_mean")),
+        ["price", "quantity"]
+    );
+    assert_eq!(
+        columns(entry(&translation, "any_row")),
+        ["id", "owner_id", "price", "quantity", "status"],
+        "a wildcard over the guarded table reads every column"
+    );
+    assert_eq!(
+        columns(entry(&translation, "joined_using")),
+        ["id"],
+        "a USING join compares its column on both sides"
+    );
+    assert_eq!(
+        columns(entry(&translation, "aliased_row")),
+        ["id", "owner_id", "price", "quantity", "status"],
+        "an alias of the guarded table passed whole reads every column"
+    );
+}
+
+#[test]
+fn a_view_over_the_guarded_table_names_what_its_definition_reads() {
+    let translation = translate(GUARDED_VIEW);
+    assert_eq!(columns(entry(&translation, "d")), ["id", "status"]);
+}
+
+#[test]
+fn a_plpgsql_body_reading_the_guarded_table_names_what_it_reads() {
+    let translation = translate(GUARDED_PLPGSQL);
+    let entry = entry(&translation, "d");
+    assert_eq!(columns(entry), ["id", "status"]);
+    assert!(entry.unresolved.is_empty(), "{:?}", entry.unresolved);
+}
+
+/// A generated column changes with the columns it is computed from, a virtual one without
+/// ever being written.
+#[test]
+fn a_generated_column_names_the_columns_it_is_computed_from() {
+    let translation = translate(GENERATED);
+    assert_eq!(
+        columns(entry(&translation, "d")),
+        ["price", "quantity", "total"]
+    );
+}
+
+/// A child's own columns are columns of a table the policy filters.
+#[test]
+fn a_column_only_a_child_declares_is_named_when_a_subquery_reads_it() {
+    let translation = translate(CHILD_COLUMNS);
+    assert_eq!(columns(entry(&translation, "d")), ["draft_note", "owner"]);
+}
+
+#[test]
+fn a_column_stored_quoted_keeps_its_spelling() {
+    let translation = translate(
+        r#"
+CREATE TABLE docs (id INT PRIMARY KEY, "Owner" TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON docs USING ("Owner" = current_setting('app.user_id'));
+"#,
+    );
+    assert_eq!(columns(entry(&translation, "d")), ["Owner"]);
+}
+
+/// A body run under its own `search_path` reaches the guarded table where the database's
+/// path would reach another, so every column of the guarded table counts.
+#[test]
+fn a_body_reaching_the_guarded_table_on_its_own_path_names_every_column() {
+    let translation = translate(OWN_PATH_BODY);
+    let entry = entry(&translation, "d");
+    assert_eq!(entry.table.to_string(), "app.docs");
+    assert_eq!(columns(entry), ["id", "owner", "status"]);
+}
+
+#[test]
+fn a_clause_reading_no_guarded_column_names_none() {
+    let translation = translate(
+        "
+CREATE TABLE docs (id INT PRIMARY KEY);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON docs USING (current_setting('app.open') = 'yes');
+",
+    );
+    let entry = entry(&translation, "d");
+    assert!(
+        entry.guarded_columns.is_empty(),
+        "{:?}",
+        entry.guarded_columns
+    );
+}
+
 const OWN_CLAUSES: &str = "
 CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
 CREATE TABLE members (doc_id INT, user_id TEXT);
@@ -321,6 +454,98 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY d ON docs USING (owner = current_setting('app.user_id'));
 ";
 
+const GUARDED_COLUMNS: &str = "
+CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT, owner_id INT);
+CREATE TABLE members (order_id INT, user_id INT);
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY direct ON orders FOR SELECT USING (quantity > 0);
+CREATE FUNCTION public.live_rule(quantity integer) RETURNS boolean
+  LANGUAGE sql IMMUTABLE AS 'SELECT quantity > 0';
+CREATE POLICY through_argument ON orders FOR SELECT USING (public.live_rule(quantity));
+CREATE FUNCTION public.is_open(order_id integer) RETURNS boolean
+  LANGUAGE sql STABLE AS 'SELECT status = ''open'' FROM public.orders WHERE id = order_id';
+CREATE POLICY through_body ON orders FOR SELECT USING (public.is_open(id));
+CREATE POLICY membership ON orders FOR SELECT USING (EXISTS (
+  SELECT 1 FROM members
+  WHERE members.order_id = orders.id
+    AND members.user_id = current_setting('app.user_id')::int));
+CREATE FUNCTION public.row_rule(o orders) RETURNS boolean
+  LANGUAGE sql STABLE AS 'SELECT o.quantity > 0';
+CREATE POLICY whole_row ON orders FOR SELECT USING (public.row_rule(orders));
+";
+
+const SHADOWED_NAMES: &str = "
+CREATE TABLE docs (id INT PRIMARY KEY, owner_id INT, status TEXT);
+CREATE TABLE members (id INT, status TEXT, user_id INT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON docs USING (EXISTS (
+  SELECT 1 FROM members WHERE members.id = 1 AND status = 'active' AND user_id = docs.owner_id));
+";
+
+const SELF_READS: &str = "
+CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT, owner_id INT);
+CREATE TABLE members (id INT, user_id INT);
+CREATE FUNCTION row_rule(o orders) RETURNS boolean LANGUAGE sql STABLE AS 'SELECT true';
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY above_mean ON orders FOR SELECT
+  USING (quantity > (SELECT avg(other.price) FROM orders AS other));
+CREATE POLICY any_row ON orders FOR SELECT
+  USING (EXISTS (SELECT * FROM orders AS other WHERE false));
+CREATE POLICY joined_using ON orders FOR SELECT
+  USING (EXISTS (SELECT 1 FROM members JOIN orders AS other USING (id) WHERE user_id = 1));
+CREATE POLICY aliased_row ON orders FOR SELECT
+  USING (EXISTS (SELECT 1 FROM orders AS other WHERE row_rule(other)));
+";
+
+const GUARDED_VIEW: &str = "
+CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status TEXT);
+CREATE VIEW open_orders AS SELECT id FROM orders WHERE status = 'open';
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON orders USING (EXISTS (SELECT 1 FROM open_orders));
+";
+
+const GUARDED_PLPGSQL: &str = "
+CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status TEXT);
+CREATE FUNCTION is_open(wanted INT) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  RETURN EXISTS (SELECT 1 FROM orders WHERE orders.id = wanted AND orders.status = 'open');
+END
+$$;
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON orders USING (is_open(1));
+";
+
+const GENERATED: &str = "
+CREATE TABLE orders (
+  id INT PRIMARY KEY,
+  price FLOAT,
+  quantity INT,
+  status TEXT,
+  total FLOAT GENERATED ALWAYS AS (price * quantity) VIRTUAL
+);
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON orders USING (total > 10);
+";
+
+const CHILD_COLUMNS: &str = "
+CREATE TABLE docs (id INT, owner TEXT);
+CREATE TABLE drafts (draft_note TEXT) INHERITS (docs);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON docs USING (owner = current_setting('app.user_id')
+  OR EXISTS (SELECT 1 FROM drafts WHERE draft_note IS NULL));
+";
+
+const OWN_PATH_BODY: &str = "
+CREATE SCHEMA app;
+CREATE TABLE public.docs (id INT PRIMARY KEY, owner TEXT, status TEXT);
+CREATE TABLE app.docs (id INT PRIMARY KEY, owner TEXT, status TEXT);
+CREATE FUNCTION app.is_open(wanted INT) RETURNS BOOLEAN LANGUAGE sql STABLE
+  SET search_path = app
+  AS $$ SELECT EXISTS (SELECT 1 FROM docs WHERE docs.id = wanted) $$;
+ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON app.docs USING (app.is_open(1));
+";
+
 fn translator() -> rls2fga::translator::Translator {
     support::deployment::translator_builder().build()
 }
@@ -339,6 +564,14 @@ pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
         ("partitions", PARTITIONS),
         ("foreign_partition", FOREIGN_PARTITION),
         ("diamond_inheritance", DIAMOND_INHERITANCE),
+        ("guarded_columns", GUARDED_COLUMNS),
+        ("shadowed_names", SHADOWED_NAMES),
+        ("self_reads", SELF_READS),
+        ("guarded_view", GUARDED_VIEW),
+        ("guarded_plpgsql", GUARDED_PLPGSQL),
+        ("generated", GENERATED),
+        ("child_columns", CHILD_COLUMNS),
+        ("own_path_body", OWN_PATH_BODY),
     ]
     .into_iter()
     .map(|(name, sql)| support::catalog::CatalogCase {
