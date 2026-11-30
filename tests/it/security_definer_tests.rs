@@ -1590,6 +1590,18 @@ pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
                 )
             })
     }));
+    cases.extend(
+        COMPOSITE_FIELD_BODIES
+            .into_iter()
+            .enumerate()
+            .map(|(index, body)| {
+                catalog_case(
+                    &format!("composite_field_{index}"),
+                    composite_field_schema(body),
+                    translator(ConfidenceLevel::B),
+                )
+            }),
+    );
     cases
 }
 
@@ -1792,5 +1804,43 @@ fn a_whole_row_passed_on_expands_through_the_called_function() {
                 "`{argument}` with `{body}` should reach the row's own quantity, got {pattern:?}"
             );
         }
+    }
+}
+
+fn composite_field_schema(body: &str) -> String {
+    format!(
+        r"
+CREATE TYPE address AS (city TEXT);
+CREATE TABLE orders(id INT PRIMARY KEY, city TEXT, addr address);
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE FUNCTION public.in_rome(a address) RETURNS BOOLEAN LANGUAGE sql STABLE
+SET search_path TO public, pg_catalog, pg_temp AS '{body}';
+CREATE POLICY in_rome ON orders FOR SELECT USING (public.in_rome(addr));
+"
+    )
+}
+
+const COMPOSITE_FIELD_BODIES: [&str; 4] = [
+    "SELECT a.city = ''Rome''",
+    "SELECT in_rome.a.city = ''Rome''",
+    "SELECT (a).city = ''Rome''",
+    "SELECT $1.city = ''Rome''",
+];
+
+/// A field of a composite column passed as the argument is no column of the guarded
+/// table, even where the table has a column of the same name.
+#[test]
+fn a_field_of_a_composite_column_argument_refuses() {
+    for body in COMPOSITE_FIELD_BODIES {
+        let db = db_of(&composite_field_schema(body));
+        let classified = translator(ConfidenceLevel::B).classify(&db);
+        let pattern = &classified[0]
+            .using_classification()
+            .expect("USING should classify")
+            .pattern;
+        assert!(
+            matches!(pattern, PatternClass::Unknown(_)),
+            "`{body}` reads the argument's own city, so it must fall closed, got {pattern:?}"
+        );
     }
 }
