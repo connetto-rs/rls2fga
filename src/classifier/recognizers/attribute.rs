@@ -1303,14 +1303,9 @@ pub(crate) fn boolean_column_comparison<DB: DatabaseLike>(
 
 /// The operand of a single cast to `boolean` around `expr`.
 fn relabeled_to_boolean(expr: &Expr) -> Option<&Expr> {
-    match unparenthesize(expr) {
-        Expr::Cast {
-            expr,
-            data_type: DataType::Bool | DataType::Boolean,
-            ..
-        } => Some(expr),
-        _ => None,
-    }
+    let mut casts = Vec::new();
+    let operand = peel_noting_casts(expr, |data_type| casts.push(data_type));
+    matches!(casts.as_slice(), [DataType::Bool | DataType::Boolean]).then_some(operand)
 }
 
 /// The type and printed value of a quoted literal cast once to `date`, `timestamp` or
@@ -1405,35 +1400,31 @@ fn local_literal_value(
     expr: &Expr,
 ) -> Option<Result<sql_values::postgres::CastValue, sql_values::postgres::CastError>> {
     use sql_values::postgres::{cast_literal, cast_value, CastTarget, Literal};
-    let local_target = |data_type| {
+    let local_target = |data_type: &DataType| {
         cast_target(data_type)
             .filter(|target| matches!(target, CastTarget::Date | CastTarget::Timestamp(_)))
     };
-    match unparenthesize(expr) {
-        Expr::TypedString(typed) => Some(cast_literal(
-            Literal::Quoted(sql_string_value(&typed.value.value)?),
-            local_target(&typed.data_type)?,
-        )),
-        Expr::Cast {
-            expr,
-            data_type,
-            format: None,
-            ..
-        } => {
-            let target = local_target(data_type)?;
-            if let Expr::Value(value) = unparenthesize(expr) {
-                return Some(cast_literal(
-                    Literal::Quoted(sql_string_value(&value.value)?),
-                    target,
-                ));
-            }
-            match local_literal_value(expr)? {
-                Ok(value) => cast_value(value, target).transpose(),
-                Err(source) => Some(Err(source)),
-            }
-        }
-        _ => None,
+    let mut casts = Vec::new();
+    let peeled = peel_noting_casts(expr, |data_type| casts.push(data_type));
+    // The innermost type reads the literal, and each cast around it converts the value.
+    let (text, read_as) = match peeled {
+        Expr::TypedString(typed) => (sql_string_value(&typed.value.value)?, &typed.data_type),
+        Expr::Value(value) => (sql_string_value(&value.value)?, casts.pop()?),
+        _ => return None,
+    };
+    let conversions = casts
+        .iter()
+        .rev()
+        .map(|data_type| local_target(data_type))
+        .collect::<Option<Vec<_>>>()?;
+    let mut value = cast_literal(Literal::Quoted(text), local_target(read_as)?);
+    for target in conversions {
+        value = match value {
+            Ok(value) => cast_value(value, target).transpose()?,
+            Err(source) => Err(source),
+        };
     }
+    Some(value)
 }
 
 fn string_literal_value(expr: &Expr) -> Option<&str> {

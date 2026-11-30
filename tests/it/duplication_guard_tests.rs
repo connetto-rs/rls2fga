@@ -966,6 +966,70 @@ fn parenthesis_peeling_has_a_single_source_of_truth() {
     );
 }
 
+/// Every plain cast peel goes through the shared peeler.
+///
+/// Four readers inspect the cast type before recursing or in place of it. The rest build
+/// casts rather than read through them: the conversion `PL/pgSQL` applies to a value
+/// assigned to an output parameter, and the canonical spelling that adds, folds and
+/// respells the casts `PostgreSQL` stores. Each is named with its module, since two
+/// visitors share the name `post_visit_expr`.
+#[test]
+fn every_cast_peel_routes_through_the_shared_peeler() {
+    let own_peels = fns_whose_body(|body| {
+        let after_signature = body.split_once('\n').map_or("", |(_, rest)| rest);
+        body.contains("Expr::Cast")
+            && !after_signature.contains("unwrap_cast_or_nested(")
+            && !after_signature.contains("CastChain::peeled(")
+    });
+    let readers = [
+        ("src/parser/expr.rs", "peel_noting_casts"),
+        // Inspect the cast type before recursing or in place of it.
+        (
+            "src/classifier/recognizers/attribute.rs",
+            "conjunct_reads_only_the_row",
+        ),
+        (
+            "src/classifier/recognizers/attribute.rs",
+            "literal_uses_session_against_zoned_column",
+        ),
+        ("src/classifier/recognizers/attribute.rs", "local_literal"),
+        (
+            "src/classifier/recognizers/subquery/mod.rs",
+            "membership_exists_from_in_subquery",
+        ),
+        // Build casts.
+        ("src/classifier/function_outputs.rs", "assigned_value"),
+        ("src/parser/implied_casts.rs", "converted_operand"),
+        ("src/parser/implied_casts.rs", "converted_array"),
+        ("src/parser/implied_casts.rs", "resolved_membership"),
+        ("src/parser/implied_casts.rs", "folded_literal_casts"),
+        ("src/parser/implied_casts.rs", "pushed_constructor_casts"),
+        ("src/parser/implied_casts.rs", "post_visit_expr"),
+        ("src/parser/deparsed.rs", "post_visit_expr"),
+        ("src/parser/deparsed.rs", "binds_tighter_than_a_cast"),
+    ];
+    let named = |found: &str, (module, name): (&str, &str)| {
+        found.starts_with(&format!("{module}:")) && found.ends_with(&format!(": {name}"))
+    };
+    let unexpected: Vec<&String> = own_peels
+        .iter()
+        .filter(|found| !readers.iter().any(|reader| named(found, *reader)))
+        .collect();
+
+    for expected in readers {
+        assert!(
+            own_peels.iter().any(|found| named(found, expected)),
+            "expected one cast reader named '{}' in {}",
+            expected.1,
+            expected.0
+        );
+    }
+    assert!(
+        unexpected.is_empty(),
+        "a cast is peeled outside the named readers: {unexpected:#?}"
+    );
+}
+
 /// One function turns a peeled expression into the string literal it spells.
 ///
 /// `Value::SingleQuotedString(` is read in ten legitimate places, each accepting a

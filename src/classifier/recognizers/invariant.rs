@@ -22,7 +22,7 @@ use crate::classifier::expansion::ExpansionState;
 use crate::classifier::function_registry::FunctionRegistry;
 use crate::classifier::readability::{table_readability, TableReadability};
 use crate::generator::unrestricted::row_level_security_is_off;
-use crate::parser::expr::function_call;
+use crate::parser::expr::{function_call, peel_noting_casts};
 use crate::parser::names::{
     builtin_function_name, is_current_user_keyword_name, lookup_table, stored_ident_name,
     stored_relation_name, table_identity,
@@ -824,24 +824,20 @@ fn abstract_value(expr: &Expr) -> Abs {
 
 /// Whether every cast around the value `expr` wraps names an integer type.
 fn only_integer_casts(expr: &Expr) -> bool {
-    match expr {
-        Expr::Nested(inner)
-        | Expr::Cast {
-            expr: inner,
-            data_type:
-                DataType::SmallInt(None)
+    let mut integer = true;
+    let peeled = peel_noting_casts(expr, |data_type| {
+        integer &= matches!(
+            data_type,
+            DataType::SmallInt(None)
                 | DataType::Int(None)
                 | DataType::Integer(None)
                 | DataType::BigInt(None)
                 | DataType::Int2(None)
                 | DataType::Int4(None)
-                | DataType::Int8(None),
-            format: None,
-            ..
-        } => only_integer_casts(inner),
-        Expr::Value(_) => true,
-        _ => false,
-    }
+                | DataType::Int8(None)
+        );
+    });
+    integer && matches!(peeled, Expr::Value(_))
 }
 
 /// What a comparison operator asks of the ordering of its two operands, or [`None`] for
