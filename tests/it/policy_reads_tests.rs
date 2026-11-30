@@ -355,6 +355,125 @@ CREATE POLICY d ON docs USING (current_setting('app.open') = 'yes');
     );
 }
 
+const EVERY_ORDER_COLUMN: [&str; 4] = ["id", "price", "quantity", "status"];
+
+/// Joins, wildcards and whole rows of the guarded table read every column of it, in the
+/// clause and in a subquery alike.
+#[test]
+fn a_read_comparing_or_listing_whole_rows_names_every_guarded_column() {
+    let translation = translate(
+        "
+CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);
+CREATE TABLE members (id INT, order_id INT, user_id INT);
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY natural_join ON orders
+  USING (EXISTS (SELECT 1 FROM members NATURAL JOIN orders AS other));
+CREATE POLICY joined_wildcard ON orders
+  USING (EXISTS (SELECT * FROM members JOIN orders AS other ON other.id = members.order_id));
+CREATE POLICY starred_row ON orders USING ((orders.*) IS NOT NULL);
+",
+    );
+    for policy in ["natural_join", "joined_wildcard", "starred_row"] {
+        assert_eq!(
+            columns(entry(&translation, policy)),
+            EVERY_ORDER_COLUMN,
+            "{policy}"
+        );
+    }
+}
+
+/// A `USING` column names the column of whichever guarded table on its side holds it,
+/// and a reference to the merged column reads that column too.
+#[test]
+fn a_using_join_names_its_column_on_the_side_that_holds_it() {
+    let translation = translate(
+        "
+CREATE TABLE docs (id INT, owner TEXT);
+CREATE TABLE drafts (draft_note TEXT) INHERITS (docs);
+CREATE TABLE notes (id INT, draft_note TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY three_sided ON docs USING (EXISTS (
+  SELECT 1 FROM drafts JOIN docs AS other ON true JOIN notes USING (draft_note)));
+CREATE POLICY merged ON docs USING (EXISTS (
+  SELECT 1 FROM notes JOIN docs AS other USING (id) WHERE id > 0));
+",
+    );
+    assert_eq!(columns(entry(&translation, "three_sided")), ["draft_note"]);
+    assert_eq!(columns(entry(&translation, "merged")), ["id"]);
+}
+
+/// A reference the catalog cannot bind may read any guarded column, in a clause or in a
+/// body reading the guarded table.
+#[test]
+fn a_reference_the_catalog_cannot_bind_names_every_guarded_column() {
+    let translation = translate(
+        "
+CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);
+CREATE TABLE members (id INT, order_id INT, user_id INT);
+CREATE FUNCTION is_open(wanted INT) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (SELECT 1 FROM orders a, orders b WHERE a.id = wanted AND status = 'open') $$;
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY in_clause ON orders
+  USING (EXISTS (SELECT 1 FROM members a, members b WHERE user_id = 1));
+CREATE POLICY in_body ON orders USING (is_open(1));
+",
+    );
+    for policy in ["in_clause", "in_body"] {
+        assert_eq!(
+            columns(entry(&translation, policy)),
+            EVERY_ORDER_COLUMN,
+            "{policy}"
+        );
+    }
+}
+
+/// A body writing rows reads the guarded table through joins and lists no reference
+/// names, so every guarded column it reaches counts.
+#[test]
+fn a_body_writing_rows_names_every_guarded_column_it_reaches() {
+    let translation = translate(
+        "
+CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);
+CREATE TABLE members (id INT, order_id INT, user_id INT);
+CREATE TABLE tags (id INT, label TEXT);
+CREATE FUNCTION touch() RETURNS BOOLEAN LANGUAGE sql AS $$
+  UPDATE members SET user_id = 1 FROM orders NATURAL JOIN tags WHERE false RETURNING true $$;
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON orders USING (touch());
+",
+    );
+    assert_eq!(columns(entry(&translation, "d")), EVERY_ORDER_COLUMN);
+}
+
+/// A read through a table the guarded one inherits from reads the columns it shares,
+/// however many paths lead up to it.
+#[test]
+fn a_read_through_an_ancestor_names_the_columns_it_shares() {
+    let translation = translate(&format!(
+        "{DIAMOND_INHERITANCE}
+ALTER TABLE shared_drafts ENABLE ROW LEVEL SECURITY;
+CREATE POLICY bottom ON shared_drafts
+  USING (EXISTS (SELECT 1 FROM docs WHERE owner = current_setting('app.user_id')));
+"
+    ));
+    assert_eq!(columns(entry(&translation, "bottom")), ["owner"]);
+}
+
+/// A view read twice names what its definition reads once.
+#[test]
+fn a_view_read_twice_names_what_its_definition_reads() {
+    let translation = translate(
+        "
+CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status TEXT);
+CREATE VIEW open_orders AS SELECT id FROM orders WHERE status = 'open';
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON orders USING (
+  EXISTS (SELECT 1 FROM open_orders) AND EXISTS (SELECT 1 FROM open_orders AS again));
+",
+    );
+    assert_eq!(columns(entry(&translation, "d")), ["id", "status"]);
+}
+
 const OWN_CLAUSES: &str = "
 CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
 CREATE TABLE members (doc_id INT, user_id TEXT);

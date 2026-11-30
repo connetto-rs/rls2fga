@@ -233,18 +233,10 @@ impl<'db, DB: DatabaseLike> Reads<'db, DB> {
     fn clause_columns(&mut self, clause: &Expr, guarded: &'db DB::Table) {
         self.unbound = false;
         let scope = ExpressionScope::Table(guarded);
-        match ExpressionContext::for_expression(clause, &scope, self.db, IdentifierCase::AsWritten)
-        {
-            Ok(context) => {
-                let own_name = (
-                    stored_identifier(guarded.table_name(), guarded.table_name_is_quoted())
-                        .into_owned(),
-                    table_identity(guarded),
-                );
-                self.columns_of(clause, &context, vec![own_name], &mut BTreeSet::new());
-            }
-            Err(_) => self.unbind(),
-        }
+        let context =
+            ExpressionContext::for_expression(clause, &scope, self.db, IdentifierCase::AsWritten);
+        let own_name = vec![(stored_table_name(guarded), guarded)];
+        self.columns_of(clause, context, own_name, &mut BTreeSet::new());
         if self.unbound {
             let family: Vec<&'db DB::Table> = self.family.values().copied().collect();
             for table in family {
@@ -291,8 +283,7 @@ impl<'db, DB: DatabaseLike> Reads<'db, DB> {
     fn body_columns(&mut self, function: &'db DB::Function, read: &[&'db DB::Table]) {
         self.unbound = false;
         let mut reached = BTreeSet::new();
-        self.walk_body(function, &mut reached);
-        if self.unbound {
+        if self.walk_body(function, &mut reached).is_none() || self.unbound {
             reached.clear();
         }
         for table in read {
@@ -305,77 +296,64 @@ impl<'db, DB: DatabaseLike> Reads<'db, DB> {
     }
 
     /// Walks every statement and expression of the body of `function`, adding the guarded
-    /// tables its relations reach to `reached`.
-    fn walk_body(&mut self, function: &'db DB::Function, reached: &mut BTreeSet<TableId>) {
+    /// tables its relations reach to `reached`, or answers `None` for a body it cannot read.
+    fn walk_body(
+        &mut self,
+        function: &'db DB::Function,
+        reached: &mut BTreeSet<TableId>,
+    ) -> Option<()> {
         let db = self.db;
         let scope = ExpressionScope::FunctionBody(function);
         let case = IdentifierCase::AsWritten;
         if function.stored_language().as_deref() == Some("plpgsql") {
-            let Ok(body) = function.plpgsql_sites(db) else {
-                return self.unbind();
-            };
-            let Ok(sites) = body.sites() else {
-                return self.unbind();
-            };
-            for site in &sites {
-                match site.context(case) {
-                    Ok(context) => self.columns_of(&site.sql(), &context, Vec::new(), reached),
-                    Err(_) => self.unbind(),
-                }
+            let body = function.plpgsql_sites(db).ok()?;
+            for site in &body.sites().ok()? {
+                self.columns_of(&site.sql(), site.context(case), Vec::new(), reached);
             }
-            return;
+            return Some(());
         }
-        match function.body_expression(db) {
-            Ok(Some(expression)) => {
-                match ExpressionContext::for_expression(&expression, &scope, db, case) {
-                    Ok(context) => self.columns_of(&*expression, &context, Vec::new(), reached),
-                    Err(_) => self.unbind(),
-                }
-                return;
-            }
-            Ok(None) => {}
-            Err(_) => return self.unbind(),
+        if let Some(expression) = function.body_expression(db).ok()? {
+            let context = ExpressionContext::for_expression(&expression, &scope, db, case);
+            self.columns_of(&*expression, context, Vec::new(), reached);
+            return Some(());
         }
         let parsed;
-        let statements: &[Statement] = match function.atomic_statements(db) {
-            Ok(Some(statements)) => {
+        let statements: &[Statement] =
+            if let Some(statements) = function.atomic_statements(db).ok()? {
                 parsed = statements;
                 &parsed
-            }
-            Ok(None) => {
-                let Some(text) = function.body() else { return };
-                match Parser::parse_sql(db.dialect().sqlparser_dialect(), text) {
-                    Ok(statements) => {
-                        parsed = statements.into();
-                        &parsed
-                    }
-                    Err(_) => return self.unbind(),
-                }
-            }
-            Err(_) => return self.unbind(),
-        };
+            } else {
+                let text = function.body()?;
+                parsed = Parser::parse_sql(db.dialect().sqlparser_dialect(), text)
+                    .ok()?
+                    .into();
+                &parsed
+            };
         for statement in statements {
-            match ExpressionContext::for_statement(statement, &scope, db, case) {
-                Ok(context) => self.columns_of(statement, &context, Vec::new(), reached),
-                Err(_) => self.unbind(),
-            }
+            let context = ExpressionContext::for_statement(statement, &scope, db, case);
+            self.columns_of(statement, context, Vec::new(), reached);
         }
+        Some(())
     }
 
-    /// The guarded columns `root` reads, its column references bound by `context`.
+    /// The guarded columns `root` reads, its column references bound by `context`, or every
+    /// guarded column the walk reaches when `context` could not be built.
     ///
     /// `exposed` holds the names a whole row of a guarded table is in reach under besides
     /// those the relations of `root` give, and `reached` collects every guarded table a
     /// relation of `root` names, with the tables below it, which a read through it reads.
     /// The definition of every view `root` reads that reaches a guarded table is walked in
     /// turn.
-    fn columns_of<N: Visit + ?Sized>(
+    fn columns_of<N: Visit + ?Sized, E>(
         &mut self,
         root: &N,
-        context: &ExpressionContext<'_, 'db, DB>,
-        mut exposed: Vec<(String, TableId)>,
+        context: Result<ExpressionContext<'_, 'db, DB>, E>,
+        mut exposed: Vec<(String, &'db DB::Table)>,
         reached: &mut BTreeSet<TableId>,
     ) {
+        let Ok(context) = context else {
+            return self.unbind();
+        };
         let mut relations = Relations {
             reads: self,
             exposed: &mut exposed,
@@ -383,16 +361,14 @@ impl<'db, DB: DatabaseLike> Reads<'db, DB> {
         };
         let _ = root.visit(&mut relations);
         let views = relations.views;
-        for (_, table) in &exposed {
-            if let Some(guarded) = self.family.get(table).copied() {
-                for (below, _) in self.below(guarded) {
-                    reached.insert(table_identity(below));
-                }
+        for &(_, table) in &exposed {
+            for (below, _) in self.below(table) {
+                reached.insert(table_identity(below));
             }
         }
         let _ = root.visit(&mut Columns {
             reads: self,
-            context,
+            context: &context,
             exposed: &exposed,
         });
         for view in views {
@@ -412,31 +388,27 @@ impl<'db, DB: DatabaseLike> Reads<'db, DB> {
         }
         self.walked_views.push(view);
         let definition = view.definition();
-        match definition.referenced_tables(self.db) {
-            Ok(tables) => {
-                if !tables
+        let reads_guarded = definition
+            .referenced_tables(self.db)
+            .map_or(true, |tables| {
+                tables
                     .into_iter()
                     .any(|table| self.family.contains_key(&table_identity(table)))
-                {
-                    return;
-                }
-            }
-            Err(_) => return self.unbind(),
+            });
+        if !reads_guarded {
+            return;
         }
-        match ExpressionContext::new(definition, self.db, IdentifierCase::AsWritten) {
-            Ok(context) => self.columns_of(definition, &context, Vec::new(), reached),
-            Err(_) => self.unbind(),
-        }
+        let context = ExpressionContext::new(definition, self.db, IdentifierCase::AsWritten);
+        self.columns_of(definition, context, Vec::new(), reached);
     }
 
     /// The guarded table a relation named `name` reaches, if it reaches one.
-    fn guarded_relation(&self, name: &ObjectName) -> Option<TableId> {
+    fn guarded_relation(&self, name: &ObjectName) -> Option<&'db DB::Table> {
         let table = self
             .db
             .resolve_target_table(target_of(name)?, IdentifierCase::AsWritten)
             .ok()??;
-        let identity = table_identity(table);
-        self.family.contains_key(&identity).then_some(identity)
+        self.family.get(&table_identity(table)).copied()
     }
 
     /// Records the column `definition` reaches when it is a guarded one, following both
@@ -466,17 +438,13 @@ impl<'db, DB: DatabaseLike> Reads<'db, DB> {
             return;
         };
         let scope = ExpressionScope::Table(table);
-        match ExpressionContext::for_expression(
+        let context = ExpressionContext::for_expression(
             generation,
             &scope,
             self.db,
             IdentifierCase::AsWritten,
-        ) {
-            Ok(context) => {
-                self.columns_of(generation, &context, Vec::new(), &mut BTreeSet::new());
-            }
-            Err(_) => self.unbind(),
-        }
+        );
+        self.columns_of(generation, context, Vec::new(), &mut BTreeSet::new());
     }
 
     /// Records every column of the guarded table `table`.
@@ -498,20 +466,13 @@ impl<'db, DB: DatabaseLike> Reads<'db, DB> {
         }
         self.columns.insert(name.into_owned())
     }
-
-    /// Records every column of the guarded table `table` names.
-    fn every_column_of(&mut self, table: &TableId) {
-        if let Some(guarded) = self.family.get(table).copied() {
-            self.every_column(guarded);
-        }
-    }
 }
 
 /// Collects the names under which the relations of a node expose a guarded table, and the
 /// views they read.
 struct Relations<'r, 'db, DB: DatabaseLike> {
     reads: &'r Reads<'db, DB>,
-    exposed: &'r mut Vec<(String, TableId)>,
+    exposed: &'r mut Vec<(String, &'db DB::Table)>,
     views: Vec<&'db DB::View>,
 }
 
@@ -523,17 +484,11 @@ impl<DB: DatabaseLike> Visitor for Relations<'_, '_, DB> {
             return ControlFlow::Continue(());
         };
         if let Some(table) = self.reads.guarded_relation(name) {
-            let exposed = match alias {
-                Some(alias) => Some(stored_ident(&alias.name)),
-                None => name
-                    .0
-                    .last()
-                    .and_then(|part| part.as_ident())
-                    .map(stored_ident),
-            };
-            if let Some(exposed) = exposed {
-                self.exposed.push((exposed, table));
-            }
+            let exposed = alias.as_ref().map_or_else(
+                || stored_table_name(table),
+                |alias| stored_ident(&alias.name),
+            );
+            self.exposed.push((exposed, table));
         } else if let Some(Ok(Some(view))) = target_of(name).map(|target| {
             self.reads
                 .db
@@ -556,17 +511,26 @@ fn is_server_function<F: FunctionLike>(function: &F) -> bool {
 struct Columns<'r, 'c, 'q, 'db, DB: DatabaseLike> {
     reads: &'r mut Reads<'db, DB>,
     context: &'c ExpressionContext<'q, 'db, DB>,
-    exposed: &'r [(String, TableId)],
+    exposed: &'r [(String, &'db DB::Table)],
 }
 
-impl<DB: DatabaseLike> Columns<'_, '_, '_, '_, DB> {
-    /// Records every column of the guarded table whose whole row `name` names, a name
-    /// binding no column being one.
+impl<'db, DB: DatabaseLike> Columns<'_, '_, '_, 'db, DB> {
+    /// Records the guarded column `expression`, a column reference whose last part is
+    /// `name`, binds, or the whole row `name` names when it binds no column.
+    fn reference(&mut self, expression: &Expr, name: &Ident) {
+        match self.context.reference(expression) {
+            Ok(Some((definition, _))) => self.reads.definition(&definition),
+            Ok(None) => self.whole_row(name),
+            Err(_) => self.reads.unbind(),
+        }
+    }
+
+    /// Records every column of the guarded table whose whole row `name` names.
     fn whole_row(&mut self, name: &Ident) {
         let name = stored_ident(name);
         let exposed = self.exposed;
-        for (_, table) in exposed.iter().filter(|(exposed, _)| *exposed == name) {
-            self.reads.every_column_of(table);
+        for &(_, table) in exposed.iter().filter(|(exposed, _)| *exposed == name) {
+            self.reads.every_column(table);
         }
     }
 
@@ -595,7 +559,7 @@ impl<DB: DatabaseLike> Columns<'_, '_, '_, '_, DB> {
             match item {
                 SelectItem::Wildcard(_) => {
                     for table in self.guarded_factors(&select.from) {
-                        self.reads.every_column_of(&table);
+                        self.reads.every_column(table);
                     }
                 }
                 SelectItem::QualifiedWildcard(
@@ -620,15 +584,15 @@ impl<DB: DatabaseLike> Columns<'_, '_, '_, '_, DB> {
             self.factor(&join.relation, &mut right);
             match join_constraint(&join.join_operator) {
                 Some(JoinConstraint::Using(names) | JoinConstraint::UsingAlias(names, _)) => {
-                    for table in left.iter().chain(&right) {
+                    for &table in left.iter().chain(&right) {
                         for name in names {
                             self.named_column(table, name);
                         }
                     }
                 }
                 Some(JoinConstraint::Natural) => {
-                    for table in left.iter().chain(&right) {
-                        self.reads.every_column_of(table);
+                    for &table in left.iter().chain(&right) {
+                        self.reads.every_column(table);
                     }
                 }
                 _ => {}
@@ -639,7 +603,7 @@ impl<DB: DatabaseLike> Columns<'_, '_, '_, '_, DB> {
 
     /// Pushes the guarded tables `factor` names onto `tables`, after recording the joins of
     /// a nested join.
-    fn factor(&mut self, factor: &TableFactor, tables: &mut Vec<TableId>) {
+    fn factor(&mut self, factor: &TableFactor, tables: &mut Vec<&'db DB::Table>) {
         if let TableFactor::NestedJoin {
             table_with_joins, ..
         } = factor
@@ -650,7 +614,7 @@ impl<DB: DatabaseLike> Columns<'_, '_, '_, '_, DB> {
     }
 
     /// The guarded tables the relations of `from` name.
-    fn guarded_factors(&self, from: &[TableWithJoins]) -> Vec<TableId> {
+    fn guarded_factors(&self, from: &[TableWithJoins]) -> Vec<&'db DB::Table> {
         let mut tables = Vec::new();
         for from in from {
             collect_factor(self.reads, &from.relation, &mut tables);
@@ -662,28 +626,27 @@ impl<DB: DatabaseLike> Columns<'_, '_, '_, '_, DB> {
     }
 
     /// Records the column of the guarded table `table` the last part of `name` names.
-    fn named_column(&mut self, table: &TableId, name: &ObjectName) {
+    fn named_column(&mut self, table: &'db DB::Table, name: &ObjectName) {
         let Some(name) = name.0.last().and_then(|part| part.as_ident()) else {
             return;
         };
-        let Some(guarded) = self.reads.family.get(table).copied() else {
-            return;
-        };
         let name = stored_ident(name);
-        let Ok(mut columns) = guarded.columns(self.reads.db) else {
-            return;
-        };
-        if let Some(column) = columns.find(|column| column.stored_column_name() == name) {
-            self.reads.column(guarded, column);
+        match table.columns(self.reads.db) {
+            Ok(mut columns) => {
+                if let Some(column) = columns.find(|column| column.stored_column_name() == name) {
+                    self.reads.column(table, column);
+                }
+            }
+            Err(error) => self.reads.unresolved(error.to_string()),
         }
     }
 }
 
 /// Pushes the guarded tables `factor` names onto `tables`, those of a nested join included.
-fn collect_factor<DB: DatabaseLike>(
-    reads: &Reads<'_, DB>,
+fn collect_factor<'db, DB: DatabaseLike>(
+    reads: &Reads<'db, DB>,
     factor: &TableFactor,
-    tables: &mut Vec<TableId>,
+    tables: &mut Vec<&'db DB::Table>,
 ) {
     match factor {
         TableFactor::Table { name, .. } => tables.extend(reads.guarded_relation(name)),
@@ -704,20 +667,10 @@ impl<DB: DatabaseLike> Visitor for Columns<'_, '_, '_, '_, DB> {
 
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
         match expression {
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-                match self.context.reference(expression) {
-                    Ok(Some((definition, _))) => self.reads.definition(&definition),
-                    Ok(None) => {
-                        let last = match expression {
-                            Expr::Identifier(ident) => Some(ident),
-                            Expr::CompoundIdentifier(parts) => parts.last(),
-                            _ => None,
-                        };
-                        if let Some(last) = last {
-                            self.whole_row(last);
-                        }
-                    }
-                    Err(_) => self.reads.unbind(),
+            Expr::Identifier(name) => self.reference(expression, name),
+            Expr::CompoundIdentifier(parts) => {
+                if let Some(name) = parts.last() {
+                    self.reference(expression, name);
                 }
             }
             Expr::QualifiedWildcard(name, _) => self.qualified_whole_row(name),
@@ -740,6 +693,21 @@ impl<DB: DatabaseLike> Visitor for Columns<'_, '_, '_, '_, DB> {
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         self.set_expr(&query.body);
+        ControlFlow::Continue(())
+    }
+
+    /// A statement writing rows reads through its targets, joins and `RETURNING` lists in
+    /// ways not followed column by column, so every guarded column it reaches counts.
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
+        if matches!(
+            statement,
+            Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Merge(_)
+        ) {
+            self.reads.unbind();
+        }
         ControlFlow::Continue(())
     }
 }
@@ -795,6 +763,11 @@ fn stored_ident(ident: &Ident) -> String {
     stored_identifier(&ident.value, ident.quote_style.is_some()).into_owned()
 }
 
+/// The name `table` is stored under, which a relation naming it without an alias exposes.
+fn stored_table_name<T: TableLike>(table: &T) -> String {
+    stored_identifier(table.table_name(), table.table_name_is_quoted()).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,6 +793,31 @@ mod tests {
                 .unresolved
                 .iter()
                 .any(|reason| reason.contains("held_elsewhere")),
+            "{:?}",
+            entry.unresolved
+        );
+    }
+
+    /// A guarded table the catalog does not hold is reported unresolved, so its columns are
+    /// read as unknown rather than as none.
+    #[test]
+    fn a_guarded_table_the_catalog_does_not_hold_leaves_the_policy_unresolved() {
+        let db = parse_schema(
+            "CREATE TABLE docs (id INT PRIMARY KEY);
+             CREATE POLICY unbound ON docs USING (id IN (SELECT id FROM a.b.c.members));",
+        )
+        .expect("parses");
+        let elsewhere = parse_schema("CREATE TABLE ghost (id INT PRIMARY KEY);").expect("parses");
+        let policy = db.policies().next().expect("the policy");
+        let classified =
+            ClassifiedPolicy::from_policy(policy, &db).expect("the policy is in its database");
+        let guarded = elsewhere.tables().next().expect("ghost");
+        let entry = read_set(&classified, guarded, policy, &db);
+        assert!(
+            entry
+                .unresolved
+                .iter()
+                .any(|reason| reason.contains("ghost")),
             "{:?}",
             entry.unresolved
         );
