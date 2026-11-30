@@ -426,10 +426,10 @@ impl<'q, 'db, DB: DatabaseLike> Lookup<'q, 'db, DB> {
         let mut present = Vec::new();
         for conjunct in split(alternative, BinaryOperator::And) {
             match conjunct {
-                Expr::IsNull(value) if !self.reads_row(value, db) => {
+                Expr::IsNull { expr: value, .. } if !self.reads_row(value, db) => {
                     absent.push(unparenthesize(value));
                 }
-                Expr::IsNotNull(value) if !self.reads_row(value, db) => {
+                Expr::IsNotNull { expr: value, .. } if !self.reads_row(value, db) => {
                     present.push(unparenthesize(value));
                 }
                 _ => present.extend(self.pins(conjunct, db).into_iter().map(|(_, value)| value)),

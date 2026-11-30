@@ -1133,7 +1133,7 @@ fn is_sql_current_user_keyword_expr(expr: &Expr) -> bool {
 ///
 /// The same test on a row column is a filter of its own and is not this.
 pub(crate) fn caller_presence(expr: &Expr, registry: &FunctionRegistry) -> Option<bool> {
-    let Expr::IsNotNull(inner) = unparenthesize(expr) else {
+    let Expr::IsNotNull { expr: inner, .. } = unparenthesize(expr) else {
         return None;
     };
     is_current_user_expr(inner, registry).then(|| {

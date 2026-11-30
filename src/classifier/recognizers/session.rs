@@ -520,8 +520,8 @@ fn scalar_in_constant_list(expr: &Expr, registry: &FunctionRegistry) -> Option<C
 /// renames the read raises on the values it cannot spell, so it is refused with them.
 fn absence_test(expr: &Expr, registry: &FunctionRegistry) -> Option<ClassifiedExpr> {
     let (tested, negated) = match expr {
-        Expr::IsNull(tested) => (tested, false),
-        Expr::IsNotNull(tested) => (tested, true),
+        Expr::IsNull { expr: tested, .. } => (tested, false),
+        Expr::IsNotNull { expr: tested, .. } => (tested, true),
         _ => return None,
     };
     if raises_when_unset(tested, registry) {
@@ -553,7 +553,8 @@ fn tells_presence(source: &DeclaredSource) -> bool {
 pub(crate) fn refused_absence_tests(expr: &Expr, registry: &FunctionRegistry) -> Vec<String> {
     let mut reasons: Vec<String> = Vec::new();
     let _ = sqlparser::ast::visit_expressions(expr, |node| {
-        let (Expr::IsNull(tested) | Expr::IsNotNull(tested)) = node else {
+        let (Expr::IsNull { expr: tested, .. } | Expr::IsNotNull { expr: tested, .. }) = node
+        else {
             return core::ops::ControlFlow::<()>::Continue(());
         };
         if let Some(reason) = absence_refusal(tested, registry) {
