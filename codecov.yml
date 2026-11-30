@@ -1,0 +1,7 @@
+codecov:
+  notify:
+    # CI uploads one report from the in-process suites and one from the container suites.
+    after_n_builds: 2
+
+comment:
+  after_n_builds: 2
