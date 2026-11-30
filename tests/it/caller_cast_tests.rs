@@ -8,7 +8,7 @@
 //! the request value already canonical for that type, and never on the row side.
 
 use rls2fga::parser::sql_parser::{SessionSetting, SetPacking, SettingValue};
-use rls2fga::translator::{Translation, TranslatorBuilder};
+use rls2fga::translator::{Translation, Translator, TranslatorBuilder};
 use rls2fga::types::ConfidenceLevel;
 use sqlparser::ast::DataType;
 
@@ -55,11 +55,11 @@ fn data_type(cast: &str) -> DataType {
     }
 }
 
-/// Translate `clause` as the read policy on `docs`, declaring each `(key, cast)` pair's
-/// key to hold the cast's type.
-fn translate(clause: &str, declared: &[(&str, &str)]) -> Translation {
-    let sql = format!("{TABLES} CREATE POLICY docs_read ON docs FOR SELECT USING ({clause});");
-    let db = support::deployment::db(&sql);
+fn schema(clause: &str) -> String {
+    format!("{TABLES} CREATE POLICY docs_read ON docs FOR SELECT USING ({clause});")
+}
+
+fn caller_translator(declared: &[(&str, &str)]) -> Translator {
     let cast_of = |key: &str| {
         declared
             .iter()
@@ -97,6 +97,12 @@ fn translate(clause: &str, declared: &[(&str, &str)]) -> Translation {
     TranslatorBuilder::new(support::deployment::deployment(settings))
         .with_min_confidence(ConfidenceLevel::B)
         .build()
+}
+
+/// Translate a read policy with the declared request types.
+fn translate(clause: &str, declared: &[(&str, &str)]) -> Translation {
+    let db = support::deployment::db(&schema(clause));
+    caller_translator(declared)
         .translate(&db)
         .expect("translation plans")
 }
@@ -119,6 +125,74 @@ const NONE: Declarations = &[];
 const USER_INTEGER: Declarations = &[("app.user_id", "integer")];
 const USER_UUID: Declarations = &[("app.user_id", "uuid")];
 const TENANT_UUID: Declarations = &[("app.tenant", "uuid")];
+
+const REFUSAL_CLAUSES: [&str; 2] = [
+    "owner = current_setting('app.user_id', true)::integer::text",
+    "owner_int = int_uid()",
+];
+
+fn refusal_translator() -> Translator {
+    TranslatorBuilder::new(support::deployment::deployment([
+        support::deployment::caller("app.user_id"),
+    ]))
+    .with_min_confidence(ConfidenceLevel::D)
+    .build()
+}
+
+fn role_schema() -> String {
+    std::fs::read_to_string("tests/fixtures/role_in_list/input.sql")
+        .expect("fixture schema")
+        .replace(
+            "get_owner_role(auth_current_user_id(), owner_id)",
+            "get_owner_role(current_setting('app.user_id', true)::uuid, owner_id)",
+        )
+}
+
+fn role_translator(value: SettingValue) -> Translator {
+    let registry = std::fs::read_to_string("tests/fixtures/role_in_list/function_registry.json")
+        .expect("fixture registry");
+    TranslatorBuilder::new(support::deployment::deployment([SessionSetting::value(
+        "app.user_id",
+        value,
+    )
+    .expect("a caller name")]))
+    .with_min_confidence(ConfidenceLevel::B)
+    .with_registry_json(&registry)
+    .expect("registry loads")
+    .build()
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
+    let cases = CASES
+        .iter()
+        .enumerate()
+        .map(
+            |(index, (clause, declared, _))| support::catalog::CatalogCase {
+                name: format!("caller_cast/{index}/{clause}/{declared:?}"),
+                schema: format!("{}{}", support::deployment::ROLES, schema(clause)),
+                translator: caller_translator(declared),
+                session_time_zone: None,
+            },
+        );
+    let refusals = REFUSAL_CLAUSES
+        .into_iter()
+        .map(|clause| support::catalog::CatalogCase {
+            name: format!("caller_cast/refusal/{clause}"),
+            schema: format!("{}{}", support::deployment::ROLES, schema(clause)),
+            translator: refusal_translator(),
+            session_time_zone: None,
+        });
+    let roles = [DataType::Text, DataType::Uuid]
+        .into_iter()
+        .map(|data_type| support::catalog::CatalogCase {
+            name: format!("caller_cast/role/{data_type}"),
+            schema: format!("{}{}", support::deployment::ROLES, role_schema()),
+            translator: role_translator(SettingValue::Caller(data_type)),
+            session_time_zone: None,
+        });
+    cases.chain(refusals).chain(roles).collect()
+}
 
 /// Every reader of a request value, each spelling paired with the declaration that
 /// decides it. A refused spelling sits beside the accepted one it differs from by one
@@ -263,24 +337,24 @@ const CASES: &[(&str, Declarations, bool)] = &[
     ("current_setting('app.tenant', true) = '7'", NONE, true),
     ("current_setting('app.tenant', true)::integer = '7'", &[("app.tenant", "integer")], false),
     ("current_setting('app.tenant', true) = '07'::integer::text", NONE, false),
-    // A literal already spelled as the type's canonical output is what `PostgreSQL` compares,
-    // whether the read's cast coerces it or its own cast does. The request side still needs
-    // its declaration, and any other spelling of the same uuid stays refused.
+    // `PostgreSQL` stores a literal cast to uuid as the type's canonical output, whether the
+    // read's cast coerces it or its own cast does, so every spelling it accepts compares as
+    // that output. The request side still needs its declaration.
     ("current_setting('app.tenant', true)::uuid = '00000000-0000-0000-0000-000000000000'", TENANT_UUID, true),
     ("current_setting('app.tenant', true)::uuid = '00000000-0000-0000-0000-000000000000'", NONE, false),
     ("current_setting('app.tenant', true)::uuid = '00000000-0000-0000-0000-000000000000'::uuid", TENANT_UUID, true),
     ("(SELECT current_setting('app.tenant', true)::uuid) = '00000000-0000-0000-0000-000000000000'", TENANT_UUID, true),
     // A call is compared as the type it returns, so a literal beside it is coerced too.
     ("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' = app_tenant()", TENANT_UUID, true),
-    ("'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' = app_tenant()", TENANT_UUID, false),
-    ("'{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}' = app_tenant()", TENANT_UUID, false),
+    ("'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' = app_tenant()", TENANT_UUID, true),
+    ("'{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}' = app_tenant()", TENANT_UUID, true),
     ("tenant_text() = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'", NONE, true),
     ("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' IN (SELECT subjects())", &[("app.subjects", "uuid")], true),
-    ("'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' IN (SELECT subjects())", &[("app.subjects", "uuid")], false),
-    ("current_setting('app.tenant', true)::uuid = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'", TENANT_UUID, false),
-    ("current_setting('app.tenant', true)::uuid = '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'", TENANT_UUID, false),
-    ("current_setting('app.tenant', true)::uuid = 'a0eebc999c0b4ef8bb6d6bb9bd380a11'", TENANT_UUID, false),
-    ("current_setting('app.tenant', true) = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid::text", NONE, false),
+    ("'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' IN (SELECT subjects())", &[("app.subjects", "uuid")], true),
+    ("current_setting('app.tenant', true)::uuid = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'", TENANT_UUID, true),
+    ("current_setting('app.tenant', true)::uuid = '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'", TENANT_UUID, true),
+    ("current_setting('app.tenant', true)::uuid = 'a0eebc999c0b4ef8bb6d6bb9bd380a11'", TENANT_UUID, true),
+    ("current_setting('app.tenant', true) = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid::text", NONE, true),
     ("current_setting('app.tenant', true) = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid::text", NONE, true),
     (
         "'00000000-0000-0000-0000-000000000000' = ANY (string_to_array(current_setting('app.subjects', true), ',')::uuid[])",
@@ -290,7 +364,7 @@ const CASES: &[(&str, Declarations, bool)] = &[
     (
         "'00000000-0000-0000-0000-00000000000A' = ANY (string_to_array(current_setting('app.subjects', true), ',')::uuid[])",
         &[("app.subjects", "uuid")],
-        false,
+        true,
     ),
     // P21, the declared value differing from a constant, the casts judged as for `=`.
     ("current_setting('app.tenant', true) <> '7'", NONE, true),
@@ -315,7 +389,7 @@ const CASES: &[(&str, Declarations, bool)] = &[
     (
         "current_setting('app.tenant', true)::uuid IN ('00000000-0000-0000-0000-000000000000', 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')",
         TENANT_UUID,
-        false,
+        true,
     ),
     // The caller's presence beside a rule, which a cast turns into a filter of its own.
     (
@@ -343,7 +417,7 @@ fn every_request_reader_refuses_a_cast_that_can_rename_the_value() {
 
 /// A wrapper whose body reads a setting a request may leave unset through `NULLIF(_, '')`
 /// returns its own type, so a literal compared with a call to it is coerced into that type
-/// like one compared with any other wrapper.
+/// and stored as its canonical output, like one compared with any other wrapper.
 #[test]
 fn a_literal_beside_an_emptied_wrapper_is_judged_by_its_return_type() {
     let translate = |literal: &str| {
@@ -368,7 +442,7 @@ fn a_literal_beside_an_emptied_wrapper_is_judged_by_its_return_type() {
     assert!(translated_faithfully(translate(
         "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
     )));
-    assert!(!translated_faithfully(translate(
+    assert!(translated_faithfully(translate(
         "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"
     )));
 }
@@ -376,27 +450,12 @@ fn a_literal_beside_an_emptied_wrapper_is_judged_by_its_return_type() {
 /// P2, a role function handed the caller.
 #[test]
 fn a_role_function_takes_the_caller_only_through_a_declared_cast() {
-    let schema = std::fs::read_to_string("tests/fixtures/role_in_list/input.sql")
-        .expect("fixture schema")
-        .replace(
-            "get_owner_role(auth_current_user_id(), owner_id)",
-            "get_owner_role(current_setting('app.user_id', true)::uuid, owner_id)",
-        );
-    let registry = std::fs::read_to_string("tests/fixtures/role_in_list/function_registry.json")
-        .expect("fixture registry");
+    let schema = role_schema();
     let db = support::deployment::db(&schema);
     let translate = |value: SettingValue| {
-        TranslatorBuilder::new(support::deployment::deployment([SessionSetting::value(
-            "app.user_id",
-            value,
-        )
-        .expect("a caller name")]))
-        .with_min_confidence(ConfidenceLevel::B)
-        .with_registry_json(&registry)
-        .expect("registry loads")
-        .build()
-        .translate(&db)
-        .expect("translation plans")
+        role_translator(value)
+            .translate(&db)
+            .expect("translation plans")
     };
     let refused = |translation: &Translation| {
         translation
@@ -415,17 +474,9 @@ fn a_role_function_takes_the_caller_only_through_a_declared_cast() {
 fn a_refusal_names_the_type_to_declare() {
     use rls2fga::classifier::patterns::{PatternClass, UnclassifiedExpr};
 
-    for clause in [
-        "owner = current_setting('app.user_id', true)::integer::text",
-        "owner_int = int_uid()",
-    ] {
-        let sql = format!("{TABLES} CREATE POLICY docs_read ON docs FOR SELECT USING ({clause});");
-        let db = support::deployment::db(&sql);
-        let classified = TranslatorBuilder::new(support::deployment::deployment([
-            support::deployment::caller("app.user_id"),
-        ]))
-        .build()
-        .classify(&db);
+    for clause in REFUSAL_CLAUSES {
+        let db = support::deployment::db(&schema(clause));
+        let classified = refusal_translator().classify(&db);
         let pattern = classified
             .iter()
             .find(|policy| policy.name() == "docs_read")

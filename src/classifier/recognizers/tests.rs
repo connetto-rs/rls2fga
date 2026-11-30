@@ -633,7 +633,7 @@ fn recognize_p4_exists_supports_extra_predicates_and_negation() {
             && user_column == "user_id"
             && extra_predicates
                 .sql()
-                .is_some_and(|s| s.contains("role = 'admin'"))
+                .is_some_and(|s| s.contains(r#""role" = CAST('admin' AS TEXT)"#))
     ));
 }
 
@@ -703,7 +703,7 @@ fn recognize_p4_with_alias_and_the_caller_strips_correlated_predicates() {
             && user_column == "user_id"
             && extra_predicates
                 .sql()
-                .is_some_and(|s| s == "role = 'admin'")
+                .is_some_and(|s| s == r#"("role" = CAST('admin' AS TEXT))"#)
     ));
 }
 
@@ -836,7 +836,7 @@ fn recognize_p4_supports_function_wrapped_membership_predicates_without_alias_le
                 .sql()
                 .is_some_and(|s| {
                     let lower = s.to_ascii_lowercase();
-                    lower.contains("lower(role) = 'admin'")
+                    lower.contains(r#"lower("role") = cast('admin' as text)"#)
                         && !lower.contains("dm.")
                         && !lower.contains("docs.")
                 })
@@ -1641,7 +1641,7 @@ fn a_residual_over_an_unrestricted_relation_is_recognized() {
     let db = papers_schema("");
     let sql = recognized_residual_sql(&db, &average_weight_membership());
     assert!(
-        sql.contains("avg(weight)") && sql.contains("paper_shares"),
+        sql.contains("avg(paper_shares.weight)") && sql.contains("paper_shares"),
         "the residual keeps its aggregate for the tuple query, got: {sql}"
     );
 }
@@ -1672,7 +1672,7 @@ fn a_residual_over_a_relation_with_an_inert_policy_is_recognized() {
     );
     let sql = recognized_residual_sql(&db, &average_weight_membership());
     assert!(
-        sql.contains("avg(weight)"),
+        sql.contains("avg(paper_shares.weight)"),
         "policy presence is not the test, got: {sql}"
     );
 }
@@ -1683,7 +1683,7 @@ fn a_residual_over_a_forced_but_disabled_relation_is_recognized() {
     let db = papers_schema("ALTER TABLE paper_shares FORCE ROW LEVEL SECURITY;");
     let sql = recognized_residual_sql(&db, &average_weight_membership());
     assert!(
-        sql.contains("avg(weight)"),
+        sql.contains("avg(paper_shares.weight)"),
         "FORCE alone activates nothing, got: {sql}"
     );
 }
@@ -1705,7 +1705,7 @@ fn a_residual_reading_a_third_unrestricted_relation_is_recognized() {
         ),
     );
     assert!(
-        sql.contains("max(cutoff)") && sql.contains("tiers"),
+        sql.contains("max(tiers.cutoff)") && sql.contains("tiers"),
         "the third relation's read rides the tuple query, got: {sql}"
     );
 }
@@ -2080,7 +2080,7 @@ fn a_residual_casting_between_exact_numbers_is_recognized() {
         ),
     );
     assert!(
-        sql.contains("avg(weight)"),
+        sql.contains("avg(paper_shares.weight)"),
         "the dumped cast keeps the exemption, got: {sql}"
     );
 }
@@ -2215,7 +2215,7 @@ fn a_recognized_residual_qualifies_its_nested_relation() {
     let db = papers_schema("");
     let sql = recognized_residual_sql(&db, &average_weight_membership());
     assert!(
-        sql.contains(r#"FROM "public"."paper_shares""#),
+        sql.contains(r#"FROM "public".paper_shares"#),
         "the residual names the relation as the scan names it, got: {sql}"
     );
 }
@@ -2326,7 +2326,7 @@ fn recognize_p4_allows_single_source_unqualified_extra_predicate() {
         PatternClass::P4ExistsMembership(ExistsMembership { extra_predicates, .. })
             if extra_predicates
                 .sql()
-                .is_some_and(|s| s.to_ascii_lowercase().contains("role = 'admin'"))
+                .is_some_and(|s| s.to_ascii_lowercase().contains(r#""role" = cast('admin' as text)"#))
     ));
 }
 
@@ -3457,18 +3457,28 @@ CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(proj
 
 #[test]
 fn is_attribute_check_recognizes_like_ilike_in_list_and_null_forms() {
-    // LIKE and ILIKE are now attribute checks (Phase 3g).
-    let like_expr = parse_expr("status LIKE 'draft%'");
-    assert_eq!(
-        is_attribute_check(&like_expr),
-        Some(ColumnName::from_stored("status"))
-    );
-
-    let ilike_name_expr = parse_expr("name ILIKE '%admin%'");
-    assert_eq!(
-        is_attribute_check(&ilike_name_expr),
-        Some(ColumnName::from_stored("name"))
-    );
+    for spelling in [
+        "status LIKE 'draft%'",
+        "status ~~ 'draft%'",
+        "status ~~ 'draft%'::text",
+    ] {
+        assert_eq!(
+            is_attribute_check(&parse_expr(spelling)),
+            Some(ColumnName::from_stored("status")),
+            "{spelling}",
+        );
+    }
+    for spelling in [
+        "name ILIKE '%admin%'",
+        "name ~~* '%admin%'",
+        "name ~~* '%admin%'::text",
+    ] {
+        assert_eq!(
+            is_attribute_check(&parse_expr(spelling)),
+            Some(ColumnName::from_stored("name")),
+            "{spelling}",
+        );
+    }
 
     // IN list with all literals is an attribute check.
     let in_expr = parse_expr("status IN ('active', 'pending')");
@@ -3483,6 +3493,18 @@ fn is_attribute_check_recognizes_like_ilike_in_list_and_null_forms() {
         is_attribute_check(&is_null_expr),
         Some(ColumnName::from_stored("deleted_at"))
     );
+
+    for spelling in [
+        "status NOT LIKE 'draft%'",
+        "status !~~ 'draft%'::text",
+        "name NOT ILIKE '%admin%'",
+        "name !~~* '%admin%'::text",
+    ] {
+        assert!(
+            is_attribute_check(&parse_expr(spelling)).is_none(),
+            "{spelling}"
+        );
+    }
 
     // Negated forms are NOT attribute checks (they restrict, not grant).
     let negated_in = parse_expr("status NOT IN ('active', 'pending')");
@@ -5535,7 +5557,7 @@ fn a_residual_comparing_an_inexact_column_to_a_literal_is_recognized() {
         &review_membership("s.weight > 3 AND s.weight > (SELECT max(cutoff) FROM tiers)"),
     );
     assert!(
-        sql.contains("weight > 3"),
+        sql.contains("weight > CAST(3 AS DOUBLE PRECISION)"),
         "a stored number against a constant needs no session, got: {sql}"
     );
 }

@@ -1,3 +1,6 @@
+pub(crate) mod canonical;
+/// The spellings a catalog's deparse gives a policy clause.
+pub(crate) mod deparsed;
 /// SQL expression helpers used across classifier and generator code paths.
 pub mod expr;
 /// Heuristic analysis of SQL function bodies to infer their semantic role.

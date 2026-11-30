@@ -1,7 +1,107 @@
-use rls2fga::parser::sql_parser::parse_schema;
+use rls2fga::parser::sql_parser::{parse_schema, SchemaError};
 use sql_traits::prelude::*;
 
 use crate::support;
+use crate::support::catalog::CatalogCase;
+
+const OWNED_TABLE: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);";
+const OTHER_TABLE: &str = "CREATE TABLE notes(id UUID PRIMARY KEY);";
+const REACHABLE_POLICY: &str = "CREATE SCHEMA app;\
+         SET search_path TO app;\
+         CREATE TABLE app.docs(id INT, owner_id INT);\
+         ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;\
+         CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = 1);";
+
+const ALTER_POLICY: &str = "ALTER POLICY docs_sel ON docs USING (FALSE);";
+const RENAME_POLICY: &str = "ALTER POLICY docs_sel ON docs RENAME TO docs_select;";
+const GRANTS: [&str; 5] = [
+    "GRANT SELECT ON docs TO app;",
+    "GRANT SELECT, INSERT, UPDATE, DELETE ON docs TO app;",
+    "GRANT SELECT ON ALL TABLES IN SCHEMA public TO app;",
+    "GRANT USAGE ON SCHEMA public TO app;",
+    "REVOKE ALL ON docs FROM app;",
+];
+
+fn owned_policy_schema(owner_type: &str, operation: &str) -> String {
+    format!(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id {owner_type});
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+{operation}
+"
+    )
+}
+
+fn grant_schema(grant: &str, declare_role: bool) -> String {
+    let declaration = if declare_role { "CREATE ROLE app;" } else { "" };
+    format!("{declaration}{}", owned_policy_schema("TEXT", grant))
+}
+
+fn dumped_constraint_case() -> CatalogCase {
+    let schema = r"
+CREATE TABLE docs (id UUID NOT NULL, owner TEXT);
+CREATE TABLE doc_members (id UUID NOT NULL, doc_id UUID, user_id TEXT);
+CREATE TABLE archived_docs (stale BOOLEAN) INHERITS (docs);
+ALTER TABLE ONLY docs ADD CONSTRAINT docs_pkey PRIMARY KEY (id);
+ALTER TABLE ONLY doc_members ADD CONSTRAINT doc_members_pkey PRIMARY KEY (id);
+ALTER TABLE ONLY doc_members ADD CONSTRAINT doc_members_doc_id_fkey FOREIGN KEY (doc_id) REFERENCES docs(id);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT
+  USING (EXISTS (
+    SELECT 1 FROM doc_members m
+    WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
+";
+    CatalogCase {
+        name: "parser/dumped_constraint".into(),
+        schema: format!("{}{schema}", support::deployment::ROLES),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
+    let mut cases = vec![dumped_constraint_case()];
+    for (name, schema) in [
+        ("owned_table", OWNED_TABLE),
+        ("other_table", OTHER_TABLE),
+        ("reachable_policy", REACHABLE_POLICY),
+    ] {
+        cases.push(CatalogCase {
+            name: format!("parser/{name}"),
+            schema: schema.into(),
+            translator: support::deployment::translator_builder().build(),
+            session_time_zone: None,
+        });
+    }
+    for (name, schema) in [
+        (
+            "altered_policy".to_string(),
+            owned_policy_schema("TEXT", ALTER_POLICY),
+        ),
+        (
+            "renamed_policy".to_string(),
+            owned_policy_schema("TEXT", RENAME_POLICY),
+        ),
+    ]
+    .into_iter()
+    .chain(
+        GRANTS
+            .into_iter()
+            .enumerate()
+            .map(|(index, grant)| (format!("declared_grant_{index}"), grant_schema(grant, true))),
+    ) {
+        cases.push(CatalogCase {
+            name: format!("parser/{name}"),
+            schema,
+            translator: support::deployment::translator_builder().build(),
+            session_time_zone: None,
+        });
+    }
+    cases
+}
 
 fn table<'db, DB: DatabaseLike>(db: &'db DB, name: &str) -> Option<&'db DB::Table> {
     db.table_by_target(TargetName::new(name, false), IdentifierCase::AsWritten)
@@ -133,18 +233,11 @@ fn parse_emi_rls_enabled() {
     assert_eq!(rls_tables[0].table_name(), "ownables");
 }
 
-/// `ALTER POLICY ... USING` supersedes the expression the policy was created with, and
-/// the model has to follow it. Using the original instead is an over-grant whenever the
-/// alteration narrowed the policy, which is why the schema used to be refused outright.
+/// An altered policy exposes its replacement expression.
 #[test]
 fn a_policy_expression_altered_after_creation_is_the_one_translated() {
-    let sql = "
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-ALTER POLICY docs_sel ON docs USING (FALSE);
-";
-    let db = parse_schema(sql).expect("an altered policy no longer refuses the schema");
+    let db = parse_schema(&owned_policy_schema("TEXT", ALTER_POLICY))
+        .expect("the altered policy parses");
     let policy = db.policies().next().expect("the policy survives the alter");
     assert_eq!(
         policy
@@ -161,13 +254,8 @@ ALTER POLICY docs_sel ON docs USING (FALSE);
 /// what `PostgreSQL` enforces.
 #[test]
 fn renaming_a_policy_is_still_accepted() {
-    let sql = "
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-ALTER POLICY docs_sel ON docs RENAME TO docs_select;
-";
-    parse_schema(sql).expect("a rename does not change the expression");
+    parse_schema(&owned_policy_schema("TEXT", RENAME_POLICY))
+        .expect("a rename does not change the expression");
 }
 
 /// Roles are cluster objects that `pg_dump` never emits, so a dumped schema grants to
@@ -175,20 +263,26 @@ ALTER POLICY docs_sel ON docs RENAME TO docs_select;
 /// statement it would ignore must not refuse the schema.
 #[test]
 fn a_grant_naming_a_role_the_schema_does_not_create_is_accepted() {
-    const SCHEMA: &str = "
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-";
-    for dcl in [
-        "GRANT SELECT ON docs TO app;",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON docs TO app;",
-        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO app;",
-        "GRANT USAGE ON SCHEMA public TO app;",
-        "REVOKE ALL ON docs FROM app;",
-    ] {
-        parse_schema(&format!("{SCHEMA}{dcl}\n"))
-            .unwrap_or_else(|error| panic!("`{dcl}` must not refuse the schema: {error}"));
+    for grant in GRANTS {
+        for declare_role in [false, true] {
+            parse_schema(&grant_schema(grant, declare_role))
+                .unwrap_or_else(|error| panic!("`{grant}` must not refuse the schema {error}"));
+        }
+    }
+}
+
+#[test]
+fn an_invalid_policy_is_rejected_before_alter_rename_or_grant() {
+    for operation in [ALTER_POLICY, RENAME_POLICY].into_iter().chain(GRANTS) {
+        assert!(
+            matches!(
+                parse_schema(&owned_policy_schema("UUID", operation)),
+                Err(SchemaError::Schema(
+                    sql_traits::errors::Error::UnresolvedOperator { .. }
+                ))
+            ),
+            "{operation}"
+        );
     }
 }
 
@@ -299,9 +393,8 @@ fn no_schema_lookup_fails_on_any_fixture() {
 /// `db_lookup` and the generator are covering a condition that can genuinely arise.
 #[test]
 fn a_table_queried_against_another_database_is_reported() {
-    let owning = parse_schema("CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);")
-        .expect("schema should parse");
-    let other = parse_schema("CREATE TABLE notes(id UUID PRIMARY KEY);").expect("schema parses");
+    let owning = parse_schema(OWNED_TABLE).expect("schema should parse");
+    let other = parse_schema(OTHER_TABLE).expect("schema parses");
 
     let docs = table(&owning, "docs").expect("docs table");
     assert!(
@@ -337,14 +430,7 @@ fn a_policy_naming_a_table_the_search_path_cannot_reach_is_refused() {
     );
 
     // The same schema with the path that makes the reference legal.
-    parse_schema(
-        "CREATE SCHEMA app;\
-         SET search_path TO app;\
-         CREATE TABLE app.docs(id INT, owner_id INT);\
-         ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;\
-         CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = 1);",
-    )
-    .expect("the path makes the reference resolve");
+    parse_schema(REACHABLE_POLICY).expect("the path makes the reference resolve");
 }
 
 /// A foreign key the schema does not satisfy is refused. Downstream inference resolves
@@ -381,25 +467,11 @@ fn a_foreign_key_the_schema_does_not_satisfy_is_refused() {
 /// schema's keys resolve instead of refusing the whole input.
 #[test]
 fn the_dumped_constraint_spelling_parses_and_translates() {
-    let db = support::deployment::db(
-        r"
-CREATE TABLE docs (id UUID NOT NULL, owner TEXT);
-CREATE TABLE doc_members (id UUID NOT NULL, doc_id UUID, user_id TEXT);
-CREATE TABLE archived_docs (stale BOOLEAN) INHERITS (docs);
-ALTER TABLE ONLY docs ADD CONSTRAINT docs_pkey PRIMARY KEY (id);
-ALTER TABLE ONLY doc_members ADD CONSTRAINT doc_members_pkey PRIMARY KEY (id);
-ALTER TABLE ONLY doc_members ADD CONSTRAINT doc_members_doc_id_fkey FOREIGN KEY (doc_id) REFERENCES docs(id);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT
-  USING (EXISTS (
-    SELECT 1 FROM doc_members m
-    WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
-",
-    );
-    let translation = support::deployment::translator_builder()
-        .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
-        .build()
-        .translate(&db)
+    let case = dumped_constraint_case();
+    let database = case.source().expect("schema should parse");
+    let translation = case
+        .translator
+        .translate(&database)
         .expect("translation should plan");
     let dsl = translation.outputs_accepting_gaps().model();
     assert!(

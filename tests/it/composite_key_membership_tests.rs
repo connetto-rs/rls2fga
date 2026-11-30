@@ -39,12 +39,14 @@ fn parse(sql: &str) -> ParserDB {
     db(sql)
 }
 
-fn translation(db: &ParserDB) -> Translation {
+fn translator() -> rls2fga::translator::Translator {
     translator_builder()
         .with_min_confidence(ConfidenceLevel::B)
         .build()
-        .translate(db)
-        .expect("translation plans")
+}
+
+fn translation(db: &ParserDB) -> Translation {
+    translator().translate(db).expect("translation plans")
 }
 
 fn below_threshold_notes(translation: &Translation) -> Vec<String> {
@@ -203,4 +205,22 @@ fn a_composite_fk_membership_names_the_referenced_parent_by_its_whole_key() {
             && tuples.contains(r#"'|' || CASE WHEN "project_id""#),
         "the parent object carries both host columns in its key's order:\n{tuples}"
     );
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
+    [
+        ("one_column", ONE_COLUMN),
+        ("two_columns", TWO_COLUMNS),
+        ("sql_residual", TWO_COLUMNS_SQL_RESIDUAL),
+        ("foreign_key_parent", COMPOSITE_FK_PARENT),
+    ]
+    .into_iter()
+    .map(|(name, schema)| crate::support::catalog::CatalogCase {
+        name: format!("composite_key_membership/{name}"),
+        schema: format!("{}{schema}", crate::support::deployment::ROLES),
+        translator: translator(),
+        session_time_zone: None,
+    })
+    .collect()
 }

@@ -19,8 +19,8 @@ use crate::support;
 use crate::support::deployment::{caller, delimited_set};
 
 use crate::support::footgun::{
-    QUOTED_NESTED_MEMBERSHIP_SCHEMA, TWO_MEMBERSHIP_COLUMNS_SCHEMA, TWO_ROLE_THRESHOLD_REGISTRY,
-    TWO_ROLE_THRESHOLD_SCHEMA,
+    expect_action_answer, QUOTED_NESTED_MEMBERSHIP_SCHEMA, TWO_MEMBERSHIP_COLUMNS_SCHEMA,
+    TWO_ROLE_THRESHOLD_REGISTRY, TWO_ROLE_THRESHOLD_SCHEMA,
 };
 use crate::support::parity::{assert_agrees, ClauseKind, Cluster, ParityCase, Principal, Side};
 use crate::support::EXPIRING_SHARE_SCHEMA;
@@ -155,6 +155,7 @@ async fn every_parity_case_agrees() {
             a_plain_and_a_gated_read_of_the_same_join_table_do_not_share_access,
             a_command_revoked_from_the_owner_is_denied,
             a_grant_to_a_quoted_public_reaches_every_role,
+            a_grant_to_a_named_public_is_scoped_to_that_role,
         ]
     ];
     let total = cases.len();
@@ -1185,30 +1186,14 @@ fn translated(case: &ParityCase) -> Translation {
         .expect("the case translation plans")
 }
 
-/// The answer a type gives one statement, as the consumer reads it.
-fn answer<'a>(
-    planned: &'a Translation,
-    type_name: &str,
-    statement: ActionStatement,
-) -> &'a ActionAnswer {
-    planned
-        .action_relations()
-        .iter()
-        .find(|entry| entry.type_name.as_str() == type_name && entry.statement == statement)
-        .map_or_else(
-            || panic!("{type_name} answers {statement:?}"),
-            |entry| &entry.answer,
-        )
-}
-
 /// Whether the answer is the local grant, which no row or request condition can take away.
 fn unrestricted(planned: &Translation, type_name: &str, statement: ActionStatement) -> bool {
-    answer(planned, type_name, statement) == &ActionAnswer::Unrestricted
+    expect_action_answer(planned, type_name, statement) == &ActionAnswer::Unrestricted
 }
 
 /// Whether the answer stays a relation a request can satisfy.
 fn judged(planned: &Translation, type_name: &str, statement: ActionStatement) -> bool {
-    match answer(planned, type_name, statement) {
+    match expect_action_answer(planned, type_name, statement) {
         ActionAnswer::Judged(_) => true,
         other => panic!("{type_name} answers {statement:?} as {other:?}, not judged"),
     }
@@ -1216,7 +1201,7 @@ fn judged(planned: &Translation, type_name: &str, statement: ActionStatement) ->
 
 /// Whether the model refuses the statement for every row.
 fn denied(planned: &Translation, type_name: &str, statement: ActionStatement) -> bool {
-    answer(planned, type_name, statement) == &ActionAnswer::Denied
+    expect_action_answer(planned, type_name, statement) == &ActionAnswer::Denied
 }
 
 const OWNERSHIP: &str = "
@@ -6525,4 +6510,39 @@ GRANT SELECT ON notes TO "public";
         support::parity::assert_postgres(&case, &run, subject, object, statement, allowed);
     }
     assert_agrees(&case, &run);
+}
+
+async fn a_grant_to_a_named_public_is_scoped_to_that_role(cluster: Arc<Cluster>) {
+    for role in ["PUBLIC", "Public", "pUbLiC"] {
+        let case = ParityCase::reading(
+            &format!("runner-named-public-{role}"),
+            &format!(
+                r#"
+CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY notes_all ON notes USING (true) WITH CHECK (true);
+GRANT SELECT ON notes TO "{role}";
+GRANT UPDATE (body) ON notes TO "{role}";
+"#
+            ),
+            &["INSERT INTO notes(id, body) VALUES ('n1', 'one')"],
+            vec![
+                Principal::as_role("reader", "reader"),
+                Principal::as_role("auditor", "auditor"),
+            ],
+        )
+        .after(&[&format!(
+            r#"CREATE ROLE "{role}" NOLOGIN;
+CREATE ROLE reader LOGIN;
+CREATE ROLE auditor LOGIN;
+GRANT "{role}" TO reader;"#
+        )])
+        .updating("notes", "body = 'changed'");
+        let run = support::parity::run(&cluster, &case).await;
+        for statement in [ActionStatement::Select, ActionStatement::Update] {
+            support::parity::assert_postgres(&case, &run, "reader", "notes:n1", statement, true);
+            support::parity::assert_postgres(&case, &run, "auditor", "notes:n1", statement, false);
+        }
+        assert_agrees(&case, &run);
+    }
 }

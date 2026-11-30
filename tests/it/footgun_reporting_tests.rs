@@ -14,14 +14,7 @@ use crate::support::footgun::{
 /// and turn the rest of the identifier into an executable statement.
 #[test]
 fn generated_comments_cannot_escape_into_executable_sql() {
-    let db = db_of(
-        "CREATE TABLE docs(id UUID PRIMARY KEY);\n\
-         CREATE TABLE \"doc_mem\nSELECT 1; --\"(doc_id UUID, user_id TEXT);\n\
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-         CREATE POLICY docs_sel ON docs FOR SELECT USING (EXISTS (\n\
-           SELECT 1 FROM \"doc_mem\nSELECT 1; --\" m\n\
-           WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));\n",
-    );
+    let db = db_of(COMMENT_MEMBERS);
     let outputs = translator(ConfidenceLevel::A)
         .translate(&db)
         .expect("translation should plan")
@@ -58,12 +51,7 @@ fn generated_comments_cannot_escape_into_executable_sql() {
 /// model instead implies unrestricted access.
 #[test]
 fn rls_enabled_table_without_policies_denies_every_command() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-",
-    );
+    let db = db_of(NO_POLICIES);
     let model = translator(ConfidenceLevel::A)
         .translate(&db)
         .expect("translation should plan")
@@ -87,13 +75,7 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 /// `FOR INSERT`-only RLS makes the table unreadable.
 #[test]
 fn command_without_permissive_policy_is_denied() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (owner_id = current_setting('app.user_id', true));
-",
-    );
+    let db = db_of(INSERT_ONLY);
     let model = translator(ConfidenceLevel::A)
         .translate(&db)
         .expect("translation should plan")
@@ -118,13 +100,7 @@ CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (owner_id = current_setting
 /// A table whose only policy is dropped must still be denied, not omitted.
 #[test]
 fn table_whose_only_policy_is_filtered_denies_every_command() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, tenant TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_tenant ON docs FOR ALL USING (tenant = current_setting('app.tenant'));
-",
-    );
+    let db = db_of(FILTERED_POLICY);
     let model = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -145,13 +121,7 @@ CREATE POLICY docs_tenant ON docs FOR ALL USING (tenant = current_setting('app.t
 /// denies it, which is the opposite of the truth.
 #[test]
 fn a_command_denied_only_by_filtering_is_not_reported_as_unpolicied() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, is_public BOOLEAN);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_pub ON docs FOR SELECT USING (is_public = TRUE);
-",
-    );
+    let db = db_of(PUBLIC_POLICY);
     let model = translator(ConfidenceLevel::A)
         .translate(&db)
         .expect("translation should plan")
@@ -179,14 +149,7 @@ CREATE POLICY docs_pub ON docs FOR SELECT USING (is_public = TRUE);
 /// operator still loses a policy they wrote.
 #[test]
 fn report_names_dropped_permissive_policies_and_their_reason() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, tenant TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_tenant ON docs FOR SELECT USING (tenant = current_setting('app.tenant'));
-",
-    );
+    let db = db_of(DROPPED_TENANT);
     let translator = translator(ConfidenceLevel::B);
     let _classified = translator.classify(&db);
     let model = translator
@@ -209,14 +172,7 @@ CREATE POLICY docs_tenant ON docs FOR SELECT USING (tenant = current_setting('ap
 /// pattern" sends them re-reading a clause the translator could have named.
 #[test]
 fn report_names_the_function_call_that_defeated_recognition() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, status TEXT);
-CREATE FUNCTION tenant_of(UUID) RETURNS TEXT LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (tenant_of(owner_id) = 'acme');
-",
-    );
+    let db = db_of(TENANT_FUNCTION);
     let translator = translator(ConfidenceLevel::B);
     let _classified = translator.classify(&db);
     let model = translator
@@ -239,15 +195,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (tenant_of(owner_id) = 'acme');
 /// the only place its loss is visible.
 #[test]
 fn report_enumerates_policies_dropped_by_confidence_filtering() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, tenant TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_tenant ON docs AS RESTRICTIVE FOR SELECT
-  USING (tenant = current_setting('app.tenant'));
-",
-    );
+    let db = db_of(FILTERED_BARRIER);
     let translator = translator(ConfidenceLevel::B);
     let _classified = translator.classify(&db);
     let model = translator
@@ -272,14 +220,7 @@ CREATE POLICY docs_tenant ON docs AS RESTRICTIVE FOR SELECT
 /// The guard is a `LIKE`, a shape the translator leaves to the application.
 #[test]
 fn one_clause_is_reported_once_even_when_it_covers_two_phases() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, status TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true) AND status LIKE 'live%');
-CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id', true) AND status LIKE 'live%');
-",
-    );
+    let db = db_of(TWO_PHASE_GUARD);
     let model = translator(ConfidenceLevel::D)
         .translate(&db)
         .expect("translation should plan")
@@ -306,17 +247,17 @@ CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app
 #[test]
 fn a_redundant_select_gate_is_left_out() {
     let inherited_body = |parent_policies: &str| {
-        let db = db_of(&format!(
-            "CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT, editor_id TEXT, \
-             is_public BOOLEAN);\n\
-             ALTER TABLE projects ENABLE ROW LEVEL SECURITY;\n\
-             {parent_policies}\
-             CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));\n\
-             ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;\n\
-             CREATE POLICY tasks_sel ON tasks FOR SELECT USING (\n\
-               EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id\n\
-                       AND p.owner_id = current_setting('app.user_id', true)));\n"
+        assert!(matches!(
+            rls2fga::parser::sql_parser::parse_schema(&format!(
+                "{}{}",
+                crate::support::deployment::ROLES,
+                invalid_inherited_schema(parent_policies)
+            )),
+            Err(rls2fga::parser::sql_parser::SchemaError::Schema(
+                sql_traits::errors::Error::UnresolvedOperator { .. }
+            ))
         ));
+        let db = db_of(&inherited_schema(parent_policies));
         let dsl = translator(ConfidenceLevel::B)
             .translate(&db)
             .expect("translation should plan")
@@ -366,13 +307,7 @@ fn a_redundant_select_gate_is_left_out() {
 /// Per relation, not per table: a table denying reads can still grant inserts.
 #[test]
 fn a_relation_reached_only_by_insert_keeps_its_tuples() {
-    let sql = r"
-CREATE TABLE docs(id INTEGER PRIMARY KEY, parent_id INTEGER, editor_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM docs p WHERE p.id = docs.parent_id AND p.editor_id = current_setting('app.user_id', true)));
-CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (editor_id = current_setting('app.user_id', true));
-";
+    let sql = INSERT_RECURSIVE;
     let db = db_of(sql);
     let translator = translator(ConfidenceLevel::B);
     let dsl = translator
@@ -408,15 +343,7 @@ CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (editor_id = current_settin
 /// A model that grants normally keeps every query it needs.
 #[test]
 fn a_granting_model_keeps_its_tuple_queries() {
-    let sql = r"
-CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
-CREATE POLICY projects_sel ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
-  EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
-";
+    let sql = GRANTING_PARENT;
     let db = db_of(sql);
     let translator = translator(ConfidenceLevel::B);
     let outputs = translator
@@ -441,13 +368,7 @@ CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
 /// A write policy on a table whose reads are denied can never match, so say so.
 #[test]
 fn a_write_policy_without_readable_rows_is_reported() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, editor_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_del ON docs FOR DELETE USING (editor_id = current_setting('app.user_id', true));
-",
-    );
+    let db = db_of(DELETE_UNREADABLE);
     let model = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -465,14 +386,7 @@ CREATE POLICY docs_del ON docs FOR DELETE USING (editor_id = current_setting('ap
     );
 
     // A table that grants reads has nothing to report.
-    let readable = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, editor_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_del ON docs FOR DELETE USING (editor_id = current_setting('app.user_id', true));
-",
-    );
+    let readable = db_of(DELETE_READABLE);
     assert!(
         !translator(ConfidenceLevel::B)
             .translate(&readable)
@@ -485,13 +399,7 @@ CREATE POLICY docs_del ON docs FOR DELETE USING (editor_id = current_setting('ap
     );
 
     // An INSERT reads nothing, so an insert-only table is not affected either.
-    let insert_only = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, editor_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (editor_id = current_setting('app.user_id', true));
-",
-    );
+    let insert_only = db_of(INSERT_UNREADABLE);
     assert!(
         !translator(ConfidenceLevel::B)
             .translate(&insert_only)
@@ -508,13 +416,7 @@ CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (editor_id = current_settin
 /// clauses, so the operator needs both named.
 #[test]
 fn report_names_both_clauses_a_bare_policy_omits() {
-    let db = db_of(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_bare ON docs;
-",
-    );
+    let db = db_of(BARE_POLICY);
     let model = translator(ConfidenceLevel::A)
         .translate(&db)
         .expect("translation should plan")
@@ -541,9 +443,7 @@ CREATE POLICY docs_bare ON docs;
 /// own threshold dropped it, and a message-matching consumer cannot tell those apart.
 #[test]
 fn each_outcome_carries_its_own_severity() {
-    let refused = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, bits INT);\n\
-                   ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-                   CREATE POLICY docs_sel ON docs FOR SELECT USING ((bits & 2) = 2);\n";
+    let refused = BITWISE_POLICY;
     let db = db_of(refused);
 
     let severities = |level: ConfidenceLevel| -> Vec<NoteSeverity> {
@@ -578,10 +478,7 @@ fn each_outcome_carries_its_own_severity() {
 
     // A hybrid whose guard the translator leaves to the application (a `LIKE`)
     // keeps that half out, which is neither a gap nor complete.
-    let hybrid = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, status TEXT);\n\
-                  ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-                  CREATE POLICY docs_sel ON docs FOR SELECT \
-                  USING (owner_id = current_setting('app.user_id', true) AND status LIKE 'live%');\n";
+    let hybrid = HYBRID_POLICY;
     let hybrid_db = db_of(hybrid);
     let hybrid_outputs = translator(ConfidenceLevel::C)
         .translate(&hybrid_db)
@@ -616,10 +513,8 @@ fn each_outcome_carries_its_own_severity() {
 /// model has to carry the final rule instead.
 #[test]
 fn the_model_follows_a_policy_altered_after_creation() {
-    let created = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);\n\
-                   ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-                   CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));\n";
-    let narrowed = format!("{created}ALTER POLICY docs_sel ON docs USING (FALSE);\n");
+    let created = CREATED_POLICY;
+    let narrowed = narrowed_policy_schema();
 
     let (before, _) = translation(created);
     assert_eq!(
@@ -648,15 +543,7 @@ fn the_model_follows_a_policy_altered_after_creation() {
 /// falls closed: the surviving `USING` still answers a locking read.
 #[test]
 fn a_filtered_with_check_does_not_resurrect_through_the_bucket_mirror() {
-    let db = db_of(
-        "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-CREATE FUNCTION opaque_gate(UUID) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id', true))
-  WITH CHECK (opaque_gate(id));
-",
-    );
+    let db = db_of(FILTERED_CHECK);
     let dsl = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -685,14 +572,7 @@ CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app
 /// the report is not something a program reads.
 #[test]
 fn a_clause_the_threshold_dropped_is_named_by_a_typed_note() {
-    let db = db_of(
-        "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-CREATE FUNCTION opaque_gate(UUID) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_opaque ON docs FOR SELECT USING (opaque_gate(id));
-",
-    );
+    let db = db_of(DROPPED_ARM);
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -807,16 +687,7 @@ CREATE POLICY docs_mixed ON docs FOR SELECT USING (
 /// the note has to be one per lost clause rather than one per phase it fed.
 #[test]
 fn a_dropped_for_all_policy_reports_one_note_per_clause_not_per_phase() {
-    let db = db_of(
-        "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-CREATE FUNCTION opaque_gate(UUID) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR ALL USING (owner_id = current_setting('app.user_id', true))
-  WITH CHECK (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_opaque ON docs FOR ALL USING (opaque_gate(id))
-  WITH CHECK (opaque_gate(id));
-",
-    );
+    let db = db_of(DROPPED_ALL);
     let outputs = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan")
@@ -883,12 +754,7 @@ fn a_grant_no_tuple_can_fill_denies_and_is_reported() {
             "missing object identifier column",
         ),
     ] {
-        let db = db_of(&format!(
-            "{declaration}
-ALTER TABLE shares ENABLE ROW LEVEL SECURITY;
-CREATE POLICY shares_read ON shares FOR SELECT USING (viewer = current_setting('app.user_id', true));
-"
-        ));
+        let db = db_of(&unnamed_rows_schema(declaration));
         let outputs = translator(ConfidenceLevel::B)
             .translate(&db)
             .expect("translation should plan")
@@ -948,12 +814,7 @@ CREATE POLICY shares_read ON shares FOR SELECT USING (viewer = current_setting('
 /// grants.
 #[test]
 fn a_barrier_with_nothing_to_narrow_reports_the_commands_it_refuses() {
-    let db = db_of(
-        "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_barrier ON docs AS RESTRICTIVE USING (owner_id = current_setting('app.user_id', true));
-",
-    );
+    let db = db_of(BARRIER_POLICY);
     let translation = translator(ConfidenceLevel::B)
         .translate(&db)
         .expect("translation should plan");
@@ -999,21 +860,10 @@ CREATE POLICY docs_barrier ON docs AS RESTRICTIVE USING (owner_id = current_sett
 #[test]
 fn a_write_the_read_gate_blocks_names_the_commands_it_blocks() {
     for (label, sql, expected) in [
-        (
-            "update alone",
-            "CREATE TABLE docs(id UUID PRIMARY KEY, editor TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_u ON docs FOR UPDATE USING (editor = current_setting('app.user_id', true));
-",
-            vec!["UPDATE".to_string()],
-        ),
+        ("update alone", UPDATE_ONLY, vec!["UPDATE".to_string()]),
         (
             "update and delete",
-            "CREATE TABLE docs(id UUID PRIMARY KEY, editor TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_u ON docs FOR UPDATE USING (editor = current_setting('app.user_id', true));
-CREATE POLICY docs_d ON docs FOR DELETE USING (editor = current_setting('app.user_id', true));
-",
+            UPDATE_DELETE,
             vec!["UPDATE".to_string(), "DELETE".to_string()],
         ),
     ] {
@@ -1050,13 +900,7 @@ CREATE POLICY docs_d ON docs FOR DELETE USING (editor = current_setting('app.use
 /// `IS NOT FALSE` also admits NULL, while public-flag tuples include only TRUE rows.
 #[test]
 fn nullable_boolean_flag_narrowing_is_disclosed() {
-    let schema = |constraint: &str, predicate: &str| {
-        format!(
-            "CREATE TABLE docs(id UUID PRIMARY KEY, is_public BOOLEAN{constraint});\n\
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-             CREATE POLICY p ON docs FOR SELECT USING ({predicate});\n"
-        )
-    };
+    let schema = nullable_flag_schema;
 
     let db = db_of(&schema("", "is_public IS NOT FALSE"));
     let outputs = translator(ConfidenceLevel::B)
@@ -1097,4 +941,418 @@ fn nullable_boolean_flag_narrowing_is_disclosed() {
         "NOT NULL makes IS NOT FALSE exact: {:#?}",
         outputs.notes()
     );
+}
+
+const NO_POLICIES: &str = "
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+";
+const FILTERED_POLICY: &str = "
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, tenant TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_tenant ON docs FOR ALL USING (tenant = current_setting('app.tenant'));
+";
+const PUBLIC_POLICY: &str = "
+CREATE TABLE docs(id UUID PRIMARY KEY, is_public BOOLEAN);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_pub ON docs FOR SELECT USING (is_public = TRUE);
+";
+const BARE_POLICY: &str = "
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_bare ON docs;
+";
+const BITWISE_POLICY: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, bits INT);\n\
+                   ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+                   CREATE POLICY docs_sel ON docs FOR SELECT USING ((bits & 2) = 2);\n";
+const HYBRID_POLICY: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, status TEXT);\n\
+                  ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+                  CREATE POLICY docs_sel ON docs FOR SELECT \
+                  USING (owner_id = current_setting('app.user_id', true) AND status LIKE 'live%');\n";
+const CREATED_POLICY: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);\n\
+                   ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+                   CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));\n";
+const BARRIER_POLICY: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_barrier ON docs AS RESTRICTIVE USING (owner_id = current_setting('app.user_id', true));
+";
+const UPDATE_ONLY: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, editor TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_u ON docs FOR UPDATE USING (editor = current_setting('app.user_id', true));
+";
+const UPDATE_DELETE: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, editor TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_u ON docs FOR UPDATE USING (editor = current_setting('app.user_id', true));
+CREATE POLICY docs_d ON docs FOR DELETE USING (editor = current_setting('app.user_id', true));
+";
+
+fn narrowed_policy_schema() -> String {
+    format!("{CREATED_POLICY}ALTER POLICY docs_sel ON docs USING (FALSE);\n")
+}
+
+fn unnamed_rows_schema(declaration: &str) -> String {
+    format!(
+        "{declaration}
+ALTER TABLE shares ENABLE ROW LEVEL SECURITY;
+CREATE POLICY shares_read ON shares FOR SELECT USING (viewer = current_setting('app.user_id', true));
+"
+    )
+}
+
+fn nullable_flag_schema(constraint: &str, predicate: &str) -> String {
+    format!(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, is_public BOOLEAN{constraint});\n\
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+         CREATE POLICY p ON docs FOR SELECT USING ({predicate});\n"
+    )
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
+    let mut cases = Vec::new();
+    for (name, schema, level) in [
+        ("comment_members", COMMENT_MEMBERS.to_string(), ConfidenceLevel::A),
+        ("insert_only", INSERT_ONLY.to_string(), ConfidenceLevel::A),
+        ("dropped_tenant", DROPPED_TENANT.to_string(), ConfidenceLevel::B),
+        ("filtered_barrier", FILTERED_BARRIER.to_string(), ConfidenceLevel::B),
+        ("two_phase_guard", TWO_PHASE_GUARD.to_string(), ConfidenceLevel::D),
+        ("delete_unreadable", DELETE_UNREADABLE.to_string(), ConfidenceLevel::B),
+        ("delete_readable", DELETE_READABLE.to_string(), ConfidenceLevel::B),
+        ("insert_unreadable", INSERT_UNREADABLE.to_string(), ConfidenceLevel::B),
+        ("tenant_function", TENANT_FUNCTION.to_string(), ConfidenceLevel::B),
+        ("filtered_check", FILTERED_CHECK.to_string(), ConfidenceLevel::B),
+        ("dropped_arm", DROPPED_ARM.to_string(), ConfidenceLevel::B),
+        ("dropped_all", DROPPED_ALL.to_string(), ConfidenceLevel::B),
+        ("insert_recursive", INSERT_RECURSIVE.to_string(), ConfidenceLevel::B),
+        ("granting_parent", GRANTING_PARENT.to_string(), ConfidenceLevel::B),
+        ("inherited_owner", inherited_schema("CREATE POLICY proj_own ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));\n"), ConfidenceLevel::B),
+        ("inherited_union", inherited_schema("CREATE POLICY proj_own ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));\nCREATE POLICY proj_pub ON projects FOR SELECT USING (is_public = TRUE);\n"), ConfidenceLevel::B),
+        ("no_policies", NO_POLICIES.to_string(), ConfidenceLevel::A),
+        ("filtered", FILTERED_POLICY.to_string(), ConfidenceLevel::B),
+        ("public", PUBLIC_POLICY.to_string(), ConfidenceLevel::A),
+        ("bare", BARE_POLICY.to_string(), ConfidenceLevel::A),
+        ("bitwise_d", BITWISE_POLICY.to_string(), ConfidenceLevel::D),
+        ("bitwise_b", BITWISE_POLICY.to_string(), ConfidenceLevel::B),
+        ("hybrid", HYBRID_POLICY.to_string(), ConfidenceLevel::C),
+        ("created", CREATED_POLICY.to_string(), ConfidenceLevel::B),
+        ("narrowed", narrowed_policy_schema(), ConfidenceLevel::B),
+        ("barrier", BARRIER_POLICY.to_string(), ConfidenceLevel::B),
+        ("update", UPDATE_ONLY.to_string(), ConfidenceLevel::B),
+        (
+            "update_delete",
+            UPDATE_DELETE.to_string(),
+            ConfidenceLevel::B,
+        ),
+        (
+            "nullable_id",
+            unnamed_rows_schema("CREATE TABLE shares(id UUID, viewer TEXT);"),
+            ConfidenceLevel::B,
+        ),
+        (
+            "missing_id",
+            unnamed_rows_schema("CREATE TABLE shares(paper_id UUID, viewer TEXT);"),
+            ConfidenceLevel::B,
+        ),
+        (
+            "nullable_not_false",
+            nullable_flag_schema("", "is_public IS NOT FALSE"),
+            ConfidenceLevel::B,
+        ),
+        (
+            "nullable_true",
+            nullable_flag_schema("", "is_public IS TRUE"),
+            ConfidenceLevel::B,
+        ),
+        (
+            "nonnull_not_false",
+            nullable_flag_schema(" NOT NULL", "is_public IS NOT FALSE"),
+            ConfidenceLevel::B,
+        ),
+    ] {
+        cases.push(crate::support::catalog::CatalogCase {
+            name: format!("reporting/{name}"),
+            schema: format!("{}{schema}", crate::support::deployment::ROLES),
+            translator: translator(level),
+            session_time_zone: None,
+        });
+    }
+    cases
+}
+
+const INVALID_COMMENT_MEMBERS: &str = "CREATE TABLE docs(id UUID PRIMARY KEY);\n\
+         CREATE TABLE \"doc_mem\nSELECT 1; --\"(doc_id UUID, user_id UUID);\n\
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+         CREATE POLICY docs_sel ON docs FOR SELECT USING (EXISTS (\n\
+           SELECT 1 FROM \"doc_mem\nSELECT 1; --\" m\n\
+           WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));\n";
+
+const COMMENT_MEMBERS: &str = "CREATE TABLE docs(id UUID PRIMARY KEY);\n\
+         CREATE TABLE \"doc_mem\nSELECT 1; --\"(doc_id UUID, user_id TEXT);\n\
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+         CREATE POLICY docs_sel ON docs FOR SELECT USING (EXISTS (\n\
+           SELECT 1 FROM \"doc_mem\nSELECT 1; --\" m\n\
+           WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));\n";
+
+const INVALID_INSERT_ONLY: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (owner_id = current_setting('app.user_id', true));
+";
+
+const INSERT_ONLY: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (owner_id = current_setting('app.user_id', true));
+";
+
+const INVALID_DROPPED_TENANT: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, tenant TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_tenant ON docs FOR SELECT USING (tenant = current_setting('app.tenant'));
+";
+
+const DROPPED_TENANT: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, tenant TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_tenant ON docs FOR SELECT USING (tenant = current_setting('app.tenant'));
+";
+
+const INVALID_FILTERED_BARRIER: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, tenant TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_tenant ON docs AS RESTRICTIVE FOR SELECT
+  USING (tenant = current_setting('app.tenant'));
+";
+
+const FILTERED_BARRIER: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, tenant TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_tenant ON docs AS RESTRICTIVE FOR SELECT
+  USING (tenant = current_setting('app.tenant'));
+";
+
+const INVALID_TWO_PHASE_GUARD: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, status TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true) AND status LIKE 'live%');
+CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id', true) AND status LIKE 'live%');
+";
+
+const TWO_PHASE_GUARD: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, status TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true) AND status LIKE 'live%');
+CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id', true) AND status LIKE 'live%');
+";
+
+const INVALID_DELETE_UNREADABLE: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, editor_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_del ON docs FOR DELETE USING (editor_id = current_setting('app.user_id', true));
+";
+
+const DELETE_UNREADABLE: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, editor_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_del ON docs FOR DELETE USING (editor_id = current_setting('app.user_id', true));
+";
+
+const INVALID_DELETE_READABLE: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, editor_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_del ON docs FOR DELETE USING (editor_id = current_setting('app.user_id', true));
+";
+
+const DELETE_READABLE: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, editor_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_del ON docs FOR DELETE USING (editor_id = current_setting('app.user_id', true));
+";
+
+const INVALID_INSERT_UNREADABLE: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, editor_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (editor_id = current_setting('app.user_id', true));
+";
+
+const INSERT_UNREADABLE: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, editor_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (editor_id = current_setting('app.user_id', true));
+";
+
+const INVALID_TENANT_FUNCTION: &str = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, status TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (tenant_of(owner_id) = 'acme');
+";
+
+const TENANT_FUNCTION: &str = r"CREATE FUNCTION tenant_of(UUID) RETURNS TEXT LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
+
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, status TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (tenant_of(owner_id) = 'acme');
+";
+
+const INVALID_FILTERED_CHECK: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id', true))
+  WITH CHECK (opaque_gate(id));
+";
+
+const FILTERED_CHECK: &str = "CREATE FUNCTION opaque_gate(UUID) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id', true))
+  WITH CHECK (opaque_gate(id));
+";
+
+const INVALID_DROPPED_ARM: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_opaque ON docs FOR SELECT USING (opaque_gate(id));
+";
+
+const DROPPED_ARM: &str = "CREATE FUNCTION opaque_gate(UUID) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_opaque ON docs FOR SELECT USING (opaque_gate(id));
+";
+
+const INVALID_DROPPED_ALL: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR ALL USING (owner_id = current_setting('app.user_id', true))
+  WITH CHECK (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_opaque ON docs FOR ALL USING (opaque_gate(id))
+  WITH CHECK (opaque_gate(id));
+";
+
+const DROPPED_ALL: &str = "CREATE FUNCTION opaque_gate(UUID) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR ALL USING (owner_id = current_setting('app.user_id', true))
+  WITH CHECK (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_opaque ON docs FOR ALL USING (opaque_gate(id))
+  WITH CHECK (opaque_gate(id));
+";
+
+const INVALID_INSERT_RECURSIVE: &str = r"
+CREATE TABLE docs(id INTEGER PRIMARY KEY, parent_id INTEGER, editor_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM docs p WHERE p.id = docs.parent_id AND p.editor_id = current_setting('app.user_id', true)));
+CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (editor_id = current_setting('app.user_id', true));
+";
+
+const INSERT_RECURSIVE: &str = r"
+CREATE TABLE docs(id INTEGER PRIMARY KEY, parent_id INTEGER, editor_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM docs p WHERE p.id = docs.parent_id AND p.editor_id = current_setting('app.user_id', true)));
+CREATE POLICY docs_ins ON docs FOR INSERT WITH CHECK (editor_id = current_setting('app.user_id', true));
+";
+
+const INVALID_GRANTING_PARENT: &str = r"
+CREATE TABLE projects(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY projects_sel ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
+  EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
+";
+
+const GRANTING_PARENT: &str = r"
+CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY projects_sel ON projects FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tasks_sel ON tasks FOR SELECT USING (
+  EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id', true)));
+";
+
+fn invalid_inherited_schema(parent_policies: &str) -> String {
+    format!(
+        "CREATE TABLE projects(id UUID PRIMARY KEY, owner_id UUID, editor_id UUID, \
+             is_public BOOLEAN);\n\
+             ALTER TABLE projects ENABLE ROW LEVEL SECURITY;\n\
+             {parent_policies}\
+             CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));\n\
+             ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;\n\
+             CREATE POLICY tasks_sel ON tasks FOR SELECT USING (\n\
+               EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id\n\
+                       AND p.owner_id = current_setting('app.user_id', true)));\n"
+    )
+}
+
+fn inherited_schema(parent_policies: &str) -> String {
+    format!(
+        "CREATE TABLE projects(id UUID PRIMARY KEY, owner_id TEXT, editor_id TEXT, \
+             is_public BOOLEAN);\n\
+             ALTER TABLE projects ENABLE ROW LEVEL SECURITY;\n\
+             {parent_policies}\
+             CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));\n\
+             ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;\n\
+             CREATE POLICY tasks_sel ON tasks FOR SELECT USING (\n\
+               EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id\n\
+                       AND p.owner_id = current_setting('app.user_id', true)));\n"
+    )
+}
+
+#[test]
+fn invalid_policy_schemas_are_rejected() {
+    for schema in [
+        INVALID_COMMENT_MEMBERS,
+        INVALID_INSERT_ONLY,
+        INVALID_DROPPED_TENANT,
+        INVALID_FILTERED_BARRIER,
+        INVALID_TWO_PHASE_GUARD,
+        INVALID_DELETE_UNREADABLE,
+        INVALID_DELETE_READABLE,
+        INVALID_INSERT_UNREADABLE,
+        INVALID_TENANT_FUNCTION,
+        INVALID_FILTERED_CHECK,
+        INVALID_DROPPED_ARM,
+        INVALID_DROPPED_ALL,
+        INVALID_INSERT_RECURSIVE,
+        INVALID_GRANTING_PARENT,
+    ] {
+        let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+            "{}{schema}",
+            crate::support::deployment::ROLES
+        ))
+        .expect_err("invalid policy schema was accepted");
+        if [
+            INVALID_TENANT_FUNCTION,
+            INVALID_FILTERED_CHECK,
+            INVALID_DROPPED_ARM,
+            INVALID_DROPPED_ALL,
+        ]
+        .contains(&schema)
+        {
+            assert!(matches!(
+                error,
+                rls2fga::parser::sql_parser::SchemaError::Schema(
+                    sql_traits::errors::Error::UnresolvedCall { .. }
+                )
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                rls2fga::parser::sql_parser::SchemaError::Schema(
+                    sql_traits::errors::Error::UnresolvedOperator { .. }
+                )
+            ));
+        }
+    }
 }

@@ -148,22 +148,40 @@ fn with_settings_map(sources: &DeclaredSources, principal: &Principal) -> serde_
     context
 }
 
-/// The recipe `t0#can_select` reports, read without a round trip, for the deployment the
-/// harness checks with: acting as the caller's login role.
-fn select_recipe() -> RowDecision {
-    let deployment = gate_deployment();
-    // The role and grants the seed creates, so the deployment resolves against them.
+fn recipe_case() -> support::catalog::CatalogCase {
     let grant_targets = (0..TABLES)
         .map(|index| format!("t{index}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!(
-        "CREATE ROLE app_rw LOGIN;\n{}\n\
-         GRANT SELECT, INSERT, UPDATE, DELETE ON {grant_targets} TO app_rw;",
-        gated_tables(TABLES)
-    );
-    let (classified, db, registry) = support::classify_with(&sql, None, &deployment);
-    let planned = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
+    support::catalog::CatalogCase {
+        name: "request_gate_parity/select_recipe".into(),
+        schema: format!(
+            "{}CREATE ROLE app_rw LOGIN;\n{}\n\
+             GRANT SELECT, INSERT, UPDATE, DELETE ON {grant_targets} TO app_rw;",
+            deployment::ROLES,
+            gated_tables(TABLES)
+        ),
+        translator: rls2fga::translator::TranslatorBuilder::new(gate_deployment())
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
+    vec![recipe_case()]
+}
+
+/// The recipe `t0#can_select` reports, read without a round trip, for the deployment the
+/// harness checks with: acting as the caller's login role.
+fn select_recipe() -> RowDecision {
+    let case = recipe_case();
+    let database = case.source().expect("schema parses");
+    let planned = case
+        .translator
+        .translate(&database)
+        .expect("translation plans")
+        .outputs_accepting_gaps();
     planned
         .translation()
         .relations()

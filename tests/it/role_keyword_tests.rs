@@ -3,7 +3,6 @@
 use rls2fga::classifier::patterns::{AttributeCondition, ConstantBool, PatternClass};
 use rls2fga::types::ConfidenceLevel;
 
-use crate::support;
 use crate::support::deployment;
 use crate::support::footgun::relation_definition;
 
@@ -27,15 +26,32 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_owner ON docs FOR SELECT USING (owns(owner));
 ";
 
+const ROLE_COMPARISON: &str = "
+             CREATE TABLE docs(id INT PRIMARY KEY);
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY readers ON docs FOR SELECT USING (current_user = 'reader');";
+
+fn role_schema(schema: &str) -> String {
+    format!("{ACTING_ROLES}{schema}")
+}
+
+fn role_translator(level: ConfidenceLevel) -> rls2fga::translator::Translator {
+    rls2fga::translator::TranslatorBuilder::new(deployment::caller_deployment_acting_as(
+        &["reader", "writer"],
+        [],
+    ))
+    .with_min_confidence(level)
+    .build()
+}
+
 /// Each acting role reads `current_user` as its own name, so a policy is classified once
 /// per role and each copy compares the column with that role's name, whether the policy
 /// spells the keyword or a function body it inlines does.
 #[test]
 fn each_acting_role_reads_current_user_as_its_own_name() {
-    let deployment = deployment::caller_deployment_acting_as(&["reader", "writer"], []);
     for schema in [DOCS, DOCS_THROUGH_A_FUNCTION] {
-        let (classified, _, _) =
-            support::classify_with(&format!("{ACTING_ROLES}{schema}"), None, &deployment);
+        let classified =
+            role_translator(ConfidenceLevel::D).classify(&deployment::db(&role_schema(schema)));
         let compared: Vec<(Option<&str>, &str)> = classified
             .iter()
             .map(|policy| {
@@ -70,16 +86,8 @@ fn each_acting_role_reads_current_user_as_its_own_name() {
 /// true for the role it names and false for every other.
 #[test]
 fn a_role_name_comparison_is_a_constant_per_acting_role() {
-    let (classified, _, _) = support::classify_with(
-        &format!(
-            "{ACTING_ROLES}
-             CREATE TABLE docs(id INT PRIMARY KEY);
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY readers ON docs FOR SELECT USING (current_user = 'reader');"
-        ),
-        None,
-        &deployment::caller_deployment_acting_as(&["reader", "writer"], []),
-    );
+    let classified = role_translator(ConfidenceLevel::D)
+        .classify(&deployment::db(&role_schema(ROLE_COMPARISON)));
     let constants: Vec<(Option<&str>, bool)> = classified
         .iter()
         .map(|policy| {
@@ -102,18 +110,37 @@ fn a_role_name_comparison_is_a_constant_per_acting_role() {
 /// sees follow the role it acts as.
 #[test]
 fn each_acting_role_gets_its_own_branch() {
-    let (classified, db, registry) = support::classify_with(
-        &format!("{ACTING_ROLES}{DOCS}"),
-        None,
-        &deployment::caller_deployment_acting_as(&["reader", "writer"], []),
-    );
-    let model = support::plan_at(classified, &db, &registry, ConfidenceLevel::B).model();
+    let model = role_translator(ConfidenceLevel::B)
+        .translate(&deployment::db(&role_schema(DOCS)))
+        .expect("translation should plan")
+        .outputs_accepting_gaps()
+        .model();
     let can_select = relation_definition(&model, "docs", "can_select").expect("docs answers reads");
     assert!(
         can_select.contains("acting_reader from request_gate")
             && can_select.contains("acting_writer from request_gate"),
         "each acting role reads through its own branch:\n{model}"
     );
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
+    [
+        ("owner", DOCS, ConfidenceLevel::D),
+        ("function", DOCS_THROUGH_A_FUNCTION, ConfidenceLevel::D),
+        ("comparison", ROLE_COMPARISON, ConfidenceLevel::D),
+        ("owner-planned", DOCS, ConfidenceLevel::B),
+    ]
+    .into_iter()
+    .map(
+        |(name, schema, level)| crate::support::catalog::CatalogCase {
+            name: format!("role-keyword/{name}"),
+            schema: format!("{}{}", deployment::ROLES, role_schema(schema)),
+            translator: role_translator(level),
+            session_time_zone: None,
+        },
+    )
+    .collect()
 }
 
 #[cfg(all(not(target_os = "windows"), feature = "client"))]

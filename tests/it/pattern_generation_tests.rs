@@ -3,10 +3,46 @@ use rls2fga::generator::tuple_generator;
 use rls2fga::types::ConfidenceLevel;
 
 use crate::support;
+use crate::support::catalog::CatalogCase;
 use crate::support::footgun::relation_definition;
 
-#[test]
-fn p4_membership_uses_actual_fk_column_from_subquery() {
+fn pattern_case(name: &str, schema: &str, registry: &str) -> CatalogCase {
+    CatalogCase {
+        name: format!("pattern_generation/{name}"),
+        schema: format!("{}{schema}", support::deployment::ROLES),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::D)
+            .with_registry_json(registry)
+            .expect("registry parses")
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn pattern_outputs(case: &CatalogCase) -> rls2fga::translator::Outputs {
+    let database = case.source().expect("schema parses");
+    case.translator
+        .translate(&database)
+        .expect("translation plans")
+        .outputs_accepting_gaps()
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
+    vec![
+        p5_parent_inheritance_classifies_and_translates_end_to_end_case(),
+        membership_foreign_key_case(),
+        resource_bridge_case(),
+        distinct_memberships_case(),
+        literal_guard_case(),
+        qualified_columns_case(),
+        casted_accessor_case(),
+        threshold_case(),
+        role_list_case(),
+    ]
+}
+
+fn membership_foreign_key_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE public.users (id UUID PRIMARY KEY);
 CREATE TABLE public.projects (id UUID PRIMARY KEY);
@@ -29,11 +65,13 @@ CREATE POLICY p ON projects FOR ALL TO PUBLIC USING (
   )
 );
 ";
-    let (classified, db, registry) = support::classify_sql(sql, Some(support::ACCESSOR_REGISTRY));
-    let model = support::plan_at(classified.clone(), &db, &registry, ConfidenceLevel::D);
-    let tuples = tuple_generator::format_tuples(
-        support::plan_at(classified.clone(), &db, &registry, ConfidenceLevel::D).tuple_queries(),
-    );
+    pattern_case("membership_foreign_key", sql, support::ACCESSOR_REGISTRY)
+}
+
+#[test]
+fn p4_membership_uses_actual_fk_column_from_subquery() {
+    let model = pattern_outputs(&membership_foreign_key_case());
+    let tuples = tuple_generator::format_tuples(model.tuple_queries());
 
     assert!(
         model.model().contains("define project: [project]")
@@ -56,8 +94,7 @@ CREATE POLICY p ON projects FOR ALL TO PUBLIC USING (
     );
 }
 
-#[test]
-fn p4_membership_generates_resource_bridge_tuples() {
+fn resource_bridge_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE public.users (id UUID PRIMARY KEY);
 CREATE TABLE public.projects (id UUID PRIMARY KEY);
@@ -77,8 +114,13 @@ CREATE POLICY p_select ON projects FOR SELECT TO PUBLIC USING (
   )
 );
 ";
-    let (classified, db, registry) = support::classify_sql(sql, Some(support::ACCESSOR_REGISTRY));
-    let tuples = support::plan_tuples(classified, &db, &registry);
+    pattern_case("resource_bridge", sql, support::ACCESSOR_REGISTRY)
+}
+
+#[test]
+fn p4_membership_generates_resource_bridge_tuples() {
+    let outputs = pattern_outputs(&resource_bridge_case());
+    let tuples = tuple_generator::format_tuples(outputs.tuple_queries());
 
     assert!(
         tuples.contains("'projects' AS relation"),
@@ -90,8 +132,7 @@ CREATE POLICY p_select ON projects FOR SELECT TO PUBLIC USING (
     );
 }
 
-#[test]
-fn p4_membership_queries_are_not_deduped_only_by_join_table() {
+fn distinct_memberships_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE public.users (id UUID PRIMARY KEY);
 CREATE TABLE public.docs (id UUID PRIMARY KEY);
@@ -124,8 +165,13 @@ CREATE POLICY tasks_member ON tasks FOR SELECT TO PUBLIC USING (
   )
 );
 ";
-    let (classified, db, registry) = support::classify_sql(sql, Some(support::ACCESSOR_REGISTRY));
-    let tuples = support::plan_tuples(classified, &db, &registry);
+    pattern_case("distinct_memberships", sql, support::ACCESSOR_REGISTRY)
+}
+
+#[test]
+fn p4_membership_queries_are_not_deduped_only_by_join_table() {
+    let outputs = pattern_outputs(&distinct_memberships_case());
+    let tuples = tuple_generator::format_tuples(outputs.tuple_queries());
 
     assert!(
         tuples.contains(r#"'docs:' || CASE WHEN "doc_id"::text"#),
@@ -139,31 +185,13 @@ CREATE POLICY tasks_member ON tasks FOR SELECT TO PUBLIC USING (
 
 #[test]
 fn p5_parent_inheritance_classifies_and_translates_end_to_end() {
-    let sql = r"
-CREATE TABLE public.users (id TEXT PRIMARY KEY);
-CREATE TABLE public.projects (
-  id UUID PRIMARY KEY,
-  owner_id TEXT REFERENCES users(id)
-);
-CREATE TABLE public.tasks (
-  id UUID PRIMARY KEY,
-  project_id UUID NOT NULL REFERENCES projects(id)
-);
-ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY projects_owner ON projects FOR SELECT TO PUBLIC
-  USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY tasks_inherit_project ON tasks FOR SELECT TO PUBLIC USING (
-  EXISTS (
-    SELECT 1
-    FROM projects p
-    WHERE p.id = tasks.project_id
-      AND p.owner_id = current_setting('app.user_id')
-  )
-);
-";
+    let case = p5_parent_inheritance_classifies_and_translates_end_to_end_case();
 
-    let (classified, db, registry) = support::classify_sql(sql, None);
+    let (classified, db, registry) = support::classify_db(
+        case.source().expect("schema parses"),
+        None,
+        &support::deployment::caller_deployment(),
+    );
     let task_policy = classified
         .iter()
         .find(|cp| cp.name() == "tasks_inherit_project")
@@ -221,8 +249,7 @@ CREATE POLICY tasks_inherit_project ON tasks FOR SELECT TO PUBLIC USING (
     );
 }
 
-#[test]
-fn a_literal_guard_beside_ownership_emits_gate_tuples() {
+fn literal_guard_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE public.users (id UUID PRIMARY KEY);
 CREATE TABLE public.docs (
@@ -237,8 +264,13 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_select ON docs FOR SELECT TO PUBLIC
   USING (status = 'active' AND owner_id = auth_current_user_id());
 ";
-    let (classified, db, registry) = support::classify_sql(sql, Some(support::ACCESSOR_REGISTRY));
-    let tuples = support::plan_tuples(classified, &db, &registry);
+    pattern_case("literal_guard", sql, support::ACCESSOR_REGISTRY)
+}
+
+#[test]
+fn a_literal_guard_beside_ownership_emits_gate_tuples() {
+    let outputs = pattern_outputs(&literal_guard_case());
+    let tuples = tuple_generator::format_tuples(outputs.tuple_queries());
 
     assert!(
         tuples.contains("'owner' AS relation"),
@@ -250,8 +282,7 @@ CREATE POLICY docs_select ON docs FOR SELECT TO PUBLIC
     );
 }
 
-#[test]
-fn schema_qualified_tables_use_real_columns_in_tuple_sql() {
+fn qualified_columns_case() -> CatalogCase {
     let sql = r"
 CREATE SCHEMA app;
 CREATE TABLE app.users (uid UUID PRIMARY KEY);
@@ -270,8 +301,13 @@ CREATE POLICY docs_owner ON app.docs FOR SELECT TO PUBLIC
       "app.auth_current_user_id": {"kind":"current_user_accessor","returns":"uuid"}
     }"#;
 
-    let (classified, db, registry) = support::classify_sql(sql, Some(reg_json));
-    let tuples = support::plan_tuples(classified, &db, &registry);
+    pattern_case("qualified_columns", sql, reg_json)
+}
+
+#[test]
+fn schema_qualified_tables_use_real_columns_in_tuple_sql() {
+    let outputs = pattern_outputs(&qualified_columns_case());
+    let tuples = tuple_generator::format_tuples(outputs.tuple_queries());
 
     assert!(
         tuples.contains(r#"'docs:' || CASE WHEN "doc_uuid"::text"#),
@@ -287,8 +323,7 @@ CREATE POLICY docs_owner ON app.docs FOR SELECT TO PUBLIC
     );
 }
 
-#[test]
-fn casted_current_user_accessor_is_classified_as_direct_ownership() {
+fn casted_accessor_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE users (id UUID PRIMARY KEY);
 CREATE TABLE docs (
@@ -302,7 +337,14 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p_select ON docs FOR SELECT TO PUBLIC
   USING (owner_id = CAST(auth_current_user_id() AS UUID));
 ";
-    let (classified, _db, _registry) = support::classify_sql(sql, Some(support::ACCESSOR_REGISTRY));
+    pattern_case("casted_accessor", sql, support::ACCESSOR_REGISTRY)
+}
+
+#[test]
+fn casted_current_user_accessor_is_classified_as_direct_ownership() {
+    let case = casted_accessor_case();
+    let database = case.source().expect("schema parses");
+    let classified = case.translator.classify(&database);
     let policy = classified
         .iter()
         .find(|cp| cp.name() == "p_select")
@@ -336,8 +378,7 @@ fn p2_role_in_list_generates_action_permissions() {
     );
 }
 
-#[test]
-fn threshold_operator_and_registry_levels_are_respected() {
+fn threshold_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE users (id UUID PRIMARY KEY);
 CREATE TABLE docs (id UUID PRIMARY KEY, owner_id UUID NOT NULL);
@@ -366,8 +407,12 @@ CREATE POLICY p_select ON docs FOR SELECT TO PUBLIC
       "auth_current_user_id": {"kind":"current_user_accessor","returns":"uuid"}
     }"#;
 
-    let (classified, db, registry) = support::classify_sql(sql, Some(reg_json));
-    let model = support::plan_at(classified.clone(), &db, &registry, ConfidenceLevel::D);
+    pattern_case("threshold", sql, reg_json)
+}
+
+#[test]
+fn threshold_operator_and_registry_levels_are_respected() {
+    let model = pattern_outputs(&threshold_case());
 
     assert!(
         model.model().contains("define can_select: role_admin"),
@@ -376,8 +421,7 @@ CREATE POLICY p_select ON docs FOR SELECT TO PUBLIC
     );
 }
 
-#[test]
-fn p2_in_list_does_not_collapse_to_min_threshold() {
+fn role_list_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE users (id UUID PRIMARY KEY);
 CREATE TABLE docs (id UUID PRIMARY KEY, owner_id UUID NOT NULL);
@@ -406,12 +450,54 @@ CREATE POLICY p_select ON docs FOR SELECT TO PUBLIC
       "auth_current_user_id": {"kind":"current_user_accessor","returns":"uuid"}
     }"#;
 
-    let (classified, db, registry) = support::classify_sql(sql, Some(reg_json));
-    let model = support::plan_at(classified.clone(), &db, &registry, ConfidenceLevel::D);
+    pattern_case("role_list", sql, reg_json)
+}
+
+#[test]
+fn p2_in_list_does_not_collapse_to_min_threshold() {
+    let model = pattern_outputs(&role_list_case());
 
     assert!(
         !model.model().contains("define can_select: role_viewer"),
         "IN (2,4) should not collapse to >=2 threshold semantics, got:\n{}",
         model.model()
     );
+}
+
+fn p5_parent_inheritance_classifies_and_translates_end_to_end_case() -> CatalogCase {
+    CatalogCase {
+        name: "pattern_generation_tests/p5_parent_inheritance_classifies_and_translates_end_to_end"
+            .into(),
+        schema: format!(
+            "{}{}",
+            support::deployment::ROLES,
+            r"
+CREATE TABLE public.users (id TEXT PRIMARY KEY);
+CREATE TABLE public.projects (
+  id UUID PRIMARY KEY,
+  owner_id TEXT REFERENCES users(id)
+);
+CREATE TABLE public.tasks (
+  id UUID PRIMARY KEY,
+  project_id UUID NOT NULL REFERENCES projects(id)
+);
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY projects_owner ON projects FOR SELECT TO PUBLIC
+  USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY tasks_inherit_project ON tasks FOR SELECT TO PUBLIC USING (
+  EXISTS (
+    SELECT 1
+    FROM projects p
+    WHERE p.id = tasks.project_id
+      AND p.owner_id = current_setting('app.user_id')
+  )
+);
+"
+        ),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::D)
+            .build(),
+        session_time_zone: None,
+    }
 }

@@ -18,7 +18,7 @@ default = ["std"]
 # `output::formatter`). Also forwards `std`/stack-overflow
 # protection to the parser dependencies. Disable for a `no_std` + `alloc`
 # build of the parse/classify/generate pipeline.
-std = ["rls2fga-types/std", "sqlparser/std", "sqlparser/recursive-protection", "sql-traits/std", "serde/std", "serde_json/std"]
+std = ["rls2fga-types/std", "sqlparser/std", "sqlparser/recursive-protection", "sql-traits/std", "sqlparser-canonicalize/std", "serde/std", "serde_json/std"]
 # Writes a generated model to a running `OpenFGA` server, over a client the caller
 # built. Off by default: everything else here needs no server, no async runtime and
 # no gRPC stack.
@@ -30,7 +30,8 @@ parity = ["client", "std", "sql-traits/parity-fixtures", "dep:diesel", "dep:url"
 [dependencies]
 rls2fga-types = { path = "types", default-features = false }
 sqlparser = { version = "0.64", default-features = false, features = ["serde", "visitor"] }
-sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false }
+sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false, features = ["canonicalize"] }
+sqlparser-canonicalize = { git = "https://github.com/connetto-rs/sqlparser-canonicalize", branch = "main", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc", "arbitrary_precision"] }
 # Only the model write calls it, behind `client`.
@@ -50,6 +51,7 @@ criterion = { version = "0.8.2", default-features = false, features = ["cargo_be
 # The Postgres suites talk to a container whatever the features.
 diesel = { version = "2", features = ["postgres", "serde_json"] }
 insta = { version = "1", features = ["json"] }
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main" }
 serde_json = "1"
 testcontainers = "0.27"
 # `test-util` is not in `full`, and the startup retry is tested on paused time rather than
@@ -122,6 +124,7 @@ debug = "none"
 # require. It is also why the crate cannot be published on crates.io (git deps are
 # forbidden) until sqlparser ships a release above 0.62.0 carrying the no_std fixes.
 [patch.crates-io]
+diesel = { git = "https://github.com/diesel-rs/diesel", branch = "main" }
 sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 # Route sql-values (and sql-traits through it) to main, which carries PostgreSQL's bpchar
 # equality ahead of a release.

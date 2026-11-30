@@ -1,5 +1,5 @@
 use core::fmt::Write as _;
-use rls2fga::classifier::patterns::{MembershipExclusion, PatternClass};
+use rls2fga::classifier::patterns::{ClassifiedExpr, MembershipExclusion, PatternClass};
 use rls2fga::parser::sql_parser::parse_schema;
 use rls2fga::translator::{Translation, TranslatorBuilder};
 use rls2fga::types::{records_from_row, ConfidenceLevel, Record, TableId};
@@ -38,6 +38,51 @@ fn translate(sql: &str) -> Translation {
     translator()
         .translate(&support::deployment::db(sql))
         .expect("translation plans")
+}
+
+/// The classification of the restrictive `docs_blocks` clause in `sql`.
+fn blocks_classification(sql: &str) -> ClassifiedExpr {
+    translator()
+        .classify(&parse_schema(sql).expect("schema parses"))
+        .iter()
+        .find(|policy| policy.name() == "docs_blocks")
+        .and_then(|policy| policy.using_classification())
+        .cloned()
+        .expect("the restrictive clause classifies")
+}
+
+/// Asserts the restrictive `docs_blocks` clause in `sql` is refused.
+fn assert_blocks_refused(sql: &str) {
+    let blocks = blocks_classification(sql);
+    assert_eq!(
+        blocks.confidence,
+        ConfidenceLevel::D,
+        "{:?}",
+        blocks.pattern
+    );
+}
+
+/// Whether the translated model denies every read of `docs`.
+fn docs_select_denied(translated: Translation) -> bool {
+    support::footgun::relation_denies(
+        &translated.outputs_accepting_gaps().model(),
+        "docs",
+        "can_select",
+    )
+}
+
+/// Asserts `sql` translates with a refused expression and a denied read of `docs`.
+fn assert_refused_and_denied(sql: &str) {
+    let translated = translate(sql);
+    assert!(
+        translated.notes().iter().any(|note| matches!(
+            note,
+            rls2fga::types::TranslationNote::ExpressionRefused { .. }
+        )),
+        "{:?}",
+        translated.notes()
+    );
+    assert!(docs_select_denied(translated));
 }
 
 fn records(translation: &Translation, table: &str, doc: &str, user: &str) -> Vec<Record> {
@@ -94,37 +139,11 @@ fn the_report_names_the_blocklist_table() {
 
 #[test]
 fn a_restrictive_blocklist_wrapped_in_a_function_matches_the_inline_clause() {
-    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
-    let function = format!(
-        "CREATE FUNCTION is_blocked(d TEXT) RETURNS boolean LANGUAGE sql STABLE
-         SET search_path TO public, pg_catalog, pg_temp
-         AS 'SELECT NOT {blocked_escaped}';"
-    );
-    let inline_sql = format!(
-        "{TABLES} {function}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING (NOT {BLOCKED});"
-    );
-    let wrapped_sql = format!(
-        "{TABLES} {function}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING (is_blocked(id));"
-    );
-    let translator = translator();
-    let inline = translator.classify(&parse_schema(&inline_sql).expect("schema parses"));
-    let wrapped = translator.classify(&parse_schema(&wrapped_sql).expect("schema parses"));
-    let inline_blocks = inline
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("inline restrictive clause classifies");
-    let wrapped_blocks = wrapped
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("function-wrapped restrictive clause classifies");
+    let (inline_sql, wrapped_sql) = wrapped_exclusion_schemas();
+    let inline_blocks = blocks_classification(&inline_sql);
+    let wrapped_blocks = blocks_classification(&wrapped_sql);
     assert_eq!(wrapped_blocks.confidence, inline_blocks.confidence);
-    let translated = translator
+    let translated = translator()
         .translate(&support::deployment::db(&wrapped_sql))
         .expect("translation plans");
     assert!(
@@ -146,37 +165,9 @@ fn a_restrictive_blocklist_wrapped_in_a_function_matches_the_inline_clause() {
 
 #[test]
 fn a_restrictive_blocklist_behind_a_chain_of_functions_matches_the_inline_clause() {
-    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
-    let functions = format!(
-        "CREATE FUNCTION inner_blocked(d TEXT) RETURNS boolean LANGUAGE sql STABLE
-         SET search_path TO public, pg_catalog, pg_temp
-         AS 'SELECT NOT {blocked_escaped}';
-         CREATE FUNCTION outer_blocked(d TEXT) RETURNS boolean LANGUAGE sql STABLE
-         AS 'SELECT inner_blocked(d)';"
-    );
-    let inline_sql = format!(
-        "{TABLES} {functions}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING (NOT {BLOCKED});"
-    );
-    let chained_sql = format!(
-        "{TABLES} {functions}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING (outer_blocked(id));"
-    );
-    let translator = translator();
-    let inline = translator.classify(&parse_schema(&inline_sql).expect("schema parses"));
-    let chained = translator.classify(&parse_schema(&chained_sql).expect("schema parses"));
-    let inline_blocks = inline
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("inline restrictive clause classifies");
-    let chained_blocks = chained
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("function-chained restrictive clause classifies");
+    let (inline_sql, chained_sql) = chained_exclusion_schemas();
+    let inline_blocks = blocks_classification(&inline_sql);
+    let chained_blocks = blocks_classification(&chained_sql);
     assert_eq!(chained_blocks.confidence, inline_blocks.confidence);
     assert!(
         matches!(
@@ -186,7 +177,7 @@ fn a_restrictive_blocklist_behind_a_chain_of_functions_matches_the_inline_clause
         "{:?}",
         chained_blocks.pattern
     );
-    let translated = translator
+    let translated = translator()
         .translate(&support::deployment::db(&chained_sql))
         .expect("translation plans");
     assert!(
@@ -201,35 +192,9 @@ fn a_restrictive_blocklist_behind_a_chain_of_functions_matches_the_inline_clause
 
 #[test]
 fn an_and_mixed_function_wrapped_exclusion_keeps_its_base_and_subtract() {
-    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
-    let function = format!(
-        "CREATE FUNCTION is_blocked(d TEXT) RETURNS boolean LANGUAGE sql STABLE
-         SET search_path TO public, pg_catalog, pg_temp
-         AS 'SELECT NOT {blocked_escaped}';"
-    );
-    let inline_sql = format!(
-        "{TABLES} {function}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING ({SHARED} AND NOT {BLOCKED});"
-    );
-    let mixed_sql = format!(
-        "{TABLES} {function}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING ({SHARED} AND is_blocked(id));"
-    );
-    let translator = translator();
-    let inline = translator.classify(&parse_schema(&inline_sql).expect("schema parses"));
-    let mixed = translator.classify(&parse_schema(&mixed_sql).expect("schema parses"));
-    let inline_blocks = inline
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("inline restrictive clause classifies");
-    let mixed_blocks = mixed
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("AND-mixed restrictive clause classifies");
+    let (inline_sql, mixed_sql) = mixed_exclusion_schemas();
+    let inline_blocks = blocks_classification(&inline_sql);
+    let mixed_blocks = blocks_classification(&mixed_sql);
     assert_eq!(mixed_blocks.confidence, inline_blocks.confidence);
     assert!(
         matches!(
@@ -239,7 +204,7 @@ fn an_and_mixed_function_wrapped_exclusion_keeps_its_base_and_subtract() {
         "{:?}",
         mixed_blocks.pattern
     );
-    let translated = translator
+    let translated = translator()
         .translate(&support::deployment::db(&mixed_sql))
         .expect("translation plans");
     assert!(
@@ -261,19 +226,8 @@ fn an_and_mixed_function_wrapped_exclusion_keeps_its_base_and_subtract() {
 
 #[test]
 fn a_restrictive_exclusion_with_two_positive_conjuncts_folds_its_base() {
-    let sql = format!(
-        "{TABLES}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
-             USING ({OWNER} AND {SHARED} AND NOT {BLOCKED});"
-    );
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
+    let sql = positive_conjuncts_schema();
+    let blocks = blocks_classification(&sql);
     assert!(
         matches!(
             &blocks.pattern,
@@ -297,30 +251,9 @@ fn a_restrictive_exclusion_with_two_positive_conjuncts_folds_its_base() {
 
 #[test]
 fn an_is_true_wrapped_restrictive_exclusion_matches_the_bare_clause() {
-    let bare_sql = format!(
-        "{TABLES}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING (NOT {BLOCKED});"
-    );
-    let is_true_sql = format!(
-        "{TABLES}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
-             USING ((NOT {BLOCKED}) IS TRUE);"
-    );
-    let translator = translator();
-    let bare = translator.classify(&parse_schema(&bare_sql).expect("schema parses"));
-    let is_true = translator.classify(&parse_schema(&is_true_sql).expect("schema parses"));
-    let bare_blocks = bare
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("bare restrictive clause classifies");
-    let is_true_blocks = is_true
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("IS TRUE restrictive clause classifies");
+    let (bare_sql, is_true_sql) = is_true_schemas();
+    let bare_blocks = blocks_classification(&bare_sql);
+    let is_true_blocks = blocks_classification(&is_true_sql);
     assert_eq!(is_true_blocks.confidence, bare_blocks.confidence);
     assert!(
         matches!(
@@ -334,24 +267,7 @@ fn an_is_true_wrapped_restrictive_exclusion_matches_the_bare_clause() {
 
 #[test]
 fn a_security_definer_blocklist_function_reads_as_the_owner() {
-    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
-    let sql = format!(
-        "{TABLES}
-         CREATE FUNCTION is_blocked_definer(d TEXT) RETURNS boolean LANGUAGE sql STABLE
-             SECURITY DEFINER
-             SET search_path TO public, pg_catalog, pg_temp
-             AS 'SELECT NOT {blocked_escaped}';
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
-             USING (is_blocked_definer(id));"
-    );
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
+    let blocks = blocks_classification(&definer_schema());
     assert!(
         matches!(
             &blocks.pattern,
@@ -365,44 +281,12 @@ fn a_security_definer_blocklist_function_reads_as_the_owner() {
 
 #[test]
 fn a_restrictive_exclusion_past_the_classifier_depth_bound_refuses() {
-    let deep_true = "TRUE AND ".repeat(70);
-    let sql = format!(
-        "{TABLES}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
-             USING ({deep_true}NOT {BLOCKED});"
-    );
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&deep_right_schema());
 }
 
 #[test]
 fn a_restrictive_exclusion_at_exactly_the_left_chain_depth_bound_still_classifies() {
-    let trailing_true = " AND TRUE".repeat(64);
-    let sql = format!(
-        "{TABLES}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
-             USING (NOT {BLOCKED}{trailing_true});"
-    );
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
+    let blocks = blocks_classification(&left_bound_schema());
     assert!(
         matches!(
             &blocks.pattern,
@@ -415,50 +299,12 @@ fn a_restrictive_exclusion_at_exactly_the_left_chain_depth_bound_still_classifie
 
 #[test]
 fn a_restrictive_exclusion_one_past_the_left_chain_depth_bound_refuses() {
-    let trailing_true = " AND TRUE".repeat(65);
-    let sql = format!(
-        "{TABLES}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
-             USING (NOT {BLOCKED}{trailing_true});"
-    );
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&past_left_bound_schema());
 }
 
 #[test]
 fn a_restrictive_exclusion_past_the_nested_chain_depth_bound_refuses() {
-    let trailing_true = " AND TRUE".repeat(64);
-    let sql = format!(
-        "{TABLES}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
-             USING ((NOT {BLOCKED}){trailing_true});"
-    );
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&nested_bound_schema());
 }
 
 #[test]
@@ -470,173 +316,32 @@ fn a_restrictive_or_past_the_left_chain_depth_bound_refuses() {
          CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
              USING ({OWNER}{deep_arms} OR NOT {BLOCKED});"
     );
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&sql);
 }
 
 #[test]
 fn a_restrictive_exclusion_past_the_is_true_chain_depth_bound_refuses() {
-    let mut clause = format!("NOT {BLOCKED}");
-    for _ in 0..65 {
-        clause = format!("{clause} IS TRUE");
-    }
-    let sql = format!(
-        "{TABLES}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING ({clause});"
-    );
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&is_true_bound_schema());
 }
 
 #[test]
 fn a_restrictive_exclusion_past_the_and_right_chain_depth_bound_refuses() {
-    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
-    let mut functions = format!(
-        "CREATE FUNCTION rchain_0(d TEXT) RETURNS boolean LANGUAGE sql STABLE
-         SET search_path TO public, pg_catalog, pg_temp
-         AS 'SELECT NOT {blocked_escaped}';"
-    );
-    for level in 1..20 {
-        let previous = level - 1;
-        let _ = write!(
-            functions,
-            "CREATE FUNCTION rchain_{level}(d TEXT) RETURNS boolean LANGUAGE sql STABLE
-             AS 'SELECT TRUE AND rchain_{previous}(d)';"
-        );
-    }
-    let trailing_true = " AND TRUE".repeat(30);
-    let sql = format!(
-        "{TABLES} {functions}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
-             USING (rchain_19(id){trailing_true});"
-    );
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&and_right_function_bound_schema());
 }
 
 #[test]
 fn a_restrictive_exclusion_past_the_function_chain_depth_bound_refuses() {
-    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
-    let mut functions = format!(
-        "CREATE FUNCTION chain_0(d TEXT) RETURNS boolean LANGUAGE sql STABLE
-         SET search_path TO public, pg_catalog, pg_temp
-         AS 'SELECT NOT {blocked_escaped}';"
-    );
-    for level in 1..70 {
-        let previous = level - 1;
-        let _ = write!(
-            functions,
-            "CREATE FUNCTION chain_{level}(d TEXT) RETURNS boolean LANGUAGE sql STABLE
-             AS 'SELECT chain_{previous}(d)';"
-        );
-    }
-    let sql = format!(
-        "{TABLES} {functions}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING (chain_69(id));"
-    );
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&function_bound_schema());
 }
 
 #[test]
 fn a_restrictive_exclusion_past_the_function_chain_depth_bound_within_budget_refuses() {
-    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
-    let mut functions = format!(
-        "CREATE FUNCTION fchain_0(d TEXT) RETURNS boolean LANGUAGE sql STABLE
-         SET search_path TO public, pg_catalog, pg_temp
-         AS 'SELECT NOT {blocked_escaped}';"
-    );
-    for level in 1..20 {
-        let previous = level - 1;
-        let _ = write!(
-            functions,
-            "CREATE FUNCTION fchain_{level}(d TEXT) RETURNS boolean LANGUAGE sql STABLE
-             AS 'SELECT fchain_{previous}(d)';"
-        );
-    }
-    let trailing_true = " AND TRUE".repeat(45);
-    let sql = format!(
-        "{TABLES} {functions}
-         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
-         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
-             USING (fchain_19(id){trailing_true});"
-    );
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
-    assert_eq!(
-        blocks.confidence,
-        ConfidenceLevel::D,
-        "{:?}",
-        blocks.pattern
-    );
+    assert_blocks_refused(&function_budget_schema());
 }
 
 #[test]
 fn an_is_true_wrapped_conjunct_outside_the_restrictive_top_stays_opaque() {
-    let sql = format!(
-        "{TABLES}
-         CREATE POLICY docs_blocks ON docs FOR SELECT
-             USING (NOT {BLOCKED} AND ((NOT {BLOCKED}) IS TRUE));"
-    );
-    let db = parse_schema(&sql).expect("schema parses");
-    let classified = translator().classify(&db);
-    let blocks = classified
-        .iter()
-        .find(|policy| policy.name() == "docs_blocks")
-        .and_then(|policy| policy.using_classification())
-        .expect("classifies");
+    let blocks = blocks_classification(&opaque_conjunct_schema());
     assert!(
         matches!(
             &blocks.pattern,
@@ -682,20 +387,8 @@ fn positive_shares_and_negative_blocks_write_separate_relations() {
 
 #[test]
 fn unsafe_exclusion_shapes_stay_below_the_threshold() {
-    let nullable = "CREATE TABLE blocks(doc TEXT NOT NULL REFERENCES docs(id), user_id TEXT);";
-    let without_blocks = TABLES.replace(
-        "CREATE TABLE blocks(doc TEXT NOT NULL REFERENCES docs(id), user_id TEXT NOT NULL,\n                    PRIMARY KEY(doc, user_id));",
-        nullable,
-    );
-    let clauses = [
-        format!("NOT {BLOCKED}"),
-        "current_setting('app.user_id', true) NOT IN (SELECT b.user_id FROM blocks b WHERE b.doc = docs.id)".to_string(),
-        format!("{OWNER} AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.doc = docs.id AND b.user_id = ANY(string_to_array(current_setting('app.subjects', true), ',')))"),
-        format!("{OWNER} AND NOT EXISTS (SELECT 1 FROM blocks b JOIN shares s ON s.doc = b.doc WHERE b.doc = docs.id AND b.user_id = current_setting('app.user_id', true))"),
-        format!("{OWNER} AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.doc = docs.id AND b.user_id = current_setting('app.user_id', true) LIMIT 1 OFFSET 1)"),
-        format!("{OWNER} AND current_setting('app.user_id', true) NOT IN (SELECT b.user_id FROM blocks b WHERE b.doc = docs.id LIMIT 1)"),
-        format!("{OWNER} AND NOT EXISTS (SELECT count(*) FROM blocks b WHERE b.doc = docs.id AND b.user_id = current_setting('app.user_id', true))"),
-    ];
+    let table_cases = unsafe_table_cases();
+    let clauses = unsafe_clauses();
     for clause in clauses {
         let translated = translate(&schema(&clause));
         assert!(
@@ -705,129 +398,43 @@ fn unsafe_exclusion_shapes_stay_below_the_threshold() {
                 .any(|note| note.severity().diverges_from_database()),
             "{clause}"
         );
-        assert!(
-            support::footgun::relation_denies(
-                &translated.outputs_accepting_gaps().model(),
-                "docs",
-                "can_select"
-            ),
-            "{clause}"
-        );
+        assert!(docs_select_denied(translated), "{clause}");
     }
-    for (tables, suffix) in [
-        (without_blocks.as_str(), ""),
-        (without_blocks.as_str(), "CREATE UNIQUE INDEX blocks_member ON blocks(doc, user_id);"),
-        (TABLES, "ALTER TABLE blocks ENABLE ROW LEVEL SECURITY; CREATE POLICY blocks_read ON blocks FOR SELECT USING (true);"),
-        (TABLES, "ALTER TABLE blocks ENABLE ROW LEVEL SECURITY;"),
-    ] {
-        let clause = format!("{OWNER} AND current_setting('app.user_id', true) NOT IN (SELECT b.user_id FROM blocks b WHERE b.doc = docs.id)");
-        let sql = format!("{tables} {suffix} CREATE POLICY docs_read ON docs FOR SELECT USING ({clause});");
+    for sql in table_cases {
         let translated = translate(&sql);
-        assert!(translated.notes().iter().any(|note| note.severity().diverges_from_database()), "{sql}");
-        assert!(support::footgun::relation_denies(
-            &translated.outputs_accepting_gaps().model(), "docs", "can_select"
-        ), "{sql}");
+        assert!(
+            translated
+                .notes()
+                .iter()
+                .any(|note| note.severity().diverges_from_database()),
+            "{sql}"
+        );
+        assert!(docs_select_denied(translated), "{sql}");
     }
 }
 
 #[test]
 fn an_inherited_blocklist_guard_resolves_its_public_parent_outside_the_search_path() {
     for guarded in [false, true] {
-        let guard = if guarded {
-            "ALTER TABLE public.block_parents ENABLE ROW LEVEL SECURITY;"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "CREATE TABLE public.docs(id TEXT PRIMARY KEY, owner TEXT NOT NULL);
-             CREATE TABLE public.block_parents();
-             CREATE TABLE public.blocks(
-                 doc TEXT NOT NULL REFERENCES public.docs(id), user_id TEXT NOT NULL,
-                 PRIMARY KEY(doc, user_id)) INHERITS (public.block_parents);
-             ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
-             {guard}
-             CREATE POLICY docs_read ON public.docs FOR SELECT USING (
-                 {OWNER} AND NOT EXISTS (
-                     SELECT 1 FROM public.blocks b WHERE b.doc = docs.id
-                     AND b.user_id = current_setting('app.user_id', true)));
-             CREATE SCHEMA app;
-             CREATE TABLE app.block_parents();
-             SET search_path = app;"
-        );
+        let sql = inherited_blocklist_schema(guarded);
         let translated = translate(&sql);
-        let model = translated.outputs_accepting_gaps().model();
-        assert_eq!(
-            support::footgun::relation_denies(&model, "docs", "can_select"),
-            guarded,
-            "{model}"
-        );
+        assert_eq!(docs_select_denied(translated), guarded, "{sql}");
     }
 }
 
 #[test]
 fn a_failed_blocklist_witness_denies_its_positive_grant() {
-    let sql = format!(
-        "CREATE TABLE docs(id TEXT PRIMARY KEY, owner TEXT NOT NULL);
-         CREATE TABLE blocks(
-           doc TEXT NOT NULL REFERENCES docs(id), user_id TEXT NOT NULL,
-           starts_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ NOT NULL);
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY docs_read ON docs FOR SELECT USING (
-           {OWNER} AND NOT EXISTS (
-             SELECT 1 FROM blocks b WHERE b.doc = docs.id
-             AND b.user_id = current_setting('app.user_id', true)
-             AND b.starts_at <= now() AND b.expires_at > now()));"
-    );
-    let translated = translate(&sql);
-    assert!(translated.notes().iter().any(|note| matches!(
-        note,
-        rls2fga::types::TranslationNote::ExpressionRefused { .. }
-    )));
-    assert!(support::footgun::relation_denies(
-        &translated.outputs_accepting_gaps().model(),
-        "docs",
-        "can_select"
-    ));
+    assert_refused_and_denied(&failed_witness_schema());
 }
 
 #[test]
 fn unkeyed_equality_clock_blocklist_requires_a_monotone_witness() {
-    let sql = format!(
-        "CREATE TABLE docs(id TEXT PRIMARY KEY, owner TEXT NOT NULL);
-         CREATE TABLE blocks(
-           doc TEXT NOT NULL REFERENCES docs(id), user_id TEXT NOT NULL,
-           stamp TIMESTAMPTZ NOT NULL);
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY docs_read ON docs FOR SELECT USING (
-           {OWNER} AND NOT EXISTS (
-             SELECT 1 FROM blocks b WHERE b.doc = docs.id
-             AND b.user_id = current_setting('app.user_id', true)
-             AND b.stamp = now()));"
-    );
-    let translated = translate(&sql);
-    assert!(translated.notes().iter().any(|note| matches!(
-        note,
-        rls2fga::types::TranslationNote::ExpressionRefused { .. }
-    )));
-    assert!(support::footgun::relation_denies(
-        &translated.outputs_accepting_gaps().model(),
-        "docs",
-        "can_select"
-    ));
+    assert_refused_and_denied(&equality_clock_schema());
 }
 
 #[test]
 fn cast_caller_blocklist_without_declared_identity_is_refused() {
-    let tables = TABLES.replace(
-        "CREATE TABLE blocks(doc TEXT NOT NULL REFERENCES docs(id), user_id TEXT NOT NULL,\n                    PRIMARY KEY(doc, user_id));",
-        "CREATE TABLE blocks(doc TEXT NOT NULL REFERENCES docs(id), user_id INTEGER NOT NULL,\n                    PRIMARY KEY(doc, user_id));",
-    );
-    let sql = format!(
-        "{tables} CREATE POLICY docs_read ON docs FOR SELECT USING (
-           {OWNER} AND NOT EXISTS (
-             SELECT 1 FROM blocks b WHERE b.doc = docs.id
-             AND b.user_id = current_setting('app.user_id', true)::integer));"
-    );
+    let sql = cast_caller_schema();
     let translated = translate(&sql);
     assert!(
         translated
@@ -837,30 +444,13 @@ fn cast_caller_blocklist_without_declared_identity_is_refused() {
         "{:?}",
         translated.notes()
     );
-    assert!(support::footgun::relation_denies(
-        &translated.outputs_accepting_gaps().model(),
-        "docs",
-        "can_select"
-    ));
+    assert!(docs_select_denied(translated));
 }
 
 #[test]
 fn cast_caller_blocklist_with_declared_identity_is_accepted() {
-    let tables = TABLES.replace(
-        "CREATE TABLE blocks(doc TEXT NOT NULL REFERENCES docs(id), user_id TEXT NOT NULL,\n                    PRIMARY KEY(doc, user_id));",
-        "CREATE TABLE blocks(doc TEXT NOT NULL REFERENCES docs(id), user_id INTEGER NOT NULL,\n                    PRIMARY KEY(doc, user_id));",
-    );
-    let sql = format!(
-        "{tables} CREATE POLICY docs_read ON docs FOR SELECT USING (
-           {OWNER} AND NOT EXISTS (
-             SELECT 1 FROM blocks b WHERE b.doc = docs.id
-             AND b.user_id = current_setting('app.user_id', true)::integer));"
-    );
-    let translator = TranslatorBuilder::new(support::deployment::deployment([
-        support::deployment::typed_caller("app.user_id", DataType::Integer(None)),
-    ]))
-    .with_min_confidence(ConfidenceLevel::B)
-    .build();
+    let sql = cast_caller_schema();
+    let translator = typed_translator();
     let translated = translator
         .translate(&support::deployment::db(&sql))
         .expect("translation plans");
@@ -876,17 +466,8 @@ fn cast_caller_blocklist_with_declared_identity_is_accepted() {
 
 #[test]
 fn stacked_caller_cast_blocklist_is_refused_despite_a_matching_outer_cast() {
-    let sql = format!(
-        "{TABLES} CREATE POLICY docs_read ON docs FOR SELECT USING (
-           {OWNER} AND NOT EXISTS (
-             SELECT 1 FROM blocks b WHERE b.doc = docs.id
-             AND b.user_id = current_setting('app.user_id', true)::integer::text));"
-    );
-    let translator = TranslatorBuilder::new(support::deployment::deployment([
-        support::deployment::caller("app.user_id"),
-    ]))
-    .with_min_confidence(ConfidenceLevel::B)
-    .build();
+    let sql = stacked_cast_schema();
+    let translator = caller_translator();
     let translated = translator
         .translate(&support::deployment::db(&sql))
         .expect("translation plans");
@@ -898,28 +479,15 @@ fn stacked_caller_cast_blocklist_is_refused_despite_a_matching_outer_cast() {
         "{:?}",
         translated.notes()
     );
-    assert!(support::footgun::relation_denies(
-        &translated.outputs_accepting_gaps().model(),
-        "docs",
-        "can_select"
-    ));
+    assert!(docs_select_denied(translated));
 }
 
 /// `::integer::text` renders a canonical integer back to the text it was sent as, so
 /// declaring `integer` proves the whole chain.
 #[test]
 fn stacked_caller_cast_blocklist_is_accepted_under_a_declared_inner_cast() {
-    let sql = format!(
-        "{TABLES} CREATE POLICY docs_read ON docs FOR SELECT USING (
-           {OWNER} AND NOT EXISTS (
-             SELECT 1 FROM blocks b WHERE b.doc = docs.id
-             AND b.user_id = current_setting('app.user_id', true)::integer::text));"
-    );
-    let translator = TranslatorBuilder::new(support::deployment::deployment([
-        support::deployment::typed_caller("app.user_id", DataType::Integer(None)),
-    ]))
-    .with_min_confidence(ConfidenceLevel::B)
-    .build();
+    let sql = stacked_cast_schema();
+    let translator = typed_translator();
     let translated = translator
         .translate(&support::deployment::db(&sql))
         .expect("translation plans");
@@ -931,27 +499,12 @@ fn stacked_caller_cast_blocklist_is_accepted_under_a_declared_inner_cast() {
         "{:?}",
         translated.notes()
     );
-    assert!(!support::footgun::relation_denies(
-        &translated.outputs_accepting_gaps().model(),
-        "docs",
-        "can_select"
-    ));
+    assert!(!docs_select_denied(translated));
 }
 
 #[test]
 fn unkeyed_monotone_clock_blocklist_still_compresses() {
-    let sql = format!(
-        "CREATE TABLE docs(id TEXT PRIMARY KEY, owner TEXT NOT NULL);
-         CREATE TABLE blocks(
-           doc TEXT NOT NULL REFERENCES docs(id), user_id TEXT NOT NULL,
-           expires_at TIMESTAMPTZ NOT NULL);
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY docs_read ON docs FOR SELECT USING (
-           {OWNER} AND NOT EXISTS (
-             SELECT 1 FROM blocks b WHERE b.doc = docs.id
-             AND b.user_id = current_setting('app.user_id', true)
-             AND b.expires_at > now()));"
-    );
+    let sql = monotone_clock_schema();
     let translated = translate(&sql);
     assert!(
         translated
@@ -1348,4 +901,509 @@ mod parity {
         .await
         .expect("non-key-blocklist-1 must finish within 300 seconds");
     }
+}
+
+fn wrapped_exclusion_schemas() -> (String, String) {
+    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
+    let function = format!(
+        "CREATE FUNCTION is_blocked(d TEXT) RETURNS boolean LANGUAGE sql STABLE
+         SET search_path TO public, pg_catalog, pg_temp
+         AS 'SELECT NOT {blocked_escaped}';"
+    );
+    let inline_sql = format!(
+        "{TABLES} {function}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING (NOT {BLOCKED});"
+    );
+    let wrapped_sql = format!(
+        "{TABLES} {function}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING (is_blocked(id));"
+    );
+    (inline_sql, wrapped_sql)
+}
+
+fn chained_exclusion_schemas() -> (String, String) {
+    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
+    let functions = format!(
+        "CREATE FUNCTION inner_blocked(d TEXT) RETURNS boolean LANGUAGE sql STABLE
+         SET search_path TO public, pg_catalog, pg_temp
+         AS 'SELECT NOT {blocked_escaped}';
+         CREATE FUNCTION outer_blocked(d TEXT) RETURNS boolean LANGUAGE sql STABLE
+         AS 'SELECT inner_blocked(d)';"
+    );
+    let inline_sql = format!(
+        "{TABLES} {functions}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING (NOT {BLOCKED});"
+    );
+    let chained_sql = format!(
+        "{TABLES} {functions}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING (outer_blocked(id));"
+    );
+    (inline_sql, chained_sql)
+}
+
+fn mixed_exclusion_schemas() -> (String, String) {
+    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
+    let function = format!(
+        "CREATE FUNCTION is_blocked(d TEXT) RETURNS boolean LANGUAGE sql STABLE
+         SET search_path TO public, pg_catalog, pg_temp
+         AS 'SELECT NOT {blocked_escaped}';"
+    );
+    let inline_sql = format!(
+        "{TABLES} {function}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING ({SHARED} AND NOT {BLOCKED});"
+    );
+    let mixed_sql = format!(
+        "{TABLES} {function}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING ({SHARED} AND is_blocked(id));"
+    );
+    (inline_sql, mixed_sql)
+}
+
+fn positive_conjuncts_schema() -> String {
+    let sql = format!(
+        "{TABLES}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
+             USING ({OWNER} AND {SHARED} AND NOT {BLOCKED});"
+    );
+    sql
+}
+
+fn is_true_schemas() -> (String, String) {
+    let bare_sql = format!(
+        "{TABLES}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING (NOT {BLOCKED});"
+    );
+    let is_true_sql = format!(
+        "{TABLES}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
+             USING ((NOT {BLOCKED}) IS TRUE);"
+    );
+    (bare_sql, is_true_sql)
+}
+
+fn definer_schema() -> String {
+    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
+    let sql = format!(
+        "{TABLES}
+         CREATE FUNCTION is_blocked_definer(d TEXT) RETURNS boolean LANGUAGE sql STABLE
+             SECURITY DEFINER
+             SET search_path TO public, pg_catalog, pg_temp
+             AS 'SELECT NOT {blocked_escaped}';
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
+             USING (is_blocked_definer(id));"
+    );
+    sql
+}
+
+fn deep_right_schema() -> String {
+    let deep_true = "TRUE AND ".repeat(70);
+    let sql = format!(
+        "{TABLES}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
+             USING ({deep_true}NOT {BLOCKED});"
+    );
+    sql
+}
+
+fn left_bound_schema() -> String {
+    let trailing_true = " AND TRUE".repeat(64);
+    let sql = format!(
+        "{TABLES}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
+             USING (NOT {BLOCKED}{trailing_true});"
+    );
+    sql
+}
+
+fn past_left_bound_schema() -> String {
+    let trailing_true = " AND TRUE".repeat(65);
+    let sql = format!(
+        "{TABLES}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
+             USING (NOT {BLOCKED}{trailing_true});"
+    );
+    sql
+}
+
+fn nested_bound_schema() -> String {
+    let trailing_true = " AND TRUE".repeat(64);
+    let sql = format!(
+        "{TABLES}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
+             USING ((NOT {BLOCKED}){trailing_true});"
+    );
+    sql
+}
+
+fn is_true_bound_schema() -> String {
+    let mut clause = format!("NOT {BLOCKED}");
+    for _ in 0..65 {
+        clause = format!("{clause} IS TRUE");
+    }
+    let sql = format!(
+        "{TABLES}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING ({clause});"
+    );
+    sql
+}
+
+fn and_right_function_bound_schema() -> String {
+    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
+    let mut functions = format!(
+        "CREATE FUNCTION rchain_0(d TEXT) RETURNS boolean LANGUAGE sql STABLE
+         SET search_path TO public, pg_catalog, pg_temp
+         AS 'SELECT NOT {blocked_escaped}';"
+    );
+    for level in 1..20 {
+        let previous = level - 1;
+        let _ = write!(
+            functions,
+            "CREATE FUNCTION rchain_{level}(d TEXT) RETURNS boolean LANGUAGE sql STABLE
+             AS 'SELECT TRUE AND rchain_{previous}(d)';"
+        );
+    }
+    let trailing_true = " AND TRUE".repeat(30);
+    let sql = format!(
+        "{TABLES} {functions}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
+             USING (rchain_19(id){trailing_true});"
+    );
+    sql
+}
+
+fn function_bound_schema() -> String {
+    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
+    let mut functions = format!(
+        "CREATE FUNCTION chain_0(d TEXT) RETURNS boolean LANGUAGE sql STABLE
+         SET search_path TO public, pg_catalog, pg_temp
+         AS 'SELECT NOT {blocked_escaped}';"
+    );
+    for level in 1..70 {
+        let previous = level - 1;
+        let _ = write!(
+            functions,
+            "CREATE FUNCTION chain_{level}(d TEXT) RETURNS boolean LANGUAGE sql STABLE
+             AS 'SELECT chain_{previous}(d)';"
+        );
+    }
+    let sql = format!(
+        "{TABLES} {functions}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT USING (chain_69(id));"
+    );
+    sql
+}
+
+fn function_budget_schema() -> String {
+    let blocked_escaped = BLOCKED.replace("docs.id", "d").replace('\'', "''");
+    let mut functions = format!(
+        "CREATE FUNCTION fchain_0(d TEXT) RETURNS boolean LANGUAGE sql STABLE
+         SET search_path TO public, pg_catalog, pg_temp
+         AS 'SELECT NOT {blocked_escaped}';"
+    );
+    for level in 1..20 {
+        let previous = level - 1;
+        let _ = write!(
+            functions,
+            "CREATE FUNCTION fchain_{level}(d TEXT) RETURNS boolean LANGUAGE sql STABLE
+             AS 'SELECT fchain_{previous}(d)';"
+        );
+    }
+    let trailing_true = " AND TRUE".repeat(45);
+    let sql = format!(
+        "{TABLES} {functions}
+         CREATE POLICY docs_read ON docs FOR SELECT USING ({SHARED});
+         CREATE POLICY docs_blocks ON docs AS RESTRICTIVE FOR SELECT
+             USING (fchain_19(id){trailing_true});"
+    );
+    sql
+}
+
+fn opaque_conjunct_schema() -> String {
+    let sql = format!(
+        "{TABLES}
+         CREATE POLICY docs_blocks ON docs FOR SELECT
+             USING (NOT {BLOCKED} AND ((NOT {BLOCKED}) IS TRUE));"
+    );
+    sql
+}
+
+fn failed_witness_schema() -> String {
+    let sql = format!(
+        "CREATE TABLE docs(id TEXT PRIMARY KEY, owner TEXT NOT NULL);
+         CREATE TABLE blocks(
+           doc TEXT NOT NULL REFERENCES docs(id), user_id TEXT NOT NULL,
+           starts_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ NOT NULL);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY docs_read ON docs FOR SELECT USING (
+           {OWNER} AND NOT EXISTS (
+             SELECT 1 FROM blocks b WHERE b.doc = docs.id
+             AND b.user_id = current_setting('app.user_id', true)
+             AND b.starts_at <= now() AND b.expires_at > now()));"
+    );
+    sql
+}
+
+fn equality_clock_schema() -> String {
+    let sql = format!(
+        "CREATE TABLE docs(id TEXT PRIMARY KEY, owner TEXT NOT NULL);
+         CREATE TABLE blocks(
+           doc TEXT NOT NULL REFERENCES docs(id), user_id TEXT NOT NULL,
+           stamp TIMESTAMPTZ NOT NULL);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY docs_read ON docs FOR SELECT USING (
+           {OWNER} AND NOT EXISTS (
+             SELECT 1 FROM blocks b WHERE b.doc = docs.id
+             AND b.user_id = current_setting('app.user_id', true)
+             AND b.stamp = now()));"
+    );
+    sql
+}
+
+fn cast_caller_schema() -> String {
+    let tables = TABLES.replace(
+        "CREATE TABLE blocks(doc TEXT NOT NULL REFERENCES docs(id), user_id TEXT NOT NULL,\n                    PRIMARY KEY(doc, user_id));",
+        "CREATE TABLE blocks(doc TEXT NOT NULL REFERENCES docs(id), user_id INTEGER NOT NULL,\n                    PRIMARY KEY(doc, user_id));",
+    );
+    let sql = format!(
+        "{tables} CREATE POLICY docs_read ON docs FOR SELECT USING (
+           {OWNER} AND NOT EXISTS (
+             SELECT 1 FROM blocks b WHERE b.doc = docs.id
+             AND b.user_id = current_setting('app.user_id', true)::integer));"
+    );
+    sql
+}
+
+fn stacked_cast_schema() -> String {
+    let sql = format!(
+        "{TABLES} CREATE POLICY docs_read ON docs FOR SELECT USING (
+           {OWNER} AND NOT EXISTS (
+             SELECT 1 FROM blocks b WHERE b.doc = docs.id
+             AND b.user_id = current_setting('app.user_id', true)::integer::text));"
+    );
+    sql
+}
+
+fn monotone_clock_schema() -> String {
+    let sql = format!(
+        "CREATE TABLE docs(id TEXT PRIMARY KEY, owner TEXT NOT NULL);
+         CREATE TABLE blocks(
+           doc TEXT NOT NULL REFERENCES docs(id), user_id TEXT NOT NULL,
+           expires_at TIMESTAMPTZ NOT NULL);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY docs_read ON docs FOR SELECT USING (
+           {OWNER} AND NOT EXISTS (
+             SELECT 1 FROM blocks b WHERE b.doc = docs.id
+             AND b.user_id = current_setting('app.user_id', true)
+             AND b.expires_at > now()));"
+    );
+    sql
+}
+
+fn typed_translator() -> rls2fga::translator::Translator {
+    TranslatorBuilder::new(support::deployment::deployment([
+        support::deployment::typed_caller("app.user_id", DataType::Integer(None)),
+    ]))
+    .with_min_confidence(ConfidenceLevel::B)
+    .build()
+}
+
+fn caller_translator() -> rls2fga::translator::Translator {
+    TranslatorBuilder::new(support::deployment::deployment([
+        support::deployment::caller("app.user_id"),
+    ]))
+    .with_min_confidence(ConfidenceLevel::B)
+    .build()
+}
+
+fn unsafe_clauses() -> [String; 7] {
+    [
+        format!("NOT {BLOCKED}"),
+        "current_setting('app.user_id', true) NOT IN (SELECT b.user_id FROM blocks b WHERE b.doc = docs.id)".to_string(),
+        format!("{OWNER} AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.doc = docs.id AND b.user_id = ANY(string_to_array(current_setting('app.subjects', true), ',')))"),
+        format!("{OWNER} AND NOT EXISTS (SELECT 1 FROM blocks b JOIN shares s ON s.doc = b.doc WHERE b.doc = docs.id AND b.user_id = current_setting('app.user_id', true))"),
+        format!("{OWNER} AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.doc = docs.id AND b.user_id = current_setting('app.user_id', true) LIMIT 1 OFFSET 1)"),
+        format!("{OWNER} AND current_setting('app.user_id', true) NOT IN (SELECT b.user_id FROM blocks b WHERE b.doc = docs.id LIMIT 1)"),
+        format!("{OWNER} AND NOT EXISTS (SELECT count(*) FROM blocks b WHERE b.doc = docs.id AND b.user_id = current_setting('app.user_id', true))"),
+    ]
+}
+
+fn unsafe_table_cases() -> [String; 4] {
+    let nullable = "CREATE TABLE blocks(doc TEXT NOT NULL REFERENCES docs(id), user_id TEXT);";
+    let without_blocks = TABLES.replace(
+        "CREATE TABLE blocks(doc TEXT NOT NULL REFERENCES docs(id), user_id TEXT NOT NULL,\n                    PRIMARY KEY(doc, user_id));",
+        nullable,
+    );
+    [
+        (without_blocks.as_str(), ""),
+        (without_blocks.as_str(), "CREATE UNIQUE INDEX blocks_member ON blocks(doc, user_id);"),
+        (TABLES, "ALTER TABLE blocks ENABLE ROW LEVEL SECURITY; CREATE POLICY blocks_read ON blocks FOR SELECT USING (true);"),
+        (TABLES, "ALTER TABLE blocks ENABLE ROW LEVEL SECURITY;"),
+    ].map(|(tables, suffix)| {
+        let clause = format!("{OWNER} AND current_setting('app.user_id', true) NOT IN (SELECT b.user_id FROM blocks b WHERE b.doc = docs.id)");
+        format!("{tables} {suffix} CREATE POLICY docs_read ON docs FOR SELECT USING ({clause});")
+    })
+}
+
+fn inherited_blocklist_schema(guarded: bool) -> String {
+    let guard = if guarded {
+        "ALTER TABLE public.block_parents ENABLE ROW LEVEL SECURITY;"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "CREATE TABLE public.docs(id TEXT PRIMARY KEY, owner TEXT NOT NULL);
+             CREATE TABLE public.block_parents();
+             CREATE TABLE public.blocks(
+                 doc TEXT NOT NULL REFERENCES public.docs(id), user_id TEXT NOT NULL,
+                 PRIMARY KEY(doc, user_id)) INHERITS (public.block_parents);
+             ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
+             {guard}
+             CREATE POLICY docs_read ON public.docs FOR SELECT USING (
+                 {OWNER} AND NOT EXISTS (
+                     SELECT 1 FROM public.blocks b WHERE b.doc = docs.id
+                     AND b.user_id = current_setting('app.user_id', true)));
+             CREATE SCHEMA app;
+             CREATE TABLE app.block_parents();
+             SET search_path = app;"
+    );
+    sql
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
+    let mut cases = Vec::new();
+    let mut add = |name: &str, sql: String, translator| {
+        cases.push(support::catalog::CatalogCase {
+            name: format!("blocklist_exclusion::{name}"),
+            schema: format!("{}{sql}", support::deployment::ROLES),
+            translator,
+            session_time_zone: None,
+        });
+    };
+    let (_, wrapped) = wrapped_exclusion_schemas();
+    add("wrapped_exclusion_schemas_wrapped", wrapped, translator());
+    let (_, wrapped) = chained_exclusion_schemas();
+    add("chained_exclusion_schemas_wrapped", wrapped, translator());
+    let (_, wrapped) = mixed_exclusion_schemas();
+    add("mixed_exclusion_schemas_wrapped", wrapped, translator());
+    add(
+        "positive_conjuncts_schema",
+        positive_conjuncts_schema(),
+        translator(),
+    );
+    let (inline, wrapped) = is_true_schemas();
+    add(
+        "failed_witness_schema",
+        failed_witness_schema(),
+        translator(),
+    );
+    add(
+        "equality_clock_schema",
+        equality_clock_schema(),
+        translator(),
+    );
+    add("cast_caller_schema", cast_caller_schema(), translator());
+    add(
+        "monotone_clock_schema",
+        monotone_clock_schema(),
+        translator(),
+    );
+    add(
+        "owner_exclusion",
+        schema(&format!("{OWNER} AND NOT {BLOCKED}")),
+        translator(),
+    );
+    add(
+        "shared_exclusion",
+        schema(&format!("({OWNER} OR {SHARED}) AND NOT {BLOCKED}")),
+        translator(),
+    );
+    for (index, clause) in unsafe_clauses().into_iter().enumerate() {
+        add(
+            &format!("unsafe_clause_{index}"),
+            schema(&clause),
+            translator(),
+        );
+    }
+    for (index, sql) in unsafe_table_cases().into_iter().enumerate() {
+        add(&format!("unsafe_table_{index}"), sql, translator());
+    }
+    for guarded in [false, true] {
+        add(
+            &format!("inherited_{guarded}"),
+            inherited_blocklist_schema(guarded),
+            translator(),
+        );
+    }
+    add("cast_declared", cast_caller_schema(), typed_translator());
+    add(
+        "stacked_cast_caller",
+        stacked_cast_schema(),
+        caller_translator(),
+    );
+    add(
+        "stacked_cast_declared",
+        stacked_cast_schema(),
+        typed_translator(),
+    );
+    let (wrapped_inline, wrapped_function) = wrapped_exclusion_schemas();
+    let (chained_inline, chained_function) = chained_exclusion_schemas();
+    let (mixed_inline, mixed_function) = mixed_exclusion_schemas();
+    let raw_schemas = [
+        ("positive_blocklist_raw", schema(BLOCKED)),
+        (
+            "owner_exclusion_raw",
+            schema(&format!("{OWNER} AND NOT {BLOCKED}")),
+        ),
+        ("wrapped_inline_raw", wrapped_inline),
+        ("wrapped_raw", wrapped_function),
+        ("chained_inline_raw", chained_inline),
+        ("chained_raw", chained_function),
+        ("mixed_inline_raw", mixed_inline),
+        ("mixed_raw", mixed_function),
+        ("positive_conjuncts_raw", positive_conjuncts_schema()),
+        ("is_true_bare", inline),
+        ("is_true", wrapped),
+        ("definer_schema", definer_schema()),
+        ("deep_right_schema", deep_right_schema()),
+        ("left_bound_schema", left_bound_schema()),
+        ("past_left_bound_schema", past_left_bound_schema()),
+        ("nested_bound_schema", nested_bound_schema()),
+        ("is_true_bound_schema", is_true_bound_schema()),
+        (
+            "and_right_function_bound_schema",
+            and_right_function_bound_schema(),
+        ),
+        ("function_bound_schema", function_bound_schema()),
+        ("function_budget_schema", function_budget_schema()),
+        ("opaque_conjunct_schema", opaque_conjunct_schema()),
+    ];
+    cases.extend(
+        raw_schemas
+            .into_iter()
+            .map(|(name, schema)| support::catalog::CatalogCase {
+                name: format!("blocklist_exclusion::{name}"),
+                schema,
+                translator: translator(),
+                session_time_zone: None,
+            }),
+    );
+    cases
 }

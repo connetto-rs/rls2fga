@@ -101,31 +101,21 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY d ON docs USING (owner = current_setting('app.user_id', true));
 ";
 
-fn translate(db: &ParserDB) -> Translation {
+fn translator() -> rls2fga::translator::Translator {
     support::deployment::translator_builder()
         .with_min_confidence(ConfidenceLevel::B)
         .build()
-        .translate(db)
-        .expect("translation should plan")
 }
 
-/// The answer a type gives one statement, `None` where the model never answers it.
-fn answer<'a>(
-    planned: &'a Translation,
-    type_name: &str,
-    statement: ActionStatement,
-) -> Option<&'a ActionAnswer> {
-    planned
-        .action_relations()
-        .iter()
-        .find(|entry| entry.type_name.as_str() == type_name && entry.statement == statement)
-        .map(|entry| &entry.answer)
+fn translate(db: &ParserDB) -> Translation {
+    translator().translate(db).expect("translation should plan")
 }
 
 /// Whether every statement on the type is the local grant.
 fn unrestricted_everywhere(planned: &Translation, type_name: &str) -> bool {
     EVERY_STATEMENT.iter().all(|statement| {
-        answer(planned, type_name, *statement) == Some(&ActionAnswer::Unrestricted)
+        support::footgun::action_answer(planned, type_name, *statement)
+            == Some(&ActionAnswer::Unrestricted)
     })
 }
 
@@ -133,7 +123,7 @@ fn unrestricted_everywhere(planned: &Translation, type_name: &str) -> bool {
 fn judged_everywhere(planned: &Translation, type_name: &str) -> bool {
     EVERY_STATEMENT.iter().all(|statement| {
         matches!(
-            answer(planned, type_name, *statement),
+            support::footgun::action_answer(planned, type_name, *statement),
             Some(ActionAnswer::Judged(judgements)) if !judgements.is_empty()
         )
     })
@@ -171,7 +161,7 @@ fn row_level_security_with_no_policy_denies_every_statement() {
     let planned = translate(&db);
     for statement in EVERY_STATEMENT {
         assert_eq!(
-            answer(&planned, "orders", statement),
+            support::footgun::action_answer(&planned, "orders", statement),
             Some(&ActionAnswer::Denied),
             "row-level security on with no policy refuses {statement:?}, it does not leave it open"
         );
@@ -228,7 +218,10 @@ fn a_table_answered_by_grants_and_refusals_alone_loads_no_facts() {
         } else {
             ActionAnswer::Denied
         };
-        assert_eq!(answer(&planned, "notes", statement), Some(&expected));
+        assert_eq!(
+            support::footgun::action_answer(&planned, "notes", statement),
+            Some(&expected)
+        );
     }
     let outputs = outputs(&db);
     for needle in [r#"FROM "public"."notes""#, "'request_gate:notes'"] {
@@ -320,7 +313,7 @@ fn two_tables_canonicalizing_alike_are_answered_apart() {
 /// to everybody.
 #[test]
 fn a_table_no_key_names_rows_of_answers_every_statement_locally() {
-    let db: ParserDB = support::deployment::db("CREATE TABLE audit (message TEXT);");
+    let db: ParserDB = support::deployment::db(KEYLESS);
     let planned = translate(&db);
     assert!(
         unrestricted_everywhere(&planned, "audit"),
@@ -406,14 +399,7 @@ fn an_inheritance_child_of_a_guarded_parent_is_answered_by_its_own_route() {
 /// Two levels down, with the middle one open, so one step up is not enough.
 #[test]
 fn a_subpartition_of_a_guarded_root_is_answered_through_the_root_route() {
-    let sql = "
-CREATE TABLE events(id INT, tenant TEXT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
-CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')
-  PARTITION BY RANGE (at);
-CREATE TABLE events_2026_h1 PARTITION OF events_2026 FOR VALUES FROM ('2026-01-01') TO ('2026-07-01');
-ALTER TABLE events ENABLE ROW LEVEL SECURITY;
-CREATE POLICY e ON events USING (tenant = current_setting('app.user_id', true));
-";
+    let sql = GUARDED_SUBPARTITION;
     let db: ParserDB = support::deployment::db(sql);
     let planned = translate(&db);
     assert!(
@@ -426,4 +412,40 @@ CREATE POLICY e ON events USING (tenant = current_setting('app.user_id', true));
         "a direct read of the leaf applies no policy: {:?}",
         planned.action_relations()
     );
+}
+
+const KEYLESS: &str = "CREATE TABLE audit (message TEXT);";
+
+const GUARDED_SUBPARTITION: &str = "
+CREATE TABLE events(id INT, tenant TEXT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
+CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')
+  PARTITION BY RANGE (at);
+CREATE TABLE events_2026_h1 PARTITION OF events_2026 FOR VALUES FROM ('2026-01-01') TO ('2026-07-01');
+ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+CREATE POLICY e ON events USING (tenant = current_setting('app.user_id', true));
+";
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
+    [
+        ("no_row_level_security", NO_ROW_LEVEL_SECURITY),
+        ("enabled_without_policy", ENABLED_WITHOUT_POLICY),
+        ("guarded_and_open", GUARDED_AND_OPEN),
+        ("open_parent", OPEN_PARENT),
+        ("open_reads", OPEN_READS),
+        ("colliding_spellings", COLLIDING_SPELLINGS),
+        ("guarded_partition_root", GUARDED_PARTITION_ROOT),
+        ("open_partition_root", OPEN_PARTITION_ROOT),
+        ("guarded_inheritance_parent", GUARDED_INHERITANCE_PARENT),
+        ("keyless", KEYLESS),
+        ("guarded_subpartition", GUARDED_SUBPARTITION),
+    ]
+    .into_iter()
+    .map(|(name, sql)| support::catalog::CatalogCase {
+        name: format!("open_tables/{name}"),
+        schema: format!("{}{sql}", support::deployment::ROLES),
+        translator: translator(),
+        session_time_zone: None,
+    })
+    .collect()
 }

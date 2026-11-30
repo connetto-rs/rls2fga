@@ -20,6 +20,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
+use crate::classifier::function_registry::FunctionRegistry;
 use crate::classifier::recognizers::projected_call_select;
 use crate::parser::function_analyzer::{
     current_setting_literal_key, normalize_setting_key, setting_read_of, BodySettingRead,
@@ -88,6 +89,7 @@ pub(crate) fn projected_output_read<DB: DatabaseLike>(
     function: &DB::Function,
     body: &str,
     deployment: &Deployment,
+    registry: &FunctionRegistry,
 ) -> Option<Result<BodySettingRead, OutputReadRefusal>> {
     let ProjectedCall {
         mut projection,
@@ -95,7 +97,7 @@ pub(crate) fn projected_output_read<DB: DatabaseLike>(
         qualifier,
     } = projected_call(body)?;
     let called = called_function(db, function, &call)?;
-    let name = called.target_name().to_string();
+    let name = registry.resolved_target_name(&called.target_name());
     let returned = match called.returned_values(db, deployment) {
         Ok(returned) => returned,
         Err(source) => {

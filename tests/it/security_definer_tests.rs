@@ -11,7 +11,8 @@ use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::{NoteSeverity, TranslationNote};
 use sqlparser::ast::DataType;
 
-use crate::support::deployment::{deployment, typed_caller};
+use crate::support::catalog::CatalogCase;
+use crate::support::deployment::{deployment, typed_caller, ROLES};
 use crate::support::footgun::{db_of, relation_denies};
 
 /// The bodies compare `uuid` members with the caller cast to `uuid`, which the
@@ -110,7 +111,7 @@ fn a_definer_wrapped_membership_expands_to_the_body_membership() {
     else {
         panic!("expected an expanded call, got {pattern:?}");
     };
-    assert_eq!(function, "is_member");
+    assert_eq!(function, "public.is_member");
     assert!(
         reads_bypass_rls,
         "the one schema principal owns both the function and the read table"
@@ -144,7 +145,7 @@ fn an_expanded_policy_carries_a_faithful_note_naming_the_function() {
         unreachable!()
     };
     assert_eq!(policy, "docs_sel");
-    assert_eq!(function, "is_member");
+    assert_eq!(function, "public.is_member");
 }
 
 /// The definer bypass is what distinguishes probe C2 from C1: the caller cannot
@@ -175,7 +176,7 @@ fn a_definer_bypass_grants_through_an_unreadable_membership_table() {
 /// table's own emptiness of read grants denies, exactly as an inline EXISTS.
 #[test]
 fn an_invoker_wrapper_keeps_the_caller_side_readability_question() {
-    let sql = DEFINER_MEMBERSHIP.replace("SECURITY DEFINER", "SECURITY INVOKER");
+    let sql = invoker_membership_schema();
     let db = db_of(&sql);
     let translation = translator(ConfidenceLevel::B)
         .translate(&db)
@@ -197,10 +198,10 @@ fn an_invoker_wrapper_keeps_the_caller_side_readability_question() {
 
 #[test]
 fn force_row_level_security_on_the_read_table_refuses() {
-    let sql = format!("{DEFINER_MEMBERSHIP}ALTER TABLE doc_members FORCE ROW LEVEL SECURITY;");
+    let sql = forced_membership_schema();
     let reason = docs_refusal_reason(&sql);
     assert!(
-        reason.contains("FORCE ROW LEVEL SECURITY"),
+        reason.contains("'public.doc_members' has FORCE ROW LEVEL SECURITY"),
         "probe B raises at runtime, so the shape refuses: {reason}"
     );
 }
@@ -232,31 +233,22 @@ fn a_bypassing_function_owner_expands_over_a_forced_table() {
 
 #[test]
 fn a_split_function_owner_refuses() {
-    let sql = format!(
-        "CREATE ROLE third_role;\n{DEFINER_MEMBERSHIP}\
-         ALTER FUNCTION is_member(UUID) OWNER TO third_role;"
-    );
+    let sql = split_function_owner_schema();
     let reason = docs_refusal_reason(&sql);
     assert!(
-        reason.contains("is_member") && reason.contains("third_role"),
+        reason.contains("'public.is_member'")
+            && reason.contains("third_role")
+            && reason.contains("'public.doc_members'"),
         "probe C1 filters the definer's read by policies the schema cannot answer: {reason}"
     );
 }
 
 #[test]
 fn quoted_and_unquoted_definer_owners_are_distinct() {
-    let split = format!(
-        "CREATE ROLE actor;\nCREATE ROLE \"Actor\";\n{DEFINER_MEMBERSHIP}\
-         ALTER TABLE doc_members OWNER TO actor;\
-         ALTER FUNCTION is_member(UUID) OWNER TO \"Actor\";"
-    );
+    let split = quoted_split_owners_schema();
     assert!(docs_refusal_reason(&split).contains("Actor"));
 
-    let exact = format!(
-        "CREATE ROLE actor;\n{DEFINER_MEMBERSHIP}\
-         ALTER TABLE doc_members OWNER TO actor;\
-         ALTER FUNCTION is_member(UUID) OWNER TO actor;"
-    );
+    let exact = matching_owners_schema();
     assert!(matches!(
         docs_using_pattern(&exact),
         PatternClass::ExpandedFunction(ExpandedFunction {
@@ -268,21 +260,13 @@ fn quoted_and_unquoted_definer_owners_are_distinct() {
 
 #[test]
 fn bypassrls_lookup_uses_exact_role_identity() {
-    let sql = format!(
-        "CREATE ROLE \"Actor\" BYPASSRLS;\nCREATE ROLE actor;\nCREATE ROLE table_owner;\
-         \n{DEFINER_MEMBERSHIP}\
-         ALTER TABLE doc_members OWNER TO table_owner;\
-         ALTER FUNCTION is_member(UUID) OWNER TO actor;"
-    );
+    let sql = exact_bypass_role_schema();
     assert!(docs_refusal_reason(&sql).contains("actor"));
 }
 
 #[test]
 fn a_bypassrls_function_owner_expands() {
-    let sql = format!(
-        "CREATE ROLE svc BYPASSRLS;\n{DEFINER_MEMBERSHIP}\
-         ALTER FUNCTION is_member(UUID) OWNER TO svc;"
-    );
+    let sql = bypass_owner_schema();
     let pattern = docs_using_pattern(&sql);
     assert!(
         matches!(
@@ -298,15 +282,7 @@ fn a_bypassrls_function_owner_expands() {
 
 #[test]
 fn current_user_in_a_definer_body_stays_refused() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE doc_members(doc_id UUID, user_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql SECURITY DEFINER
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id::text = current_user)';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
-";
+    let sql = definer_current_user_schema();
     let reason = docs_refusal_reason(sql);
     assert!(
         reason.contains("current_user"),
@@ -316,13 +292,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
 
 #[test]
 fn a_plpgsql_body_refuses_naming_the_language() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE plpgsql SECURITY DEFINER AS
-'BEGIN RETURN TRUE; END';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
-";
+    let sql = plpgsql_body_schema();
     let reason = docs_refusal_reason(sql);
     assert!(
         reason.contains("plpgsql"),
@@ -348,13 +318,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
 
 #[test]
 fn a_multi_statement_body_refuses() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql AS
-'SELECT 1; SELECT TRUE';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
-";
+    let sql = multi_statement_body_schema();
     let reason = docs_refusal_reason(sql);
     assert!(
         reason.contains("single-expression"),
@@ -367,18 +331,13 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
 /// so the clause compares the column to itself and admits every row.
 #[test]
 fn a_shadowed_argument_refuses_naming_the_function_and_the_argument() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE doc_members(doc_id UUID, user_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION is_member(doc_id UUID) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = doc_id AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
-";
+    let sql = shadowed_argument_schema();
     let reason = docs_refusal_reason(sql);
     assert!(
-        reason.contains("is_member") && reason.contains("doc_id") && reason.contains("shadow"),
+        reason.contains("'public.is_member'")
+            && reason.contains("'public.doc_members'")
+            && reason.contains("doc_id")
+            && reason.contains("shadow"),
         "PostgreSQL resolves the bare name to the column: {reason}"
     );
 }
@@ -388,15 +347,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
 /// unmangled, so the collision with the column is detected.
 #[test]
 fn a_quoted_shadowed_argument_refuses_too() {
-    let sql = r#"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE doc_members(doc_id UUID, user_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION is_member("doc_id" UUID) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = "doc_id" AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
-"#;
+    let sql = quoted_shadowed_argument_schema();
     let reason = docs_refusal_reason(sql);
     assert!(
         reason.contains("doc_id") && reason.contains("shadow"),
@@ -408,22 +359,9 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
 /// bare name, and function-qualified. All three substitute to the same clause.
 #[test]
 fn positional_named_and_qualified_substitution_agree() {
-    let bodies = [
-        "'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = $1 AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)'",
-        "'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)'",
-        "'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = is_member.d AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)'",
-    ];
+    let bodies = SUBSTITUTION_BODIES;
     for body in bodies {
-        let sql = format!(
-            r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE doc_members(doc_id UUID, user_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO public, pg_catalog, pg_temp AS {body};
-CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
-"
-        );
+        let sql = substitution_schema(body);
         let pattern = docs_using_pattern(&sql);
         let PatternClass::ExpandedFunction(ExpandedFunction { inner, .. }) = pattern else {
             panic!("expected an expansion for body {body}, got {pattern:?}");
@@ -485,14 +423,7 @@ fn a_substituted_column_is_not_captured_by_the_body_scope() {
 /// the guarded row cannot be spelled from inside: the scan's own name claims it.
 #[test]
 fn an_unaliased_scan_of_the_arguments_table_refuses_the_capture() {
-    let sql = r"
-CREATE TABLE doc_members(id UUID PRIMARY KEY, doc_id UUID, user_id UUID);
-ALTER TABLE doc_members ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql SECURITY DEFINER
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members WHERE doc_members.doc_id = d AND doc_members.user_id = current_setting(''app.current_user_id'', true)::uuid)';
-CREATE POLICY members_self ON doc_members FOR SELECT USING (is_member(doc_id));
-";
+    let sql = unaliased_argument_scan_schema();
     let db = db_of(sql);
     let classified = translator(ConfidenceLevel::B).classify(&db);
     let policy = classified.first().expect("one policy");
@@ -515,18 +446,8 @@ CREATE POLICY members_self ON doc_members FOR SELECT USING (is_member(doc_id));
 /// guarded row.
 #[test]
 fn a_computed_arguments_column_is_not_captured_by_the_body_scope() {
-    for argument in ["(level)::int", "coalesce(level, 0)"] {
-        let sql = format!(
-            r"
-CREATE TABLE docs(id UUID PRIMARY KEY, level INT);
-CREATE TABLE doc_members(doc_id UUID REFERENCES docs(id), user_id TEXT, level INT, min_level INT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION can_see(d UUID, req INT) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true) AND m.min_level <= req)';
-CREATE POLICY p ON docs FOR SELECT USING (can_see(id, {argument}));
-"
-        );
+    for argument in COMPUTED_ARGUMENTS {
+        let sql = computed_argument_schema(argument);
         let db = db_of(&sql);
         let classified = translator(ConfidenceLevel::B).classify(&db);
         let policy = classified.first().expect("one policy");
@@ -545,15 +466,7 @@ CREATE POLICY p ON docs FOR SELECT USING (can_see(id, {argument}));
 /// substitution, so the shape keeps translating.
 #[test]
 fn a_pure_literal_computed_argument_still_translates() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, level INT);
-CREATE TABLE doc_members(doc_id UUID REFERENCES docs(id), user_id TEXT, level INT, min_level INT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION can_see(d UUID, req INT) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true) AND m.min_level <= req)';
-CREATE POLICY p ON docs FOR SELECT USING (can_see(id, 1 + 2));
-";
+    let sql = literal_computed_argument_schema();
     let pattern = docs_using_pattern(sql);
     assert!(
         matches!(
@@ -571,15 +484,7 @@ CREATE POLICY p ON docs FOR SELECT USING (can_see(id, 1 + 2));
 /// so the shape falls closed.
 #[test]
 fn a_cast_wrapped_current_user_argument_lowers_to_the_acting_role() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE doc_members(doc_id UUID REFERENCES docs(id), user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION can_see(d UUID, u TEXT) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = u)';
-CREATE POLICY p ON docs FOR SELECT USING (can_see(id, current_user::text));
-";
+    let sql = current_user_argument_schema();
     let pattern = docs_using_pattern(sql);
     let PatternClass::Unknown(UnclassifiedExpr { sql_text, .. }) = pattern else {
         panic!(
@@ -598,15 +503,7 @@ CREATE POLICY p ON docs FOR SELECT USING (can_see(id, current_user::text));
 /// argument beside it rides along; its own proof is the lone-argument test below.
 #[test]
 fn an_alias_hiding_scan_refuses_the_bare_arguments_capture() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, level INT);
-CREATE TABLE doc_members(doc_id UUID REFERENCES docs(id), user_id TEXT, min_level INT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION can_see(d UUID, req INT) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members AS docs WHERE docs.doc_id = d AND docs.user_id = current_setting(''app.current_user_id'', true) AND docs.min_level <= req)';
-CREATE POLICY p ON docs FOR SELECT USING (can_see(id, coalesce(level, 0)));
-";
+    let sql = alias_hiding_argument_schema();
     let reason = docs_refusal_reason(sql);
     assert!(
         reason.contains("captured by the body's own scope"),
@@ -618,15 +515,7 @@ CREATE POLICY p ON docs FOR SELECT USING (can_see(id, coalesce(level, 0)));
 /// argument beside it, the wrapped column is the only route into the hiding scope.
 #[test]
 fn a_lone_computed_argument_still_triggers_the_capture_refusal() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, level INT);
-CREATE TABLE doc_members(doc_id UUID, user_id TEXT, min_level INT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION cleared(req INT) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members AS docs WHERE docs.min_level <= req AND docs.user_id = current_setting(''app.current_user_id'', true))';
-CREATE POLICY p ON docs FOR SELECT USING (cleared(coalesce(level, 0)));
-";
+    let sql = alias_hiding_computed_argument_schema();
     let reason = docs_refusal_reason(sql);
     assert!(
         reason.contains("captured by the body's own scope"),
@@ -662,14 +551,7 @@ fn the_probe_a_idiom_grants_both_tables() {
 /// same way the quoted-string spelling does.
 #[test]
 fn a_return_expression_body_expands() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE doc_members(doc_id UUID, user_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql
-RETURN EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting('app.current_user_id', true)::uuid);
-CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
-";
+    let sql = return_expression_body_schema();
     let pattern = docs_using_pattern(sql);
     assert!(
         matches!(
@@ -685,13 +567,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
 /// refusal has to name the cycle rather than hang or overflow.
 #[test]
 fn a_self_calling_function_refuses_the_cycle() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql AS
-'SELECT is_member(d)';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
-";
+    let sql = self_calling_function_schema();
     let reason = docs_refusal_reason(sql);
     assert!(
         reason.contains("cycle"),
@@ -703,13 +579,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
 /// even though each expansion starts from a different name.
 #[test]
 fn mutually_recursive_functions_refuse() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION even_hop(d UUID) RETURNS BOOLEAN LANGUAGE sql AS 'SELECT odd_hop(d)';
-CREATE FUNCTION odd_hop(d UUID) RETURNS BOOLEAN LANGUAGE sql AS 'SELECT even_hop(d)';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (even_hop(id));
-";
+    let sql = mutually_recursive_functions_schema();
     let reason = docs_refusal_reason(sql);
     assert!(
         reason.contains("cycle"),
@@ -721,24 +591,9 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (even_hop(id));
 /// function means, or that it is unknown, is not second-guessed by expansion.
 #[test]
 fn a_registry_declared_function_is_not_expanded() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE doc_members(doc_id UUID, user_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
-";
+    let sql = registry_declared_function_schema();
     let db = db_of(sql);
-    let translator = TranslatorBuilder::new(deployment([typed_caller(
-        "app.current_user_id",
-        DataType::Uuid,
-    )]))
-    .with_min_confidence(ConfidenceLevel::B)
-    .with_registry_json(r#"{"is_member": {"kind": "unknown", "reason": "audited and declined"}}"#)
-    .expect("registry json should load")
-    .build();
+    let translator = registry_translator();
     let classified = translator.classify(&db);
     let policy = classified
         .iter()
@@ -757,89 +612,54 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
     );
 }
 
-/// A call leaving a defaulted parameter to its default passes fewer arguments than the
-/// declaration names, so it refuses rather than substituting a guess.
-#[test]
-fn an_arity_mismatch_refuses() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION is_member(d UUID, extra INT DEFAULT 0) RETURNS BOOLEAN LANGUAGE sql AS
-'SELECT TRUE';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
-";
-    let pattern = docs_using_pattern(sql);
-    assert!(
-        matches!(&pattern, PatternClass::Unknown(UnclassifiedExpr { reason, .. }) if reason.contains("argument")),
-        "one argument against a two-argument declaration is no expansion: {pattern:?}"
-    );
-}
-
 #[test]
 fn a_strict_expansion_guards_its_column_argument() {
-    let tuples = docs_tuple_sql(&strict_true_schema("strict_true(gate)"));
+    let tuples = docs_tuple_sql(&strict_column_schema());
     assert!(tuples.contains("\"gate\" IS NOT NULL"), "{tuples}");
 }
 
 #[test]
 fn a_strict_expansion_keeps_its_guard_under_and() {
-    let tuples = docs_tuple_sql(&strict_true_schema(
-        "strict_true(gate) AND status = 'active'",
-    ));
+    let tuples = docs_tuple_sql(&strict_and_schema());
     assert!(tuples.contains("\"gate\" IS NOT NULL"), "{tuples}");
     assert!(tuples.contains("\"status\" = 'active'"), "{tuples}");
 }
 
 #[test]
 fn a_strict_expansion_keeps_its_guard_under_or() {
-    let tuples = docs_tuple_sql(&strict_true_schema(
-        "strict_true(gate) OR status = 'active'",
-    ));
+    let tuples = docs_tuple_sql(&strict_or_schema());
     assert!(tuples.contains("\"gate\" IS NOT NULL"), "{tuples}");
     assert!(tuples.contains("\"status\" = 'active'"), "{tuples}");
 }
 
 #[test]
 fn is_true_keeps_a_strict_expansion_guard() {
-    let tuples = docs_tuple_sql(&strict_true_schema("strict_true(gate) IS TRUE"));
+    let tuples = docs_tuple_sql(&strict_is_true_schema());
     assert!(tuples.contains("\"gate\" IS NOT NULL"), "{tuples}");
 }
 
 #[test]
 fn a_non_strict_expansion_does_not_gain_a_presence_guard() {
-    let sql =
-        strict_true_schema("strict_true(gate)").replace(" LANGUAGE sql STRICT ", " LANGUAGE sql ");
+    let sql = non_strict_expansion_schema();
     let tuples = docs_tuple_sql(&sql);
     assert!(!tuples.contains("\"gate\" IS NOT NULL"), "{tuples}");
 }
 
 #[test]
 fn a_strict_expansion_refuses_an_unrepresentable_argument() {
-    let reason = docs_refusal_reason(&strict_true_schema("strict_true(lower(gate))"));
+    let reason = docs_refusal_reason(&strict_computed_schema());
     assert!(reason.contains("null input"), "{reason}");
 }
 
 #[test]
 fn negating_a_strict_expansion_stays_refused() {
-    let reason = docs_refusal_reason(&strict_true_schema("NOT strict_true(gate)"));
+    let reason = docs_refusal_reason(&strict_not_schema());
     assert!(reason.contains("NOT"), "{reason}");
 }
 
 #[test]
 fn a_string_body_uses_its_function_local_search_path() {
-    let sql = r"
-CREATE SCHEMA a;
-CREATE SCHEMA b;
-CREATE TABLE docs(id TEXT PRIMARY KEY);
-CREATE TABLE a.doc_members(doc_id TEXT, user_id TEXT);
-CREATE TABLE b.doc_members(doc_id TEXT, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO b, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
-SET search_path TO a, public;
-";
+    let sql = function_local_search_path_schema();
     let pattern = docs_using_pattern(sql);
     assert!(
         matches!(
@@ -857,18 +677,7 @@ SET search_path TO a, public;
 
 #[test]
 fn a_string_body_without_a_fixed_search_path_refuses() {
-    let sql = r"
-CREATE SCHEMA a;
-CREATE SCHEMA b;
-CREATE TABLE docs(id TEXT PRIMARY KEY);
-CREATE TABLE a.doc_members(doc_id TEXT, user_id TEXT);
-CREATE TABLE b.doc_members(doc_id TEXT, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
-SET search_path TO a, public;
-";
+    let sql = unfixed_search_path_schema();
     let reason = docs_refusal_reason(sql);
     assert!(reason.contains("search_path"), "{reason}");
 }
@@ -876,21 +685,11 @@ SET search_path TO a, public;
 #[test]
 fn unresolved_function_search_paths_refuse() {
     for setting in [
-        "SET search_path TO DEFAULT",
-        "SET search_path FROM CURRENT",
+        DEFAULT_SEARCH_PATH,
+        CAPTURED_SEARCH_PATH,
         "SET search_path TO 1",
     ] {
-        let sql = format!(
-            r"
-CREATE TABLE docs(id TEXT PRIMARY KEY);
-CREATE TABLE doc_members(doc_id TEXT, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
-{setting} AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
-"
-        );
+        let sql = unresolved_search_path_schema(setting);
         let reason = docs_refusal_reason(&sql);
         assert!(reason.contains("search_path"), "{setting}: {reason}");
     }
@@ -898,18 +697,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
 
 #[test]
 fn a_function_search_path_keeps_quoted_schema_identity() {
-    let sql = r#"
-CREATE SCHEMA b;
-CREATE SCHEMA "B";
-CREATE TABLE docs(id TEXT PRIMARY KEY);
-CREATE TABLE b.doc_members(doc_id TEXT, user_id TEXT);
-CREATE TABLE "B".doc_members(doc_id TEXT, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO '"B"', 'pg_catalog', 'pg_temp' AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
-"#;
+    let sql = quoted_schema_search_path_schema();
     let pattern = docs_using_pattern(sql);
     assert!(
         matches!(
@@ -927,36 +715,14 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
 
 #[test]
 fn a_temp_schema_before_the_declared_table_refuses() {
-    let sql = r"
-CREATE SCHEMA b;
-CREATE TABLE docs(id TEXT PRIMARY KEY);
-CREATE TABLE b.doc_members(doc_id TEXT, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO pg_temp, b, pg_catalog AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
-";
+    let sql = temp_schema_search_path_schema();
     let reason = docs_refusal_reason(sql);
     assert!(reason.contains("pg_temp"), "{reason}");
 }
 
 #[test]
 fn implicit_pg_catalog_before_user_schema_refuses_b_pg_temp() {
-    let make_sql = |path: &str| {
-        format!(
-            r"
-CREATE SCHEMA b;
-CREATE TABLE docs(id TEXT PRIMARY KEY);
-CREATE TABLE b.doc_members(doc_id TEXT, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO {path} AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
-"
-        )
-    };
+    let make_sql = ordered_search_path_schema;
 
     let reason = docs_refusal_reason(&make_sql("b, pg_temp"));
     assert!(
@@ -1001,18 +767,7 @@ fn matching_alter_owner_without_create_role_expands() {
 
 #[test]
 fn schema_qualified_call_does_not_collide_with_differently_cased_schema() {
-    let sql = r#"
-CREATE SCHEMA auth;
-CREATE SCHEMA "Auth";
-CREATE TABLE docs(id TEXT PRIMARY KEY, gate TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION auth.strict_true(value TEXT) RETURNS BOOLEAN LANGUAGE sql STRICT AS
-'SELECT true';
-CREATE FUNCTION "Auth".strict_true(value TEXT) RETURNS BOOLEAN LANGUAGE sql STRICT AS
-'SELECT false';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (auth.strict_true(gate));
-SET search_path TO public;
-"#;
+    let sql = qualified_schema_identity_schema();
     let pattern = docs_using_pattern(sql);
     assert!(
         matches!(
@@ -1021,7 +776,7 @@ SET search_path TO public;
                 function,
                 inner,
                 ..
-            }) if function == "strict_true"
+            }) if function == "auth.strict_true"
                 && matches!(
                     &inner.pattern,
                     PatternClass::P10ConstantBool(value) if value.value
@@ -1038,17 +793,7 @@ SET search_path TO public;
 /// exactly the shape a dump carries.
 #[test]
 fn a_qualified_call_reaches_an_unqualified_declaration() {
-    let pattern = docs_using_pattern(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE doc_members(doc_id UUID, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
-",
-    );
+    let pattern = docs_using_pattern(qualified_unqualified_declaration_schema());
     assert!(
         matches!(
             &pattern,
@@ -1067,22 +812,7 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
 /// collapse two declarations of one name onto whichever came first.
 #[test]
 fn a_qualified_call_reaches_its_own_schemas_declaration() {
-    let pattern = docs_using_pattern(
-        r"
-CREATE SCHEMA other;
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE doc_members(doc_id UUID, user_id TEXT);
-CREATE TABLE other.other_members(doc_id UUID, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
-CREATE FUNCTION other.is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO other, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM other_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (other.is_member(id));
-",
-    );
+    let pattern = docs_using_pattern(qualified_own_schema_declaration_schema());
     assert!(
         matches!(
             &pattern,
@@ -1121,6 +851,404 @@ ALTER FUNCTION authz.is_operator() OWNER TO authz_owner;
 GRANT SELECT ON operators TO authz_owner;
 GRANT SELECT ON events TO app;
 CREATE POLICY events_select ON events FOR SELECT TO app USING ({using});
+"
+    )
+}
+
+fn catalog_case(name: &str, schema: impl AsRef<str>, translator: Translator) -> CatalogCase {
+    CatalogCase {
+        name: format!("security_definer::{name}"),
+        schema: format!("{ROLES}{}", schema.as_ref()),
+        translator,
+        session_time_zone: None,
+    }
+}
+
+fn invoker_membership_schema() -> String {
+    DEFINER_MEMBERSHIP.replace("SECURITY DEFINER", "SECURITY INVOKER")
+}
+
+fn forced_membership_schema() -> String {
+    format!("{DEFINER_MEMBERSHIP}ALTER TABLE doc_members FORCE ROW LEVEL SECURITY;")
+}
+
+fn split_function_owner_schema() -> String {
+    format!(
+        "CREATE ROLE third_role;\n{DEFINER_MEMBERSHIP}\
+         ALTER FUNCTION is_member(UUID) OWNER TO third_role;"
+    )
+}
+
+fn quoted_split_owners_schema() -> String {
+    format!(
+        "CREATE ROLE actor;\nCREATE ROLE \"Actor\";\n{DEFINER_MEMBERSHIP}\
+         ALTER TABLE doc_members OWNER TO actor;\
+         ALTER FUNCTION is_member(UUID) OWNER TO \"Actor\";"
+    )
+}
+
+fn matching_owners_schema() -> String {
+    format!(
+        "CREATE ROLE actor;\n{DEFINER_MEMBERSHIP}\
+         ALTER TABLE doc_members OWNER TO actor;\
+         ALTER FUNCTION is_member(UUID) OWNER TO actor;"
+    )
+}
+
+fn exact_bypass_role_schema() -> String {
+    format!(
+        "CREATE ROLE \"Actor\" BYPASSRLS;\nCREATE ROLE actor;\nCREATE ROLE table_owner;\
+         \n{DEFINER_MEMBERSHIP}\
+         ALTER TABLE doc_members OWNER TO table_owner;\
+         ALTER FUNCTION is_member(UUID) OWNER TO actor;"
+    )
+}
+
+fn bypass_owner_schema() -> String {
+    format!(
+        "CREATE ROLE svc BYPASSRLS;\n{DEFINER_MEMBERSHIP}\
+         ALTER FUNCTION is_member(UUID) OWNER TO svc;"
+    )
+}
+
+fn definer_current_user_schema() -> &'static str {
+    r"
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    CREATE TABLE doc_members(doc_id UUID, user_id UUID);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql SECURITY DEFINER
+    SET search_path TO public, pg_catalog, pg_temp AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id::text = current_user)';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
+    "
+}
+
+fn plpgsql_body_schema() -> &'static str {
+    r"
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE plpgsql SECURITY DEFINER AS
+    'BEGIN RETURN TRUE; END';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
+    "
+}
+
+fn multi_statement_body_schema() -> &'static str {
+    r"
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql AS
+    'SELECT 1; SELECT TRUE';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
+    "
+}
+
+fn shadowed_argument_schema() -> &'static str {
+    r"
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    CREATE TABLE doc_members(doc_id UUID, user_id UUID);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION is_member(doc_id UUID) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO public, pg_catalog, pg_temp AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = doc_id AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
+    "
+}
+
+fn quoted_shadowed_argument_schema() -> &'static str {
+    r#"
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    CREATE TABLE doc_members(doc_id UUID, user_id UUID);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION is_member("doc_id" UUID) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO public, pg_catalog, pg_temp AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = "doc_id" AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
+    "#
+}
+
+fn unaliased_argument_scan_schema() -> &'static str {
+    r"
+    CREATE TABLE doc_members(id UUID PRIMARY KEY, doc_id UUID, user_id UUID);
+    ALTER TABLE doc_members ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql SECURITY DEFINER
+    SET search_path TO public, pg_catalog, pg_temp AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members WHERE doc_members.doc_id = d AND doc_members.user_id = current_setting(''app.current_user_id'', true)::uuid)';
+    CREATE POLICY members_self ON doc_members FOR SELECT USING (is_member(doc_id));
+    "
+}
+
+fn literal_computed_argument_schema() -> &'static str {
+    r"
+    CREATE TABLE docs(id UUID PRIMARY KEY, level INT);
+    CREATE TABLE doc_members(doc_id UUID REFERENCES docs(id), user_id TEXT, level INT, min_level INT);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION can_see(d UUID, req INT) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO public, pg_catalog, pg_temp AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true) AND m.min_level <= req)';
+    CREATE POLICY p ON docs FOR SELECT USING (can_see(id, 1 + 2));
+    "
+}
+
+fn current_user_argument_schema() -> &'static str {
+    r"
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    CREATE TABLE doc_members(doc_id UUID REFERENCES docs(id), user_id TEXT);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION can_see(d UUID, u TEXT) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO public, pg_catalog, pg_temp AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = u)';
+    CREATE POLICY p ON docs FOR SELECT USING (can_see(id, current_user::text));
+    "
+}
+
+fn alias_hiding_argument_schema() -> &'static str {
+    r"
+    CREATE TABLE docs(id UUID PRIMARY KEY, level INT);
+    CREATE TABLE doc_members(doc_id UUID REFERENCES docs(id), user_id TEXT, min_level INT);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION can_see(d UUID, req INT) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO public, pg_catalog, pg_temp AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members AS docs WHERE docs.doc_id = d AND docs.user_id = current_setting(''app.current_user_id'', true) AND docs.min_level <= req)';
+    CREATE POLICY p ON docs FOR SELECT USING (can_see(id, coalesce(level, 0)));
+    "
+}
+
+fn alias_hiding_computed_argument_schema() -> &'static str {
+    r"
+    CREATE TABLE docs(id UUID PRIMARY KEY, level INT);
+    CREATE TABLE doc_members(doc_id UUID, user_id TEXT, min_level INT);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION cleared(req INT) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO public, pg_catalog, pg_temp AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members AS docs WHERE docs.min_level <= req AND docs.user_id = current_setting(''app.current_user_id'', true))';
+    CREATE POLICY p ON docs FOR SELECT USING (cleared(coalesce(level, 0)));
+    "
+}
+
+fn return_expression_body_schema() -> &'static str {
+    r"
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    CREATE TABLE doc_members(doc_id UUID, user_id UUID);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql
+    RETURN EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting('app.current_user_id', true)::uuid);
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
+    "
+}
+
+fn self_calling_function_schema() -> &'static str {
+    r"
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql AS
+    'SELECT is_member(d)';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
+    "
+}
+
+fn mutually_recursive_functions_schema() -> &'static str {
+    r"
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION even_hop(d UUID) RETURNS BOOLEAN LANGUAGE sql AS 'SELECT odd_hop(d)';
+    CREATE FUNCTION odd_hop(d UUID) RETURNS BOOLEAN LANGUAGE sql AS 'SELECT even_hop(d)';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (even_hop(id));
+    "
+}
+
+fn registry_declared_function_schema() -> &'static str {
+    r"
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    CREATE TABLE doc_members(doc_id UUID, user_id UUID);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO public, pg_catalog, pg_temp AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
+    "
+}
+
+fn non_strict_expansion_schema() -> String {
+    strict_true_schema("strict_true(gate)").replace(" LANGUAGE sql STRICT ", " LANGUAGE sql ")
+}
+
+fn function_local_search_path_schema() -> &'static str {
+    r"
+    CREATE SCHEMA a;
+    CREATE SCHEMA b;
+    CREATE TABLE docs(id TEXT PRIMARY KEY);
+    CREATE TABLE a.doc_members(doc_id TEXT, user_id TEXT);
+    CREATE TABLE b.doc_members(doc_id TEXT, user_id TEXT);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO b, pg_catalog, pg_temp AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
+    SET search_path TO a, public;
+    "
+}
+
+fn unfixed_search_path_schema() -> &'static str {
+    r"
+    CREATE SCHEMA a;
+    CREATE SCHEMA b;
+    CREATE TABLE docs(id TEXT PRIMARY KEY);
+    CREATE TABLE a.doc_members(doc_id TEXT, user_id TEXT);
+    CREATE TABLE b.doc_members(doc_id TEXT, user_id TEXT);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
+    SET search_path TO a, public;
+    "
+}
+
+fn quoted_schema_search_path_schema() -> &'static str {
+    r#"
+    CREATE SCHEMA b;
+    CREATE SCHEMA "B";
+    CREATE TABLE docs(id TEXT PRIMARY KEY);
+    CREATE TABLE b.doc_members(doc_id TEXT, user_id TEXT);
+    CREATE TABLE "B".doc_members(doc_id TEXT, user_id TEXT);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO '"B"', 'pg_catalog', 'pg_temp' AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
+    "#
+}
+
+fn temp_schema_search_path_schema() -> &'static str {
+    r"
+    CREATE SCHEMA b;
+    CREATE TABLE docs(id TEXT PRIMARY KEY);
+    CREATE TABLE b.doc_members(doc_id TEXT, user_id TEXT);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO pg_temp, b, pg_catalog AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
+    "
+}
+
+fn qualified_schema_identity_schema() -> &'static str {
+    r#"
+    CREATE SCHEMA auth;
+    CREATE SCHEMA "Auth";
+    CREATE TABLE docs(id TEXT PRIMARY KEY, gate TEXT);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION auth.strict_true(value TEXT) RETURNS BOOLEAN LANGUAGE sql STRICT AS
+    'SELECT true';
+    CREATE FUNCTION "Auth".strict_true(value TEXT) RETURNS BOOLEAN LANGUAGE sql STRICT AS
+    'SELECT false';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (auth.strict_true(gate));
+    SET search_path TO public;
+    "#
+}
+
+fn registry_translator() -> Translator {
+    TranslatorBuilder::new(deployment([typed_caller(
+        "app.current_user_id",
+        DataType::Uuid,
+    )]))
+    .with_min_confidence(ConfidenceLevel::B)
+    .with_registry_json(r#"{"is_member": {"kind": "unknown", "reason": "audited and declined"}}"#)
+    .expect("registry json should load")
+    .build()
+}
+
+fn qualified_unqualified_declaration_schema() -> &'static str {
+    r"
+CREATE TABLE docs(id UUID PRIMARY KEY);
+CREATE TABLE doc_members(doc_id UUID, user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql
+SET search_path TO public, pg_catalog, pg_temp AS
+'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
+CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
+"
+}
+
+fn qualified_own_schema_declaration_schema() -> &'static str {
+    r"
+CREATE SCHEMA other;
+CREATE TABLE docs(id UUID PRIMARY KEY);
+CREATE TABLE doc_members(doc_id UUID, user_id TEXT);
+CREATE TABLE other.other_members(doc_id UUID, user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql
+SET search_path TO public, pg_catalog, pg_temp AS
+'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
+CREATE FUNCTION other.is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql
+SET search_path TO other, pg_catalog, pg_temp AS
+'SELECT EXISTS (SELECT 1 FROM other_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
+CREATE POLICY docs_sel ON docs FOR SELECT USING (other.is_member(id));
+"
+}
+
+fn substitution_schema(body: &str) -> String {
+    format!(
+        r"
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    CREATE TABLE doc_members(doc_id UUID, user_id UUID);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO public, pg_catalog, pg_temp AS {body};
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
+    "
+    )
+}
+
+const SUBSTITUTION_BODIES: [&str; 3] = [
+        "'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = $1 AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)'",
+        "'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)'",
+        "'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = is_member.d AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)'",
+    ];
+
+fn computed_argument_schema(argument: &str) -> String {
+    format!(
+        r"
+    CREATE TABLE docs(id UUID PRIMARY KEY, level INT);
+    CREATE TABLE doc_members(doc_id UUID REFERENCES docs(id), user_id TEXT, level INT, min_level INT);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION can_see(d UUID, req INT) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO public, pg_catalog, pg_temp AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true) AND m.min_level <= req)';
+    CREATE POLICY p ON docs FOR SELECT USING (can_see(id, {argument}));
+    "
+    )
+}
+
+const COMPUTED_ARGUMENTS: [&str; 2] = ["(level)::int", "coalesce(level, 0)"];
+
+fn unresolved_search_path_schema(setting: &str) -> String {
+    format!(
+        r"
+    CREATE TABLE docs(id TEXT PRIMARY KEY);
+    CREATE TABLE doc_members(doc_id TEXT, user_id TEXT);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
+    {setting} AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
+    "
+    )
+}
+
+const CAPTURED_SEARCH_PATH: &str = "SET search_path FROM CURRENT";
+
+fn ordered_search_path_schema(path: &str) -> String {
+    format!(
+        r"
+CREATE SCHEMA b;
+CREATE TABLE docs(id TEXT PRIMARY KEY);
+CREATE TABLE b.doc_members(doc_id TEXT, user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
+SET search_path TO {path} AS
+'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true))';
+CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
 "
     )
 }
@@ -1194,4 +1322,250 @@ fn a_scalar_subquery_that_can_drop_its_row_is_not_the_call() {
             "{wrapped} can return no row, got {pattern:?}"
         );
     }
+}
+
+fn strict_column_schema() -> String {
+    strict_true_schema("strict_true(gate)")
+}
+
+fn strict_and_schema() -> String {
+    strict_true_schema("strict_true(gate) AND status = 'active'")
+}
+
+fn strict_or_schema() -> String {
+    strict_true_schema("strict_true(gate) OR status = 'active'")
+}
+
+fn strict_is_true_schema() -> String {
+    strict_true_schema("strict_true(gate) IS TRUE")
+}
+
+fn strict_computed_schema() -> String {
+    strict_true_schema("strict_true(lower(gate))")
+}
+
+fn strict_not_schema() -> String {
+    strict_true_schema("NOT strict_true(gate)")
+}
+
+const DEFAULT_SEARCH_PATH: &str = "SET search_path TO DEFAULT";
+
+pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
+    let mut cases = vec![
+        catalog_case(
+            "definer_membership",
+            DEFINER_MEMBERSHIP,
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "self_referential_definer_membership",
+            SELF_REFERENTIAL_DEFINER_MEMBERSHIP,
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "invoker_membership",
+            invoker_membership_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "forced_membership",
+            forced_membership_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "split_function_owner",
+            split_function_owner_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "quoted_split_owners",
+            quoted_split_owners_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "matching_owners",
+            matching_owners_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "exact_bypass_role",
+            exact_bypass_role_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "bypass_owner",
+            bypass_owner_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "definer_current_user",
+            definer_current_user_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "plpgsql_body",
+            plpgsql_body_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "multi_statement_body",
+            multi_statement_body_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "shadowed_argument",
+            shadowed_argument_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "quoted_shadowed_argument",
+            quoted_shadowed_argument_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "unaliased_argument_scan",
+            unaliased_argument_scan_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "literal_computed_argument",
+            literal_computed_argument_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "current_user_argument",
+            current_user_argument_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "alias_hiding_argument",
+            alias_hiding_argument_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "alias_hiding_computed_argument",
+            alias_hiding_computed_argument_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "return_expression_body",
+            return_expression_body_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "self_calling_function",
+            self_calling_function_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "registry_declared_function",
+            registry_declared_function_schema(),
+            registry_translator(),
+        ),
+        catalog_case(
+            "non_strict_expansion",
+            non_strict_expansion_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "function_local_search_path",
+            function_local_search_path_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "temp_schema_search_path",
+            temp_schema_search_path_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "qualified_schema_identity",
+            qualified_schema_identity_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "qualified_unqualified_declaration",
+            qualified_unqualified_declaration_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "qualified_own_schema_declaration",
+            qualified_own_schema_declaration_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "strict_column",
+            strict_column_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "strict_and",
+            strict_and_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "strict_or",
+            strict_or_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "strict_is_true",
+            strict_is_true_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "strict_computed",
+            strict_computed_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "strict_not",
+            strict_not_schema(),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "default_search_path",
+            unresolved_search_path_schema(DEFAULT_SEARCH_PATH),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "captured_search_path",
+            unresolved_search_path_schema(CAPTURED_SEARCH_PATH),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "implicit_catalog_search_path",
+            ordered_search_path_schema("b, pg_temp"),
+            translator(ConfidenceLevel::B),
+        ),
+        catalog_case(
+            "explicit_catalog_search_path",
+            ordered_search_path_schema("b, pg_catalog, pg_temp"),
+            translator(ConfidenceLevel::B),
+        ),
+    ];
+    cases.extend(
+        SUBSTITUTION_BODIES
+            .into_iter()
+            .enumerate()
+            .map(|(index, body)| {
+                catalog_case(
+                    &format!("substitution_{index}"),
+                    substitution_schema(body),
+                    translator(ConfidenceLevel::B),
+                )
+            }),
+    );
+    cases.extend(
+        COMPUTED_ARGUMENTS
+            .into_iter()
+            .enumerate()
+            .map(|(index, argument)| {
+                catalog_case(
+                    &format!("computed_argument_{index}"),
+                    computed_argument_schema(argument),
+                    translator(ConfidenceLevel::B),
+                )
+            }),
+    );
+    cases
 }

@@ -33,6 +33,7 @@ use crate::generator::db_lookup::{
 };
 use crate::generator::model_bounds::MAX_CONDITIONS;
 use crate::parser::expr::{peel_noting_casts, CastChain};
+use crate::parser::implied_casts::without_implied_casts;
 use crate::parser::names::{
     lookup_table, lookup_table_id, stored_ident_name, stored_identifier, stored_relation_name,
     table_identity,
@@ -661,7 +662,7 @@ pub(crate) fn recognize_declared_helper<'db, DB: DatabaseLike>(
         let (function, arguments, overloaded) = declared_call(query, db, registry)?;
         let pattern = if overloaded {
             Err(HelperRefusal::Overloaded {
-                function: function.target_name().to_string(),
+                function: registry.resolved_target_name(&function.target_name()),
             })
         } else {
             request_value_in_helper_set(function, arguments, &source, registry, helper_sets)
@@ -718,7 +719,7 @@ pub(crate) fn recognize_excluded_pairs<'db, DB: DatabaseLike>(
     let (compared, query) = excluded_set_operands(expr)?;
     Some(
         compared_pairs(compared, query, db, registry, table)?.and_then(|read| {
-            let (values, set) = helper_sets.answered(read.function, read.arguments)?;
+            let (values, set) = helper_sets.answered(read.function, read.arguments, registry)?;
             row_in_helper_pairs(
                 read.operands,
                 (read.function, &values, &set),
@@ -797,7 +798,7 @@ fn compared_pairs<'e, 'db, DB: DatabaseLike>(
     let guarded = lookup_table(db, table)?;
     Some(if overloaded {
         Err(HelperRefusal::Overloaded {
-            function: function.target_name().to_string(),
+            function: registry.resolved_target_name(&function.target_name()),
         })
     } else {
         Ok(ComparedPairs {
@@ -821,7 +822,7 @@ fn row_in_helper_rows<'db, DB: DatabaseLike>(
     registry: &FunctionRegistry,
     helper_sets: &HelperSets<'db, DB>,
 ) -> Result<ClassifiedExpr, HelperRefusal> {
-    let (values, set) = helper_sets.answered(function, arguments)?;
+    let (values, set) = helper_sets.answered(function, arguments, registry)?;
     let labelled = label_columns(&set, operands.len(), db);
     if labelled.contains(&true) {
         return row_in_labelled_rows(
@@ -876,7 +877,7 @@ fn row_in_helper_pairs<DB: DatabaseLike>(
             arms.pairs_alike(guarded, column, position, db)?;
             columns.push((position, name));
         } else {
-            let value = paired_literal(operand, &declared.name(db))
+            let value = paired_literal(operand, &declared.normalized_name(db))
                 .ok_or_else(|| arms.operand(operand.to_string()))?;
             literals.push((position, value));
         }
@@ -962,7 +963,8 @@ fn row_in_labelled_rows<DB: DatabaseLike>(
             })?;
             choices.push((position, Some(column), labels));
         } else {
-            let Some(AttributeLiteral::Text(label)) = paired_literal(operand, &declared.name(db))
+            let Some(AttributeLiteral::Text(label)) =
+                paired_literal(operand, &declared.normalized_name(db))
             else {
                 return Err(operand_refusal(operand));
             };
@@ -1087,7 +1089,9 @@ fn paired_literal(operand: &Expr, declared: &str) -> Option<AttributeLiteral> {
     let mut converted = false;
     let peeled = peel_noting_casts(operand, |data_type| {
         cast = true;
-        converted |= normalize_sqlparser_type(data_type) != declared;
+        converted |=
+            sql_traits::utils::normalize_postgres_type(&normalize_sqlparser_type(data_type))
+                != declared;
     });
     match peeled {
         Expr::Value(value)
@@ -1130,7 +1134,7 @@ fn helper_compared_with<'db, DB: DatabaseLike>(
 
     Some(if overloaded {
         Err(HelperRefusal::Overloaded {
-            function: function.target_name().to_string(),
+            function: registry.resolved_target_name(&function.target_name()),
         })
     } else {
         declared_helper(
@@ -1575,7 +1579,7 @@ fn declared_helper<'db, DB: DatabaseLike>(
     registry: &FunctionRegistry,
     helper_sets: &HelperSets<'db, DB>,
 ) -> Result<DeclaredHelper, HelperRefusal> {
-    let (values, set) = helper_sets.answered(function, arguments)?;
+    let (values, set) = helper_sets.answered(function, arguments, registry)?;
     let named = compared_rows(guarded, guarded_column, &set, db)?;
     let selection = Selection {
         key,
@@ -1624,7 +1628,7 @@ fn request_value_in_helper_set<'db, DB: DatabaseLike>(
     registry: &FunctionRegistry,
     helper_sets: &HelperSets<'db, DB>,
 ) -> Result<RequestValueInHelperSet, HelperRefusal> {
-    let (values, set) = helper_sets.answered(function, arguments)?;
+    let (values, set) = helper_sets.answered(function, arguments, registry)?;
     let name = registry.resolved_target_name(&function.target_name());
     let mut arms = Vec::with_capacity(set.arms().len());
     for arm in set.arms() {
@@ -1647,8 +1651,8 @@ fn request_value_in_helper_set<'db, DB: DatabaseLike>(
             }
         };
         bounded_by_no_time(&name, grant)?;
-        uncapped(&name, grant)?;
-        unjoined(&name, grant)?;
+        uncapped(&name, grant, registry)?;
+        unjoined(&name, grant, registry)?;
         let column = granted_column(&name, grant)?;
         arms.push(HelperValues {
             table: table_identity(grant.table()),
@@ -1714,8 +1718,9 @@ impl<'db, DB: DatabaseLike> HelperSets<'db, DB> {
         &self,
         function: &'db DB::Function,
         arguments: &[FunctionArg],
+        registry: &FunctionRegistry,
     ) -> Result<(Vec<Value>, Rc<HelperSet<'db, DB>>), HelperRefusal> {
-        let name = function.target_name().to_string();
+        let name = registry.resolved_target_name(&function.target_name());
         let mut values = Vec::with_capacity(arguments.len());
         for argument in arguments {
             let value =
@@ -2025,7 +2030,7 @@ fn called_call<DB: DatabaseLike>(
     if !registry.declares_helper(helper) {
         return Err(HelperRefusal::UndeclaredCallee {
             function: function.to_string(),
-            called: helper.target_name().to_string(),
+            called: registry.resolved_target_name(&helper.target_name()),
         });
     }
     let Some(selected) = selection.of(function, called.returned())? else {
@@ -2153,7 +2158,7 @@ fn helper_parent<DB: DatabaseLike>(
     if !registry.declares_helper(called) {
         return Err(HelperRefusal::UndeclaredCallee {
             function: function.to_string(),
-            called: called.target_name().to_string(),
+            called: registry.resolved_target_name(&called.target_name()),
         });
     }
     let edges = helper_edges::<DB>(parent.table(), &[parent.key()], &[parent.column()]);
@@ -2311,7 +2316,7 @@ fn helper_grant<DB: DatabaseLike>(
             if !registry.declares_helper(called) {
                 return Err(HelperRefusal::UndeclaredCallee {
                     function: function.to_string(),
-                    called: called.target_name().to_string(),
+                    called: registry.resolved_target_name(&called.target_name()),
                 });
             }
             let grantee_column = ColumnName::from_stored(set.column().stored_column_name());
@@ -2441,6 +2446,13 @@ fn request_grantee<DB: DatabaseLike>(
     compared: &[SettingComparison<'_, DB>],
     registry: &FunctionRegistry,
 ) -> Result<HelperGrantee, HelperRefusal> {
+    // A comparison written again admits the rows it admitted once.
+    let compared = match compared.split_first() {
+        Some((first, rest)) if rest.iter().all(|other| same_comparison(first, other)) => {
+            core::slice::from_ref(first)
+        }
+        _ => compared,
+    };
     let column = |column: &DB::Column| ColumnName::from_stored(column.stored_column_name());
     if let [only] = compared {
         match only.operands() {
@@ -2504,6 +2516,41 @@ fn request_grantee<DB: DatabaseLike>(
         })
         .collect::<Result<_, _>>()?;
     Ok(HelperGrantee::RequestValues { compared })
+}
+
+/// Whether `left` and `right` compare the same columns with the same setting read alike.
+fn same_comparison<DB: DatabaseLike>(
+    left: &SettingComparison<'_, DB>,
+    right: &SettingComparison<'_, DB>,
+) -> bool {
+    let (left_columns, right_columns) = (compared_columns(left), compared_columns(right));
+    left.setting() == right.setting()
+        && left.normalization() == right.normalization()
+        && left.excludes_unset() == right.excludes_unset()
+        && left.raises_when_unset() == right.raises_when_unset()
+        && left_columns.len() == right_columns.len()
+        && left_columns.iter().zip(&right_columns).all(
+            |((left_column, left_field), (right_column, right_field))| {
+                same_column::<DB>(left_column, right_column)
+                    && left_field.map(core::ptr::from_ref) == right_field.map(core::ptr::from_ref)
+            },
+        )
+}
+
+/// The columns `comparison` compares, each beside the field of a row it is compared with.
+fn compared_columns<'db, DB: DatabaseLike>(
+    comparison: &SettingComparison<'db, DB>,
+) -> Vec<(&'db DB::Column, Option<&'db sql_traits::structs::RowField>)> {
+    match comparison.operands() {
+        ComparisonOperands::Caller { column, .. }
+        | ComparisonOperands::Principal { column, .. }
+        | ComparisonOperands::Scalar { column, .. }
+        | ComparisonOperands::Set { column, .. } => vec![(*column, None)],
+        ComparisonOperands::RowSet { columns } => columns
+            .iter()
+            .map(|(column, field)| (*column, Some(*field)))
+            .collect(),
+    }
 }
 
 /// Refuses `bounds` on rows of `table` where the ways a row meets them, each a condition
@@ -2600,7 +2647,7 @@ fn declared_exclusion<'db, DB: DatabaseLike>(
     if !registry.declares_helper(called) {
         return Err(HelperRefusal::UndeclaredCallee {
             function: function.to_string(),
-            called: called.target_name().to_string(),
+            called: registry.resolved_target_name(&called.target_name()),
         });
     }
     let compared = ColumnName::from_stored(column.stored_column_name());
@@ -3010,7 +3057,9 @@ fn split_column<DB: DatabaseLike>(
             if !check.is_validated(db)? {
                 continue;
             }
-            if let Some(values) = closed_domain(check.expression(db), &name) {
+            // A catalog casts each listed literal to the column's type, which DDL leaves implied.
+            let expression = without_implied_casts(check.expression(db), table, db);
+            if let Some(values) = closed_domain(&expression, &name) {
                 domain = Some(values);
                 break;
             }
@@ -3026,25 +3075,35 @@ fn split_column<DB: DatabaseLike>(
     Ok(found)
 }
 
-/// The literals `check` restricts `column` to, written `column IN (...)` or as
-/// `PostgreSQL` dumps it, `column = ANY (ARRAY[...])`.
+/// The literal domain imposed by equality or membership.
 fn closed_domain(check: &Expr, column: &str) -> Option<Vec<AttributeLiteral>> {
-    let (tested, listed): (&Expr, Vec<&Expr>) = match peeled_as_text(check)? {
+    let (tested, listed): (&Expr, &[Expr]) = match peeled_as_text(check)? {
         Expr::In {
             expr,
             target: InTarget::List(list),
             negated: false,
             global: false,
-        } => (expr, list.iter().collect()),
+        } => (expr, list),
         Expr::AnyOp {
             left,
             compare_op: BinaryOperator::Eq,
             right,
             ..
         } => match peeled_as_text(right)? {
-            Expr::Array(array) => (left, array.elem.iter().collect()),
+            Expr::Array(array) => (left, &array.elem),
             _ => return None,
         },
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => {
+            if matches!(peeled_as_text(left)?, Expr::Identifier(_)) {
+                (left, core::slice::from_ref(right.as_ref()))
+            } else {
+                (right, core::slice::from_ref(left.as_ref()))
+            }
+        }
         _ => return None,
     };
     match peeled_as_text(tested)? {
@@ -3119,13 +3178,14 @@ fn granted_column<'db, DB: DatabaseLike>(
 fn uncapped<DB: DatabaseLike>(
     function: &str,
     grant: &GrantArm<'_, DB>,
+    registry: &FunctionRegistry,
 ) -> Result<(), HelperRefusal> {
     match grant.caps().first() {
         None => Ok(()),
         Some(cap) => Err(HelperRefusal::Capped {
             function: function.to_string(),
             table: table_identity(grant.table()).to_string(),
-            cap: cap.function().target_name().to_string(),
+            cap: registry.resolved_target_name(&cap.function().target_name()),
         }),
     }
 }
@@ -3135,6 +3195,7 @@ fn uncapped<DB: DatabaseLike>(
 fn unjoined<DB: DatabaseLike>(
     function: &str,
     grant: &GrantArm<'_, DB>,
+    registry: &FunctionRegistry,
 ) -> Result<(), HelperRefusal> {
     let table = || table_identity(grant.table()).to_string();
     if let Some(joined) = grant.joined_rows().first() {
@@ -3150,7 +3211,7 @@ fn unjoined<DB: DatabaseLike>(
         Some(excluded) => Err(HelperRefusal::Excluding {
             function: function.to_string(),
             table: table(),
-            excluded: excluded.function().target_name().to_string(),
+            excluded: registry.resolved_target_name(&excluded.function().target_name()),
         }),
     }
 }
@@ -3310,7 +3371,7 @@ fn within_call<DB: DatabaseLike>(
     if !registry.declares_helper(called) {
         return Err(HelperRefusal::UndeclaredCallee {
             function: function.to_string(),
-            called: called.target_name().to_string(),
+            called: registry.resolved_target_name(&called.target_name()),
         });
     }
     helper_call_at(
@@ -3436,7 +3497,7 @@ fn paired_cap<'db, DB: DatabaseLike, L>(
     if !registry.declares_helper(called) {
         return Err(HelperRefusal::UndeclaredCallee {
             function: function.to_string(),
-            called: called.target_name().to_string(),
+            called: registry.resolved_target_name(&called.target_name()),
         });
     }
     let nullable = |source| HelperRefusal::NullableExclusion {
@@ -3562,7 +3623,7 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
         if !registry.declares_helper(helper) {
             return Err(HelperRefusal::UndeclaredCallee {
                 function: name,
-                called: helper.target_name().to_string(),
+                called: registry.resolved_target_name(&helper.target_name()),
             });
         }
         let Some(returned) = call
@@ -4095,6 +4156,7 @@ mod tests {
                 .answered(
                     function,
                     &[FunctionArg::Unnamed(FunctionArgExpr::Expr(literal))],
+                    &FunctionRegistry::new(),
                 )
                 .expect("the call is answered");
             set

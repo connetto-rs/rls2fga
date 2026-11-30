@@ -86,10 +86,33 @@ fn fallback_settings(may_be_unset: bool) -> Vec<SessionSetting> {
     ]
 }
 
+fn setting_translator(settings: Vec<SessionSetting>) -> rls2fga::translator::Translator {
+    rls2fga::translator::TranslatorBuilder::new(deployment(settings)).build()
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
+    let mut cases = Vec::new();
+    for may_be_unset in [false, true] {
+        for (name, schema, settings) in [
+            ("reads", SCHEMA, settings(may_be_unset)),
+            ("lists", LIST_SCHEMA, settings(may_be_unset)),
+            ("fallback", FALLBACK_SCHEMA, fallback_settings(may_be_unset)),
+        ] {
+            cases.push(crate::support::catalog::CatalogCase {
+                name: format!("unset_setting/{name}/{may_be_unset}"),
+                schema: format!("{}{schema}", crate::support::deployment::ROLES),
+                translator: setting_translator(settings),
+                session_time_zone: None,
+            });
+        }
+    }
+    cases
+}
+
 /// The comparisons the translation names as made true by the empty reading, by policy.
 fn named_reads(schema: &str, settings: Vec<SessionSetting>) -> Vec<(String, String)> {
-    let translation = rls2fga::translator::TranslatorBuilder::new(deployment(settings))
-        .build()
+    let translation = setting_translator(settings)
         .translate(&db(schema))
         .expect("the schema translates");
     translation
@@ -138,7 +161,8 @@ fn a_setting_every_request_sets_names_nothing() {
 }
 
 /// A list the `''` reading passes, and a negated list it passes, each earns a note, and
-/// the list it fails, and the one a non-literal element leaves undecided, earn none.
+/// the list it fails earns none. `PostgreSQL` stores a list holding a column as one
+/// comparison per such element, which the `''` reading passes for a row holding `''`.
 #[test]
 fn a_list_the_empty_reading_passes_is_named() {
     let mut named = list_readings(true);
@@ -147,6 +171,7 @@ fn a_list_the_empty_reading_passes_is_named() {
         named,
         [
             ("any_empty".to_string(), "app.tier".to_string()),
+            ("in_column".to_string(), "app.tier".to_string()),
             ("in_empty".to_string(), "app.tier".to_string()),
             ("not_in_gold".to_string(), "app.tier".to_string()),
         ]

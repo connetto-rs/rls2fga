@@ -1,6 +1,9 @@
 #[cfg(not(feature = "std"))]
 use crate::no_std_prelude::*;
-use sqlparser::ast::{DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments};
+use sqlparser::ast::{
+    ArrayElemTypeDef, DataType, ExactNumberInfo, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArguments, TimezoneInfo,
+};
 
 use crate::parser::names::stored_ident_name;
 use crate::types::ColumnName;
@@ -89,8 +92,8 @@ impl CastChain {
         }
     }
 
-    /// The first cast that can rename the value, given the type the value is declared to
-    /// arrive canonical for.
+    /// The cast that can rename the value, given the type the value is declared to arrive
+    /// canonical for.
     ///
     /// An array cast is judged by its element type, since the declaration speaks of each
     /// element.
@@ -98,10 +101,11 @@ impl CastChain {
         self.renaming_beyond(canonical_for.as_slice())
     }
 
-    /// The first cast that can rename the value, given the spellings of the types the
-    /// value already arrives canonical for.
+    /// The cast that can rename the value, given the spellings of the types the value
+    /// already arrives canonical for, the innermost such since the value meets the casts
+    /// from the inside out.
     pub(crate) fn renaming_beyond(&self, canonical_for: &[&str]) -> Option<&str> {
-        self.casts.iter().map(String::as_str).find(|cast| {
+        self.casts.iter().rev().map(String::as_str).find(|cast| {
             !renders_as_text(cast)
                 && !canonical_for
                     .iter()
@@ -109,11 +113,13 @@ impl CastChain {
         })
     }
 
-    /// The first cast that can rename the literal `text`. A cast whose canonical output
-    /// `text` already spells leaves it as written.
+    /// The cast that renames the literal `text`, the innermost such since the literal
+    /// meets the casts from the inside out. A cast whose canonical output `text` already
+    /// spells leaves it as written.
     pub(crate) fn renaming_literal(&self, text: &str) -> Option<&str> {
         self.casts
             .iter()
+            .rev()
             .map(String::as_str)
             .find(|cast| !keeps_literal(cast, text))
     }
@@ -156,13 +162,44 @@ impl CastChain {
     }
 }
 
-/// A cast's target type as a declaration names it: lower case, without the
-/// `pg_catalog` schema every built-in type lives in.
+/// A cast's target type as a declaration names it: lower case, spelled as `PostgreSQL`
+/// deparses it, without the `pg_catalog` schema every built-in type lives in.
 pub(crate) fn cast_type_name(data_type: &DataType) -> String {
-    let rendered = data_type.to_string().to_ascii_lowercase();
+    let rendered = deparsed_type(data_type).to_string().to_ascii_lowercase();
     match rendered.strip_prefix("pg_catalog.") {
         Some(unqualified) => unqualified.to_string(),
         None => rendered,
+    }
+}
+
+/// `data_type` spelled as `format_type` prints it, so `int`, `timestamptz` and
+/// `varchar(2)` read as `integer`, `timestamp with time zone` and `character varying(2)`,
+/// the spellings a catalog hands back for them.
+///
+/// A bare `char`, whose length `PostgreSQL` fills in, keeps its spelling.
+pub(crate) fn deparsed_type(data_type: &DataType) -> DataType {
+    let zone = |zone: &TimezoneInfo| match zone {
+        TimezoneInfo::Tz | TimezoneInfo::WithTimeZone => TimezoneInfo::WithTimeZone,
+        TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => TimezoneInfo::WithoutTimeZone,
+    };
+    match data_type {
+        DataType::Int(None) | DataType::Int4(None) => DataType::Integer(None),
+        DataType::Int2(None) => DataType::SmallInt(None),
+        DataType::Int8(None) => DataType::BigInt(None),
+        DataType::Bool => DataType::Boolean,
+        DataType::Float4 => DataType::Real,
+        DataType::Float8 | DataType::Double(ExactNumberInfo::None) => DataType::DoublePrecision,
+        DataType::Decimal(info) | DataType::Dec(info) => DataType::Numeric(*info),
+        DataType::Varchar(length) | DataType::CharVarying(length) => {
+            DataType::CharacterVarying(*length)
+        }
+        DataType::Char(Some(length)) => DataType::Character(Some(*length)),
+        DataType::Timestamp(precision, written) => DataType::Timestamp(*precision, zone(written)),
+        DataType::Time(precision, written) => DataType::Time(*precision, zone(written)),
+        DataType::Array(ArrayElemTypeDef::SquareBracket(element, size)) => DataType::Array(
+            ArrayElemTypeDef::SquareBracket(Box::new(deparsed_type(element)), *size),
+        ),
+        other => other.clone(),
     }
 }
 

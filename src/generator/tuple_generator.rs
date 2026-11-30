@@ -2753,7 +2753,9 @@ CREATE POLICY docs_select ON docs FOR SELECT USING (
             .expect("expected doc membership tuple query");
 
         assert!(
-            membership_query.sql.contains("role = 'admin'"),
+            membership_query
+                .sql
+                .contains(r#""role" = CAST('admin' AS TEXT)"#),
             "expected role filter to be preserved, got:\n{}",
             membership_query.sql
         );

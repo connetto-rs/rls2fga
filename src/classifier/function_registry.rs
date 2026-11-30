@@ -873,7 +873,7 @@ impl FunctionRegistry {
             let target_key = self.target_key(target);
             self.renamed_accessors.entry(target_key).or_insert(reason);
         } else if language == "sql" && !body.trim().is_empty() {
-            let unread = match projected_output_read(db, function, body, deployment) {
+            let unread = match projected_output_read(db, function, body, deployment, self) {
                 Some(Ok(read)) => match self.declared_reader(read) {
                     Some(semantic) => {
                         self.register_target_if_absent(target, &semantic);
@@ -993,9 +993,8 @@ impl FunctionRegistry {
                     Some(RoleKeyword::Acting)
                         if matches!(function.security_mode(), FunctionSecurity::Definer) =>
                     {
-                        self.owner_bound_accessors
-                            .entry(target_key)
-                            .or_insert_with(|| target.to_string());
+                        let name = self.resolved_target_name(&target);
+                        self.owner_bound_accessors.entry(target_key).or_insert(name);
                     }
                     Some(keyword) => {
                         self.role_keyword_accessors
@@ -1063,6 +1062,25 @@ mod tests {
     use super::*;
     use crate::parser::sql_parser::parse_schema;
     use crate::test_support::{caller, caller_deployment, deployment, scalar, sources};
+
+    #[test]
+    fn principal_source_preserves_identity_declaration() {
+        let value = SettingValue::Principal {
+            kind: "installation".to_string(),
+            identity: sqlparser::ast::DataType::Uuid,
+        };
+        let setting = SessionSetting::value("app.installation_id", value.clone())
+            .expect("a custom setting name");
+        let source = DeclaredSource::new(&setting, Vec::new(), value.clone());
+
+        assert_eq!(source.value(), &value);
+        assert!(!source.is_caller());
+        assert!(source.is_scalar());
+        assert_eq!(source.packing(), None);
+        assert_eq!(source.canonical_type().as_deref(), Some("uuid"));
+        assert_eq!(source.principal_kind(), Some("installation"));
+        assert_eq!(source.declared_as(), "the identity of a installation");
+    }
 
     #[test]
     fn load_from_json_reports_invalid_payload() {

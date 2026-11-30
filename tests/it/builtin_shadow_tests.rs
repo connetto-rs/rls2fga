@@ -45,14 +45,8 @@ CREATE POLICY p ON docs FOR SELECT USING (expires_at > app.now());
 /// Unqualified and `pg_catalog` qualified clocks keep the condition.
 #[test]
 fn the_builtin_clock_spellings_keep_the_condition() {
-    for clock in ["now()", "pg_catalog.now()", r#""pg_catalog".now()"#] {
-        let sql = format!(
-            "
-CREATE TABLE docs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (expires_at > {clock});
-"
-        );
+    for clock in CLOCKS {
+        let sql = clock_schema(clock);
         let db = db_of(&sql);
         let translation = translator(ConfidenceLevel::B)
             .translate(&db)
@@ -79,13 +73,7 @@ CREATE POLICY p ON docs FOR SELECT USING (app.pg_has_role('editor', 'MEMBER'));
         matches!(&pattern, PatternClass::Unknown(UnclassifiedExpr { .. })),
         "`app.pg_has_role` is somebody's function, got {pattern:?}"
     );
-    let control = "
-CREATE ROLE editor NOLOGIN;
-GRANT editor TO app_user;
-CREATE TABLE docs(id UUID PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (pg_has_role('editor', 'MEMBER'));
-";
+    let control = ROLE_GATE;
     let pattern = using_pattern(control, "docs");
     assert!(
         matches!(&pattern, PatternClass::P10ConstantBool(_)),
@@ -107,11 +95,7 @@ CREATE POLICY p ON docs FOR SELECT USING (owner_id = app.current_setting('app.us
         !matches!(&pattern, PatternClass::P3DirectOwnership(_)),
         "`app.current_setting` is somebody's function, got {pattern:?}"
     );
-    let control = "
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
+    let control = SESSION_READER;
     let pattern = using_pattern(control, "docs");
     assert!(
         matches!(&pattern, PatternClass::P3DirectOwnership(_)),
@@ -137,15 +121,7 @@ CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
         matches!(&pattern, PatternClass::Unknown(UnclassifiedExpr { .. })),
         "`app.lower` is somebody's function, got {pattern:?}"
     );
-    let control = "
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE members(doc_id UUID REFERENCES docs(id), user_id TEXT, status TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
-  SELECT 1 FROM members m WHERE m.doc_id = docs.id
-    AND m.user_id = current_setting('app.user_id', true)
-    AND lower(m.status) = 'active'));
-";
+    let control = ROW_PURE_RESIDUAL;
     let pattern = using_pattern(control, "docs");
     assert!(
         matches!(&pattern, PatternClass::P4ExistsMembership(_)),
@@ -157,20 +133,8 @@ CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
 /// another schema may split differently or not at all.
 #[test]
 fn a_qualified_string_to_array_is_not_the_splitter() {
-    let sql = |splitter: &str| {
-        format!(
-            "
-CREATE TABLE docs(id UUID PRIMARY KEY, owner TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (
-  owner = ANY({splitter}(current_setting('app.subjects', true), ',')));
-"
-        )
-    };
-    let (classified, _db, _registry) = support::classify_sql_with_settings(
-        &sql("app.string_to_array"),
-        [support::deployment::delimited_set("app.subjects", ",")],
-    );
+    let classified = set_translator(splitter_setting())
+        .classify(&db_of(&splitter_schema("app.string_to_array")));
     let pattern = classified[0]
         .using_classification()
         .expect("USING classifies")
@@ -180,10 +144,8 @@ CREATE POLICY p ON docs FOR SELECT USING (
         !matches!(&pattern, PatternClass::P14RowValueInCallerSet(_)),
         "`app.string_to_array` is somebody's function, got {pattern:?}"
     );
-    let (classified, _db, _registry) = support::classify_sql_with_settings(
-        &sql("string_to_array"),
-        [support::deployment::delimited_set("app.subjects", ",")],
-    );
+    let classified =
+        set_translator(splitter_setting()).classify(&db_of(&splitter_schema("string_to_array")));
     let pattern = classified[0]
         .using_classification()
         .expect("USING classifies")
@@ -200,7 +162,78 @@ CREATE POLICY p ON docs FOR SELECT USING (
 /// `row_valued_set` fell closed on them, losing dump-shaped coverage.
 #[test]
 fn the_catalog_qualified_set_spellings_stay_classified() {
-    for (label, clause, setting) in [
+    for (label, clause, setting) in qualified_sets() {
+        let sql = set_schema(clause);
+        let classified = set_translator(setting).classify(&db_of(&sql));
+        let pattern = classified[0]
+            .using_classification()
+            .expect("USING classifies")
+            .pattern
+            .clone();
+        assert!(
+            matches!(&pattern, PatternClass::P14RowValueInCallerSet(_)),
+            "`{label}` is the builtin, got {pattern:?}"
+        );
+    }
+}
+
+const CLOCKS: [&str; 3] = ["now()", "pg_catalog.now()", r#""pg_catalog".now()"#];
+
+fn clock_schema(clock: &str) -> String {
+    format!(
+        "
+CREATE TABLE docs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (expires_at > {clock});
+"
+    )
+}
+
+const ROLE_GATE: &str = "
+CREATE ROLE editor NOLOGIN;
+GRANT editor TO app_user;
+CREATE TABLE docs(id UUID PRIMARY KEY);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (pg_has_role('editor', 'MEMBER'));
+";
+
+const SESSION_READER: &str = "
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+";
+
+const ROW_PURE_RESIDUAL: &str = "
+CREATE TABLE docs(id UUID PRIMARY KEY);
+CREATE TABLE members(doc_id UUID REFERENCES docs(id), user_id TEXT, status TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
+  SELECT 1 FROM members m WHERE m.doc_id = docs.id
+    AND m.user_id = current_setting('app.user_id', true)
+    AND lower(m.status) = 'active'));
+";
+
+fn splitter_schema(splitter: &str) -> String {
+    format!(
+        "
+CREATE TABLE docs(id UUID PRIMARY KEY, owner TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (
+  owner = ANY({splitter}(current_setting('app.subjects', true), ',')));
+"
+    )
+}
+
+fn splitter_setting() -> rls2fga::parser::sql_parser::SessionSetting {
+    support::deployment::delimited_set("app.subjects", ",")
+}
+
+fn qualified_sets() -> [(
+    &'static str,
+    &'static str,
+    rls2fga::parser::sql_parser::SessionSetting,
+); 2] {
+    [
         (
             "pg_catalog.string_to_array",
             "owner = ANY(pg_catalog.string_to_array(current_setting('app.subjects', true), ','))",
@@ -216,23 +249,61 @@ fn the_catalog_qualified_set_spellings_stay_classified() {
             )
             .expect("a custom setting name"),
         ),
-    ] {
-        let sql = format!(
-            "
+    ]
+}
+
+fn set_schema(clause: &str) -> String {
+    format!(
+        "
 CREATE TABLE docs(id UUID PRIMARY KEY, owner TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING ({clause});
 "
-        );
-        let (classified, _db, _registry) = support::classify_sql_with_settings(&sql, [setting]);
-        let pattern = classified[0]
-            .using_classification()
-            .expect("USING classifies")
-            .pattern
-            .clone();
-        assert!(
-            matches!(&pattern, PatternClass::P14RowValueInCallerSet(_)),
-            "`{label}` is the builtin, got {pattern:?}"
+    )
+}
+
+fn set_translator(
+    setting: rls2fga::parser::sql_parser::SessionSetting,
+) -> rls2fga::translator::Translator {
+    rls2fga::translator::TranslatorBuilder::new(support::deployment::caller_deployment_with([
+        setting,
+    ]))
+    .with_min_confidence(ConfidenceLevel::D)
+    .build()
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
+    let mut cases = Vec::new();
+    let mut push = |name: String, schema: String, translator| {
+        cases.push(support::catalog::CatalogCase {
+            name: format!("builtin-shadow/{name}"),
+            schema: format!("{}{schema}", support::deployment::ROLES),
+            translator,
+            session_time_zone: None,
+        });
+    };
+    for clock in CLOCKS {
+        push(
+            clock.into(),
+            clock_schema(clock),
+            translator(ConfidenceLevel::B),
         );
     }
+    for (name, schema) in [
+        ("role-gate", ROLE_GATE),
+        ("session-reader", SESSION_READER),
+        ("row-pure-residual", ROW_PURE_RESIDUAL),
+    ] {
+        push(name.into(), schema.into(), translator(ConfidenceLevel::B));
+    }
+    push(
+        "splitter".into(),
+        splitter_schema("string_to_array"),
+        set_translator(splitter_setting()),
+    );
+    for (name, clause, setting) in qualified_sets() {
+        push(name.into(), set_schema(clause), set_translator(setting));
+    }
+    cases
 }

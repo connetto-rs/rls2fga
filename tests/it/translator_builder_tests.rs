@@ -6,14 +6,497 @@ use rls2fga::classifier::patterns::{
 };
 use rls2fga::parser::function_analyzer::FunctionSemantic;
 use rls2fga::parser::sql_parser::{parse_schema, SessionSetting, SettingPresence, SettingValue};
-use rls2fga::translator::{PlanningError, TranslatorBuilder};
+use rls2fga::translator::{PlanningError, Translator, TranslatorBuilder};
 use rls2fga::types::ConfidenceLevel;
 use sqlparser::ast::DataType;
 
+use crate::support::catalog::CatalogCase;
 use crate::support::deployment::{
-    caller, caller_deployment_with, db, delimited, delimited_set, deployment, json_array,
-    json_setting, scalar, translator_builder, typed_caller, typed_scalar,
+    caller, caller_deployment_with, delimited, delimited_set, deployment, json_array, json_setting,
+    scalar, translator_builder, typed_caller, typed_scalar,
 };
+
+fn catalog_case(name: &str, schema: String, translator: Translator) -> CatalogCase {
+    CatalogCase {
+        name: format!("translator_builder/{name}"),
+        schema,
+        translator,
+        session_time_zone: None,
+    }
+}
+
+fn settings_case(name: &str, schema: String, settings: Vec<SessionSetting>) -> CatalogCase {
+    catalog_case(
+        name,
+        schema,
+        TranslatorBuilder::new(caller_deployment_with(settings)).build(),
+    )
+}
+
+fn inline_caller_case() -> CatalogCase {
+    catalog_case(
+        "inline_caller",
+        r"
+CREATE TABLE notes(id INTEGER PRIMARY KEY, owner TEXT);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON notes FOR SELECT USING (owner = current_setting('app.user_id', true));
+"
+        .into(),
+        TranslatorBuilder::new(deployment([caller("app.user_id")])).build(),
+    )
+}
+
+const TENANT_WRAPPER_BODIES: [&str; 2] = [
+    "SELECT current_setting(''app.tenant_id'')::uuid FROM kill_switch WHERE enabled",
+    "SELECT current_setting(''app.tenant_id'')::uuid",
+];
+
+fn tenant_wrapper_case(body: &str) -> CatalogCase {
+    settings_case(
+        &format!("tenant_wrapper/{body}"),
+        format!(
+            "CREATE TABLE documents(id UUID PRIMARY KEY, tenant_id UUID);\n\
+             CREATE TABLE kill_switch(enabled BOOLEAN);\n\
+             ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n\
+             CREATE FUNCTION gated_tenant() RETURNS UUID LANGUAGE sql STABLE AS '{body}';\n\
+             CREATE POLICY p ON documents FOR SELECT USING (tenant_id = gated_tenant());\n"
+        ),
+        vec![typed_scalar("app.tenant_id", DataType::Uuid)],
+    )
+}
+
+const CALLER_WRAPPER_BODIES: [&str; 2] = [
+    "SELECT current_setting(''app.user_id'', true) LIMIT 0",
+    "SELECT current_setting(''app.user_id'', true)",
+];
+
+fn caller_wrapper_case(body: &str) -> CatalogCase {
+    catalog_case(
+        &format!("caller_wrapper/{body}"),
+        format!(
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY, owner TEXT);\n\
+             ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n\
+             CREATE FUNCTION who() RETURNS TEXT LANGUAGE sql STABLE AS '{body}';\n\
+             CREATE POLICY p ON notes FOR SELECT USING (owner = who());\n"
+        ),
+        translator_builder().build(),
+    )
+}
+
+fn undeclared_tenant_case() -> CatalogCase {
+    catalog_case(
+        "undeclared_tenant",
+        r"
+CREATE TABLE rows_(id INTEGER PRIMARY KEY, tenant_id TEXT, owner_id TEXT);
+ALTER TABLE rows_ ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_tenant ON rows_ FOR SELECT USING (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY p_owner ON rows_ FOR UPDATE USING (owner_id = current_setting('app.user_id', true));
+".into(),
+        TranslatorBuilder::new(deployment([caller("app.user_id")])).build(),
+    )
+}
+
+fn inline_membership_case() -> CatalogCase {
+    catalog_case(
+        "inline_membership",
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY);
+CREATE TABLE doc_members(doc_id UUID REFERENCES docs(id), user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
+  SELECT 1 FROM doc_members m
+  WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)
+));
+"
+        .into(),
+        TranslatorBuilder::new(deployment([caller("app.user_id")])).build(),
+    )
+}
+
+fn text_accessor_case() -> CatalogCase {
+    catalog_case(
+        "text_accessor",
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE FUNCTION app_user_id() RETURNS TEXT
+  LANGUAGE sql STABLE
+  AS 'SELECT current_setting(''app.user_id'', true)';
+CREATE POLICY p ON docs FOR SELECT USING (owner_id = app_user_id());
+"
+        .into(),
+        translator_builder().build(),
+    )
+}
+
+fn cast_caller_case(declared_uuid: bool) -> CatalogCase {
+    let setting = if declared_uuid {
+        typed_caller("app.user_id", DataType::Uuid)
+    } else {
+        caller("app.user_id")
+    };
+    catalog_case(
+        &format!("cast_caller/{declared_uuid}"),
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true)::uuid);
+"
+        .into(),
+        TranslatorBuilder::new(deployment([setting])).build(),
+    )
+}
+
+fn token_caller_case(field: bool) -> CatalogCase {
+    let setting = if field {
+        json_setting(
+            "request.jwt.claims",
+            [(&["sub"], SettingValue::Caller(DataType::Text))],
+        )
+    } else {
+        caller("request.jwt.claims")
+    };
+    catalog_case(
+        &format!("token_caller/{field}"),
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, tenant_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_owner ON docs FOR SELECT
+  USING (owner_id = current_setting('request.jwt.claims', true)::json->>'sub');
+CREATE POLICY p_tenant ON docs FOR UPDATE
+  USING (tenant_id = current_setting('request.jwt.claims', true)::json->>'tenant');
+"
+        .into(),
+        TranslatorBuilder::new(deployment([setting])).build(),
+    )
+}
+
+fn custom_caller_case() -> CatalogCase {
+    catalog_case(
+        "custom_caller",
+        r"
+CREATE TABLE rows_(id INTEGER PRIMARY KEY, tenant_id TEXT);
+ALTER TABLE rows_ ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON rows_ FOR SELECT USING (tenant_id = current_setting('app.tenant_id', true));
+"
+        .into(),
+        TranslatorBuilder::new(deployment([caller("app.tenant_id")])).build(),
+    )
+}
+
+fn folded_setting_case() -> CatalogCase {
+    catalog_case(
+        "folded_setting",
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('APP.User_Id', true));
+"
+        .into(),
+        TranslatorBuilder::new(deployment([caller("app.USER_ID")])).build(),
+    )
+}
+
+fn separate_namespaces_case() -> CatalogCase {
+    let mut registry = FunctionRegistry::new();
+    registry.register_if_absent(
+        "app.tenant_id",
+        &FunctionSemantic::CurrentUserAccessor {
+            returns: "uuid".to_string(),
+        },
+    );
+    catalog_case(
+        "separate_namespaces",
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, tenant_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (
+    tenant_id = current_setting('app.tenant_id', true)
+);
+"
+        .into(),
+        TranslatorBuilder::new(deployment([scalar("app.tenant_id")]))
+            .with_registry(registry)
+            .build(),
+    )
+}
+
+fn deployment_roles_case(with_roles: bool) -> CatalogCase {
+    let roles = if with_roles {
+        crate::support::deployment::ROLES
+    } else {
+        ""
+    };
+    catalog_case(
+        &format!("deployment_roles/{with_roles}"),
+        format!("{roles}CREATE TABLE docs(id UUID PRIMARY KEY);"),
+        translator_builder().build(),
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SubjectDeclaration {
+    Declared,
+    Optional,
+    Undeclared,
+    WrongSeparator,
+}
+
+fn subject_set_case(declaration: SubjectDeclaration) -> CatalogCase {
+    let separator = match declaration {
+        SubjectDeclaration::WrongSeparator => ";",
+        _ => ",",
+    };
+    let settings = match declaration {
+        SubjectDeclaration::Declared | SubjectDeclaration::WrongSeparator => {
+            vec![delimited_set("app.subjects", ",")]
+        }
+        SubjectDeclaration::Optional => vec![delimited_set("app.subjects", ",").may_be_unset()],
+        SubjectDeclaration::Undeclared => Vec::new(),
+    };
+    settings_case(
+        &format!("subject_set/{declaration:?}"),
+        format!(
+            "
+CREATE TABLE notes(id INT PRIMARY KEY, owner TEXT);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON notes FOR SELECT USING (
+    owner = ANY(string_to_array(current_setting('app.subjects', true), '{separator}'))
+);
+"
+        ),
+        settings,
+    )
+}
+
+fn token_set_cases() -> Vec<CatalogCase> {
+    const CLAIM: &str = "jsonb_array_elements_text(\
+                         current_setting('request.jwt.claims')::jsonb -> 'teams')";
+    [
+        ("6a", format!("team_id IN (SELECT {CLAIM})")),
+        ("6c", format!("team_id = ANY (ARRAY(SELECT {CLAIM}))")),
+    ]
+    .into_iter()
+    .map(|(label, clause)| {
+        settings_case(
+            label,
+            format!(
+                "CREATE TABLE documents(id UUID PRIMARY KEY, team_id TEXT);\n\
+                 ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n\
+                 CREATE POLICY p ON documents FOR SELECT USING ({clause});\n"
+            ),
+            vec![json_setting(
+                "request.jwt.claims",
+                [(&["teams"], json_array())],
+            )],
+        )
+    })
+    .collect()
+}
+
+fn wrapper_set_cases() -> Vec<CatalogCase> {
+    [
+        ("8b", "team_id IN (SELECT user_teams())"),
+        ("8a", "team_id = ANY (ARRAY(SELECT user_teams()))"),
+    ]
+    .into_iter()
+    .map(|(label, clause)| {
+        settings_case(
+            label,
+            format!(
+                "CREATE TABLE documents(id UUID PRIMARY KEY, team_id TEXT);\n\
+                 CREATE FUNCTION user_teams() RETURNS SETOF TEXT LANGUAGE sql STABLE\n\
+                   AS 'SELECT unnest(string_to_array(current_setting(''app.teams'', true), '','')) ';\n\
+                 ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n\
+                 CREATE POLICY p ON documents FOR SELECT USING ({clause});\n"
+            ),
+            vec![delimited_set("app.teams", ",")],
+        )
+    })
+    .collect()
+}
+
+fn tenant_scalar_case() -> CatalogCase {
+    settings_case(
+        "tenant_scalar",
+        r"
+CREATE TABLE tenants(id UUID PRIMARY KEY);
+CREATE TABLE documents(id UUID PRIMARY KEY, tenant_id UUID NOT NULL REFERENCES tenants(id));
+ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON documents FOR SELECT USING (tenant_id = current_setting('app.tenant_id')::uuid);
+"
+        .into(),
+        vec![typed_scalar("app.tenant_id", DataType::Uuid)],
+    )
+}
+
+fn constant_set_case() -> CatalogCase {
+    settings_case(
+        "constant_set",
+        r"
+CREATE TABLE audit_log(id UUID PRIMARY KEY, actor TEXT);
+ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON audit_log FOR SELECT USING (
+    'admin' = ANY(string_to_array(current_setting('app.roles', true), ','))
+);
+"
+        .into(),
+        vec![delimited_set("app.roles", ",")],
+    )
+}
+
+fn wrapped_claim_case() -> CatalogCase {
+    settings_case(
+        "wrapped_claim",
+        r"
+CREATE TABLE users(id UUID PRIMARY KEY);
+CREATE TABLE documents(id UUID PRIMARY KEY, owner_id UUID NOT NULL REFERENCES users(id));
+CREATE FUNCTION jwt() RETURNS JSONB LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''request.jwt.claims'')::jsonb';
+ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON documents AS RESTRICTIVE FOR SELECT
+    USING ((SELECT jwt() ->> 'aal') = 'aal2');
+"
+        .into(),
+        vec![aal_claim()],
+    )
+}
+
+fn inline_claim_case() -> CatalogCase {
+    settings_case(
+        "inline_claim",
+        r"
+CREATE TABLE documents(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON documents FOR SELECT
+    USING (current_setting('request.jwt.claims')::jsonb ->> 'aal' = 'aal2');
+"
+        .into(),
+        vec![aal_claim()],
+    )
+}
+
+fn membership_set_case(declared: bool) -> CatalogCase {
+    settings_case(
+        &format!("membership_set/{declared}"),
+        PAPER_SHARES.into(),
+        if declared {
+            vec![delimited_set("app.subjects", ",")]
+        } else {
+            Vec::new()
+        },
+    )
+}
+
+fn uncorrelated_set_case() -> CatalogCase {
+    settings_case(
+        "uncorrelated_set",
+        r"
+CREATE TABLE papers (id INT PRIMARY KEY, owner TEXT);
+CREATE TABLE grants_table (grant_key TEXT);
+ALTER TABLE papers ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON papers FOR SELECT USING (
+    EXISTS (
+        SELECT 1 FROM grants_table g
+        WHERE g.grant_key = ANY(string_to_array(current_setting('app.subjects', true), ','))
+    )
+);
+"
+        .into(),
+        vec![delimited_set("app.subjects", ",")],
+    )
+}
+
+fn known_caller_case() -> CatalogCase {
+    settings_case(
+        "known_caller",
+        r"
+CREATE TABLE users(id UUID PRIMARY KEY);
+CREATE TABLE docs(id UUID PRIMARY KEY, user_id UUID NOT NULL REFERENCES users(id));
+CREATE FUNCTION uid() RETURNS UUID LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''request.jwt.claim.sub'')::uuid';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (uid() IS NOT NULL AND uid() = user_id);
+"
+        .into(),
+        vec![claim_sub_declared_uuid()],
+    )
+}
+
+fn serialization_case() -> CatalogCase {
+    let schema = r"
+CREATE TABLE users(id UUID PRIMARY KEY);
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID NOT NULL REFERENCES users(id));
+CREATE FUNCTION auth_uid() RETURNS UUID LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.user_id'')::uuid';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner_id = auth_uid());
+";
+    catalog_case(
+        "serialization",
+        format!("{}{schema}", crate::support::deployment::ROLES),
+        TranslatorBuilder::new(deployment([typed_caller("app.user_id", DataType::Uuid)])).build(),
+    )
+}
+
+fn classified_case(case: &CatalogCase) -> Vec<(String, PatternClass, ConfidenceLevel)> {
+    case.translator
+        .classify(&case.source().expect("schema should parse"))
+        .into_iter()
+        .filter_map(|policy| {
+            let using = policy
+                .using_classification()
+                .or_else(|| policy.with_check_classification())?
+                .clone();
+            Some((policy.name().to_string(), using.pattern, using.confidence))
+        })
+        .collect()
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
+    let mut cases = vec![
+        uuid_array_accessor_case(),
+        registry_deployment_case(),
+        inline_caller_case(),
+        undeclared_tenant_case(),
+        inline_membership_case(),
+        text_accessor_case(),
+        custom_caller_case(),
+        folded_setting_case(),
+        separate_namespaces_case(),
+        tenant_scalar_case(),
+        constant_set_case(),
+        wrapped_claim_case(),
+        inline_claim_case(),
+        uncorrelated_set_case(),
+        known_caller_case(),
+        serialization_case(),
+    ];
+    cases.extend(TENANT_WRAPPER_BODIES.into_iter().map(tenant_wrapper_case));
+    cases.extend(CALLER_WRAPPER_BODIES.into_iter().map(caller_wrapper_case));
+    cases.extend(token_set_cases());
+    cases.extend(wrapper_set_cases());
+    for flag in [false, true] {
+        cases.extend([
+            cast_caller_case(flag),
+            token_caller_case(flag),
+            deployment_roles_case(flag),
+            membership_set_case(flag),
+        ]);
+    }
+    cases.extend(
+        [
+            SubjectDeclaration::Declared,
+            SubjectDeclaration::Optional,
+            SubjectDeclaration::Undeclared,
+            SubjectDeclaration::WrongSeparator,
+        ]
+        .into_iter()
+        .map(subject_set_case),
+    );
+    cases
+}
 
 #[test]
 fn translator_builder_default_settings_reject_timezone_accessor_inference() {
@@ -75,16 +558,9 @@ CREATE POLICY p ON docs FOR SELECT USING (owner_id = who());
 
 #[test]
 fn translator_builder_default_settings_rejects_uuid_array_accessor_inference() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID[]);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION listed_ids_accessor() RETURNS UUID[]
-  LANGUAGE sql STABLE
-  AS 'SELECT current_setting(''app.current_user_id'')';
-CREATE POLICY p ON docs FOR SELECT USING (owner_id = listed_ids_accessor());
-";
-    let db = parse_schema(sql).expect("schema should parse");
-    let translator = translator_builder().build();
+    let case = uuid_array_accessor_case();
+    let db = case.source().expect("schema should parse");
+    let translator = case.translator;
 
     let classified = translator.classify(&db);
     let using = classified[0]
@@ -126,22 +602,9 @@ CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_user_id());
 
 #[test]
 fn translator_builder_registry_json_and_deployment_work_together() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
-CREATE FUNCTION oauth_token() RETURNS UUID
-  LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner_id = oauth_token());
-";
-    let db = parse_schema(sql).expect("schema should parse");
-    let translator = TranslatorBuilder::new(deployment([caller("tenant.current_user_uuid")]))
-        .with_registry_json(
-            r#"{
-  "oauth_token": {"kind":"current_user_accessor","returns":"uuid"}
-}"#,
-        )
-        .expect("registry json should parse")
-        .build();
+    let case = registry_deployment_case();
+    let db = case.source().expect("schema should parse");
+    let translator = case.translator;
 
     let classified = translator.classify(&db);
     let using = classified[0]
@@ -160,13 +623,9 @@ CREATE POLICY p ON docs FOR SELECT USING (owner_id = oauth_token());
 /// says nothing about whether its value identifies the caller.
 #[test]
 fn translator_builder_names_the_caller_from_an_inline_setting() {
-    let sql = r"
-CREATE TABLE notes(id INTEGER PRIMARY KEY, owner TEXT);
-ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON notes FOR SELECT USING (owner = current_setting('app.user_id', true));
-";
-    let db = parse_schema(sql).expect("schema should parse");
-    let translator = TranslatorBuilder::new(deployment([caller("app.user_id")])).build();
+    let case = inline_caller_case();
+    let db = case.source().expect("schema should parse");
+    let translator = case.translator;
 
     let classified = translator.classify(&db);
     let using = classified[0]
@@ -195,26 +654,9 @@ CREATE POLICY p ON notes FOR SELECT USING (owner = current_setting('app.user_id'
 /// instead and so never meets that guard.
 #[test]
 fn a_wrapper_whose_body_can_return_no_row_does_not_resolve_to_its_key() {
-    fn schema(body: &str) -> String {
-        format!(
-            "CREATE TABLE documents(id UUID PRIMARY KEY, tenant_id UUID);\n\
-             CREATE TABLE kill_switch(enabled BOOLEAN);\n\
-             ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n\
-             CREATE FUNCTION gated_tenant() RETURNS UUID LANGUAGE sql STABLE AS '{body}';\n\
-             CREATE POLICY p ON documents FOR SELECT USING (tenant_id = gated_tenant());\n"
-        )
-    }
-    fn classify(body: &str) -> PatternClass {
-        declared(
-            &schema(body),
-            vec![typed_scalar("app.tenant_id", DataType::Uuid)],
-        )
-        .remove(0)
-        .1
-    }
+    let classify = |body: &str| classified_case(&tenant_wrapper_case(body)).remove(0).1;
 
-    let gated =
-        classify("SELECT current_setting(''app.tenant_id'')::uuid FROM kill_switch WHERE enabled");
+    let gated = classify(TENANT_WRAPPER_BODIES[0]);
     assert!(
         matches!(gated, PatternClass::Unknown(UnclassifiedExpr { .. })),
         "a body that can return no row does not resolve to its key, got: {gated:?}"
@@ -222,7 +664,7 @@ fn a_wrapper_whose_body_can_return_no_row_does_not_resolve_to_its_key() {
 
     // The companion half, so the guard is known to be narrow rather than blanket: the
     // same read with nothing around it still resolves to the declared key.
-    let plain = classify("SELECT current_setting(''app.tenant_id'')::uuid");
+    let plain = classify(TENANT_WRAPPER_BODIES[1]);
     assert!(
         matches!(&plain, PatternClass::P15RowValueEqualsCallerScalar(RowValueEqualsCallerScalar { column, .. }) if column == "tenant_id"),
         "a body that is only the read still resolves to its key, got: {plain:?}"
@@ -234,30 +676,15 @@ fn a_wrapper_whose_body_can_return_no_row_does_not_resolve_to_its_key() {
 /// returns NULL and `PostgreSQL` hides every row, while naming the caller grants owners.
 #[test]
 fn an_accessor_body_that_can_return_no_row_does_not_name_the_caller() {
-    fn schema(body: &str) -> String {
-        format!(
-            "CREATE TABLE notes(id INTEGER PRIMARY KEY, owner TEXT);\n\
-             ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n\
-             CREATE FUNCTION who() RETURNS TEXT LANGUAGE sql STABLE AS '{body}';\n\
-             CREATE POLICY p ON notes FOR SELECT USING (owner = who());\n"
-        )
-    }
-    fn classify(body: &str) -> PatternClass {
-        let db = parse_schema(&schema(body)).expect("schema should parse");
-        translator_builder().build().classify(&db)[0]
-            .using_classification()
-            .expect("expected USING classification")
-            .pattern
-            .clone()
-    }
+    let classify = |body: &str| classified_case(&caller_wrapper_case(body)).remove(0).1;
 
-    let limited = classify("SELECT current_setting(''app.user_id'', true) LIMIT 0");
+    let limited = classify(CALLER_WRAPPER_BODIES[0]);
     assert!(
         matches!(limited, PatternClass::Unknown(UnclassifiedExpr { .. })),
         "a body limited to no row does not name the caller, got: {limited:?}"
     );
 
-    let plain = classify("SELECT current_setting(''app.user_id'', true)");
+    let plain = classify(CALLER_WRAPPER_BODIES[1]);
     assert!(
         matches!(&plain, PatternClass::P3DirectOwnership(DirectOwnership { column }) if column == "owner"),
         "a body that is only the read still names the caller, got: {plain:?}"
@@ -266,7 +693,7 @@ fn an_accessor_body_that_can_return_no_row_does_not_name_the_caller() {
 
 /// A helper naming the columns one translator classifies as owned, so a test asserting
 /// what is refused also asserts what is admitted under the same deployment.
-fn owned_columns(translator: &rls2fga::translator::Translator, sql: &str) -> Vec<String> {
+fn owned_columns(translator: &Translator, sql: &str) -> Vec<String> {
     let db = parse_schema(sql).expect("schema should parse");
     let mut owned: Vec<String> = translator
         .classify(&db)
@@ -288,16 +715,10 @@ fn owned_columns(translator: &rls2fga::translator::Translator, sql: &str) -> Vec
 /// everything would satisfy the refusal alone.
 #[test]
 fn translator_builder_does_not_name_the_caller_from_an_undeclared_setting() {
-    let sql = r"
-CREATE TABLE rows_(id INTEGER PRIMARY KEY, tenant_id TEXT, owner_id TEXT);
-ALTER TABLE rows_ ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p_tenant ON rows_ FOR SELECT USING (tenant_id = current_setting('app.tenant_id', true));
-CREATE POLICY p_owner ON rows_ FOR UPDATE USING (owner_id = current_setting('app.user_id', true));
-";
-    let translator = TranslatorBuilder::new(deployment([caller("app.user_id")])).build();
+    let case = undeclared_tenant_case();
 
     assert_eq!(
-        owned_columns(&translator, sql),
+        owned_columns(&case.translator, &case.schema),
         ["owner_id"],
         "the declared setting names the caller and the undeclared one names nobody"
     );
@@ -307,17 +728,9 @@ CREATE POLICY p_owner ON rows_ FOR UPDATE USING (owner_id = current_setting('app
 /// the membership subquery too.
 #[test]
 fn translator_builder_names_the_caller_from_an_inline_setting_inside_a_membership_subquery() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE TABLE doc_members(doc_id UUID REFERENCES docs(id), user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
-  SELECT 1 FROM doc_members m
-  WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)
-));
-";
-    let db = parse_schema(sql).expect("schema should parse");
-    let translator = TranslatorBuilder::new(deployment([caller("app.user_id")])).build();
+    let case = inline_membership_case();
+    let db = case.source().expect("schema should parse");
+    let translator = case.translator;
 
     let classified = translator.classify(&db);
     let using = classified[0]
@@ -338,16 +751,9 @@ CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
 /// says nothing about whether the body's value identifies the caller.
 #[test]
 fn translator_builder_infers_a_text_returning_accessor_from_its_body() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION app_user_id() RETURNS TEXT
-  LANGUAGE sql STABLE
-  AS 'SELECT current_setting(''app.user_id'', true)';
-CREATE POLICY p ON docs FOR SELECT USING (owner_id = app_user_id());
-";
-    let db = parse_schema(sql).expect("schema should parse");
-    let translator = translator_builder().build();
+    let case = text_accessor_case();
+    let db = case.source().expect("schema should parse");
+    let translator = case.translator;
 
     let classified = translator.classify(&db);
     let using = classified[0]
@@ -365,23 +771,17 @@ CREATE POLICY p ON docs FOR SELECT USING (owner_id = app_user_id());
 /// Declared as text, the cast can rename the caller and the clause is refused.
 #[test]
 fn translator_builder_names_the_caller_through_a_cast_to_its_declared_type() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true)::uuid);
-";
-    let db = parse_schema(sql).expect("schema should parse");
-    let classify = |caller: SessionSetting| {
-        TranslatorBuilder::new(deployment([caller]))
-            .build()
-            .classify(&db)
+    let classify = |declared_uuid: bool| {
+        let case = cast_caller_case(declared_uuid);
+        case.translator
+            .classify(&case.source().expect("schema should parse"))
             .remove(0)
             .using_classification()
             .cloned()
             .expect("expected USING classification")
     };
 
-    let declared = classify(typed_caller("app.user_id", DataType::Uuid));
+    let declared = classify(true);
     assert!(
         matches!(&declared.pattern, PatternClass::P3DirectOwnership(DirectOwnership { column }) if column == "owner_id"),
         "a cast to the declared type should infer direct ownership, got: {:?}",
@@ -392,7 +792,7 @@ CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_i
         ConfidenceLevel::A,
         "a cast is not indirection",
     );
-    let undeclared = classify(caller("app.user_id"));
+    let undeclared = classify(false);
     assert!(
         matches!(
             &undeclared.pattern,
@@ -408,27 +808,15 @@ CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_i
 /// declaring the `sub` field names that field alone.
 #[test]
 fn a_token_names_the_caller_only_through_the_field_declared_as_the_caller() {
-    let payload = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, tenant_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p_owner ON docs FOR SELECT
-  USING (owner_id = current_setting('request.jwt.claims', true)::json->>'sub');
-CREATE POLICY p_tenant ON docs FOR UPDATE
-  USING (tenant_id = current_setting('request.jwt.claims', true)::json->>'tenant');
-";
-    let whole = TranslatorBuilder::new(deployment([caller("request.jwt.claims")])).build();
+    let whole = token_caller_case(false);
     assert!(
-        owned_columns(&whole, payload).is_empty(),
+        owned_columns(&whole.translator, &whole.schema).is_empty(),
         "a field of the token is not the token's value"
     );
 
-    let field = TranslatorBuilder::new(deployment([json_setting(
-        "request.jwt.claims",
-        [(&["sub"], SettingValue::Caller(DataType::Text))],
-    )]))
-    .build();
+    let field = token_caller_case(true);
     assert_eq!(
-        owned_columns(&field, payload),
+        owned_columns(&field.translator, &field.schema),
         ["owner_id"],
         "the field declared as the caller names the caller, its sibling does not"
     );
@@ -438,13 +826,9 @@ CREATE POLICY p_tenant ON docs FOR UPDATE
 /// the moment the deployment declares it.
 #[test]
 fn translator_builder_names_the_caller_from_any_setting_declared_as_the_caller() {
-    let sql = r"
-CREATE TABLE rows_(id INTEGER PRIMARY KEY, tenant_id TEXT);
-ALTER TABLE rows_ ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON rows_ FOR SELECT USING (tenant_id = current_setting('app.tenant_id', true));
-";
-    let db = parse_schema(sql).expect("schema should parse");
-    let translator = TranslatorBuilder::new(deployment([caller("app.tenant_id")])).build();
+    let case = custom_caller_case();
+    let db = case.source().expect("schema should parse");
+    let translator = case.translator;
 
     let classified = translator.classify(&db);
     let using = classified[0]
@@ -461,13 +845,9 @@ CREATE POLICY p ON rows_ FOR SELECT USING (tenant_id = current_setting('app.tena
 /// name one setting and have to name one caller.
 #[test]
 fn translator_builder_folds_the_case_of_a_setting_name() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('APP.User_Id', true));
-";
-    let db = parse_schema(sql).expect("schema should parse");
-    let translator = TranslatorBuilder::new(deployment([caller("app.USER_ID")])).build();
+    let case = folded_setting_case();
+    let db = case.source().expect("schema should parse");
+    let translator = case.translator;
 
     let classified = translator.classify(&db);
     let using = classified[0]
@@ -482,25 +862,10 @@ CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('APP.User_I
 
 #[test]
 fn function_and_setting_names_use_separate_namespaces() {
-    let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, tenant_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (
-    tenant_id = current_setting('app.tenant_id', true)
-);
-";
-    let db = parse_schema(sql).expect("schema should parse");
-    let mut registry = FunctionRegistry::new();
-    registry.register_if_absent(
-        "app.tenant_id",
-        &FunctionSemantic::CurrentUserAccessor {
-            returns: "uuid".to_string(),
-        },
-    );
-    let classified = TranslatorBuilder::new(deployment([scalar("app.tenant_id")]))
-        .with_registry(registry)
-        .build()
-        .classify(&db);
+    let case = separate_namespaces_case();
+    let classified = case
+        .translator
+        .classify(&case.source().expect("schema should parse"));
     let using = classified[0]
         .using_classification()
         .expect("the policy has a USING clause");
@@ -516,10 +881,10 @@ CREATE POLICY p ON docs FOR SELECT USING (
 /// refused before anything is planned, naming the missing role.
 #[test]
 fn a_schema_without_the_deployments_roles_is_refused() {
-    let sql = "CREATE TABLE docs(id UUID PRIMARY KEY);";
-    let refused = translator_builder()
-        .build()
-        .translate(&parse_schema(sql).expect("schema should parse"))
+    let case = deployment_roles_case(false);
+    let refused = case
+        .translator
+        .translate(&case.source().expect("schema should parse"))
         .expect_err("the schema declares no role");
     assert!(
         matches!(refused, PlanningError::Deployment(_)),
@@ -530,10 +895,11 @@ fn a_schema_without_the_deployments_roles_is_refused() {
         "the refusal names the login role first, got: {refused}"
     );
 
-    let translator = translator_builder().build();
+    let case = deployment_roles_case(true);
+    let translator = &case.translator;
     assert_eq!(translator.deployment().login_role(), "app_login");
     translator
-        .translate(&db(sql))
+        .translate(&case.source().expect("schema should parse"))
         .expect("the same schema with the roles declared translates");
 }
 
@@ -544,19 +910,7 @@ fn declared(
     sql: &str,
     settings: Vec<SessionSetting>,
 ) -> Vec<(String, PatternClass, ConfidenceLevel)> {
-    let db = parse_schema(sql).expect("schema should parse");
-    let translator = TranslatorBuilder::new(caller_deployment_with(settings)).build();
-    translator
-        .classify(&db)
-        .into_iter()
-        .filter_map(|policy| {
-            let using = policy
-                .using_classification()
-                .or_else(|| policy.with_check_classification())?
-                .clone();
-            Some((policy.name().to_string(), using.pattern, using.confidence))
-        })
-        .collect()
+    classified_case(&settings_case("declared", sql.into(), settings))
 }
 
 /// `papers` read through `paper_shares`, the caller's held set read from the request.
@@ -576,14 +930,7 @@ CREATE POLICY p ON papers FOR SELECT USING (
 /// Inventory row 1 and `shares_read`: the caller's held set against a row column.
 #[test]
 fn a_declared_set_holds_the_rows_value() {
-    let sql = r"
-CREATE TABLE notes(id INT PRIMARY KEY, owner TEXT);
-ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON notes FOR SELECT USING (
-    owner = ANY(string_to_array(current_setting('app.subjects', true), ','))
-);
-";
-    let classified = declared(sql, vec![delimited_set("app.subjects", ",")]);
+    let classified = classified_case(&subject_set_case(SubjectDeclaration::Declared));
     assert!(
         matches!(
             &classified[0].1,
@@ -599,14 +946,7 @@ CREATE POLICY p ON notes FOR SELECT USING (
 /// whether a request may leave it unset included.
 #[test]
 fn a_read_carries_the_declaration_it_resolved_to() {
-    let sql = r"
-CREATE TABLE notes(id INT PRIMARY KEY, owner TEXT);
-ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON notes FOR SELECT USING (
-    owner = ANY(string_to_array(current_setting('app.subjects', true), ','))
-);
-";
-    let classified = declared(sql, vec![delimited_set("app.subjects", ",").may_be_unset()]);
+    let classified = classified_case(&subject_set_case(SubjectDeclaration::Optional));
     let PatternClass::P14RowValueInCallerSet(RowValueInCallerSet { source, .. }) = &classified[0].1
     else {
         panic!("a declared set, got {:?}", classified[0].1);
@@ -622,14 +962,7 @@ CREATE POLICY p ON notes FOR SELECT USING (
 /// delimiters.
 #[test]
 fn a_split_on_another_separator_than_declared_is_refused() {
-    let sql = r"
-CREATE TABLE notes(id INT PRIMARY KEY, owner TEXT);
-ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON notes FOR SELECT USING (
-    owner = ANY(string_to_array(current_setting('app.subjects', true), ';'))
-);
-";
-    let classified = declared(sql, vec![delimited_set("app.subjects", ",")]);
+    let classified = classified_case(&subject_set_case(SubjectDeclaration::WrongSeparator));
     let PatternClass::Unknown(UnclassifiedExpr { reason, .. }) = &classified[0].1 else {
         panic!(
             "a split on ';' of a set joined by ',' is refused, got {:?}",
@@ -649,27 +982,9 @@ CREATE POLICY p ON notes FOR SELECT USING (
 /// as a delimited string. Both spellings are the same database, so both must land alike.
 #[test]
 fn a_declared_set_inside_the_token_holds_the_rows_value() {
-    fn schema(clause: &str) -> String {
-        format!(
-            "CREATE TABLE documents(id UUID PRIMARY KEY, team_id TEXT);\n\
-             ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n\
-             CREATE POLICY p ON documents FOR SELECT USING ({clause});\n"
-        )
-    }
-    const CLAIM: &str = "jsonb_array_elements_text(\
-                         current_setting('request.jwt.claims')::jsonb -> 'teams')";
-
-    for (label, clause) in [
-        ("6a", format!("team_id IN (SELECT {CLAIM})")),
-        ("6c", format!("team_id = ANY (ARRAY(SELECT {CLAIM}))")),
-    ] {
-        let classified = declared(
-            &schema(&clause),
-            vec![json_setting(
-                "request.jwt.claims",
-                [(&["teams"], json_array())],
-            )],
-        );
+    for case in token_set_cases() {
+        let label = &case.name;
+        let classified = classified_case(&case);
         assert!(
             matches!(
                 &classified[0].1,
@@ -694,21 +1009,9 @@ fn a_declared_set_inside_the_token_holds_the_rows_value() {
 /// are the same database, so both must land alike.
 #[test]
 fn a_set_returning_wrapper_over_a_declared_setting_holds_the_rows_value() {
-    fn schema(clause: &str) -> String {
-        format!(
-            "CREATE TABLE documents(id UUID PRIMARY KEY, team_id TEXT);\n\
-             CREATE FUNCTION user_teams() RETURNS SETOF TEXT LANGUAGE sql STABLE\n\
-               AS 'SELECT unnest(string_to_array(current_setting(''app.teams'', true), '','')) ';\n\
-             ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n\
-             CREATE POLICY p ON documents FOR SELECT USING ({clause});\n"
-        )
-    }
-
-    for (label, clause) in [
-        ("8b", "team_id IN (SELECT user_teams())"),
-        ("8a", "team_id = ANY (ARRAY(SELECT user_teams()))"),
-    ] {
-        let classified = declared(&schema(clause), vec![delimited_set("app.teams", ",")]);
+    for case in wrapper_set_cases() {
+        let label = &case.name;
+        let classified = classified_case(&case);
         assert!(
             matches!(
                 &classified[0].1,
@@ -726,13 +1029,7 @@ fn a_set_returning_wrapper_over_a_declared_setting_holds_the_rows_value() {
 /// Inventory row 5: one request value against a row column.
 #[test]
 fn a_declared_scalar_equals_the_rows_value() {
-    let sql = r"
-CREATE TABLE tenants(id UUID PRIMARY KEY);
-CREATE TABLE documents(id UUID PRIMARY KEY, tenant_id UUID NOT NULL REFERENCES tenants(id));
-ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON documents FOR SELECT USING (tenant_id = current_setting('app.tenant_id')::uuid);
-";
-    let classified = declared(sql, vec![typed_scalar("app.tenant_id", DataType::Uuid)]);
+    let classified = classified_case(&tenant_scalar_case());
     assert!(
         matches!(
             &classified[0].1,
@@ -747,14 +1044,7 @@ CREATE POLICY p ON documents FOR SELECT USING (tenant_id = current_setting('app.
 /// Inventory row 10: a constant against the caller's held set, no row column at all.
 #[test]
 fn a_declared_set_holds_a_constant() {
-    let sql = r"
-CREATE TABLE audit_log(id UUID PRIMARY KEY, actor TEXT);
-ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON audit_log FOR SELECT USING (
-    'admin' = ANY(string_to_array(current_setting('app.roles', true), ','))
-);
-";
-    let classified = declared(sql, vec![delimited_set("app.roles", ",")]);
+    let classified = classified_case(&constant_set_case());
     assert!(
         matches!(
             &classified[0].1,
@@ -777,16 +1067,7 @@ fn aal_claim() -> SessionSetting {
 /// A declared field of the caller's token reached through its helper function.
 #[test]
 fn a_declared_claim_field_equals_a_constant_through_its_wrapper() {
-    let sql = r"
-CREATE TABLE users(id UUID PRIMARY KEY);
-CREATE TABLE documents(id UUID PRIMARY KEY, owner_id UUID NOT NULL REFERENCES users(id));
-CREATE FUNCTION jwt() RETURNS JSONB LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''request.jwt.claims'')::jsonb';
-ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON documents AS RESTRICTIVE FOR SELECT
-    USING ((SELECT jwt() ->> 'aal') = 'aal2');
-";
-    let classified = declared(sql, vec![aal_claim()]);
+    let classified = classified_case(&wrapped_claim_case());
     assert!(
         matches!(
             &classified[0].1,
@@ -802,13 +1083,7 @@ CREATE POLICY p ON documents AS RESTRICTIVE FOR SELECT
 /// declaration and cannot disagree.
 #[test]
 fn a_declared_claim_field_is_reached_through_either_spelling() {
-    let sql = r"
-CREATE TABLE documents(id UUID PRIMARY KEY, owner_id UUID);
-ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON documents FOR SELECT
-    USING (current_setting('request.jwt.claims')::jsonb ->> 'aal' = 'aal2');
-";
-    let classified = declared(sql, vec![aal_claim()]);
+    let classified = classified_case(&inline_claim_case());
     assert!(
         matches!(
             &classified[0].1,
@@ -823,14 +1098,7 @@ CREATE POLICY p ON documents FOR SELECT
 /// so.
 #[test]
 fn an_undeclared_key_still_yields_unknown() {
-    let sql = r"
-CREATE TABLE notes(id INT PRIMARY KEY, owner TEXT);
-ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON notes FOR SELECT USING (
-    owner = ANY(string_to_array(current_setting('app.subjects', true), ','))
-);
-";
-    let classified = declared(sql, Vec::new());
+    let classified = classified_case(&subject_set_case(SubjectDeclaration::Undeclared));
     assert!(
         matches!(
             &classified[0].1,
@@ -846,7 +1114,7 @@ CREATE POLICY p ON notes FOR SELECT USING (
 /// is a request-completed gate on the parent, keyed by the sharing row's parent column.
 #[test]
 fn a_declared_set_inside_a_membership_subquery_grants_through_the_parent() {
-    let classified = declared(PAPER_SHARES, vec![delimited_set("app.subjects", ",")]);
+    let classified = classified_case(&membership_set_case(true));
     assert!(
         matches!(
             &classified[0].1,
@@ -873,7 +1141,7 @@ fn a_declared_set_inside_a_membership_subquery_grants_through_the_parent() {
 /// where a deployment said so.
 #[test]
 fn an_undeclared_set_inside_a_membership_subquery_yields_unknown() {
-    let classified = declared(PAPER_SHARES, Vec::new());
+    let classified = classified_case(&membership_set_case(false));
     assert!(
         matches!(
             &classified[0].1,
@@ -890,18 +1158,7 @@ fn an_undeclared_set_inside_a_membership_subquery_yields_unknown() {
 /// that way would declare grant keys to be users and hand them every row.
 #[test]
 fn an_uncorrelated_subquery_testing_a_declared_set_is_refused() {
-    let sql = r"
-CREATE TABLE papers (id INT PRIMARY KEY, owner TEXT);
-CREATE TABLE grants_table (grant_key TEXT);
-ALTER TABLE papers ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON papers FOR SELECT USING (
-    EXISTS (
-        SELECT 1 FROM grants_table g
-        WHERE g.grant_key = ANY(string_to_array(current_setting('app.subjects', true), ','))
-    )
-);
-";
-    let classified = declared(sql, vec![delimited_set("app.subjects", ",")]);
+    let classified = classified_case(&uncorrelated_set_case());
     assert!(
         matches!(
             &classified[0].1,
@@ -918,15 +1175,7 @@ CREATE POLICY p ON papers FOR SELECT USING (
 /// are produced and contributes nothing. Refusing the pair is pure over-denial.
 #[test]
 fn a_redundant_caller_is_known_check_leaves_the_ownership_half() {
-    let sql = r"
-CREATE TABLE users(id UUID PRIMARY KEY);
-CREATE TABLE docs(id UUID PRIMARY KEY, user_id UUID NOT NULL REFERENCES users(id));
-CREATE FUNCTION uid() RETURNS UUID LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''request.jwt.claim.sub'')::uuid';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (uid() IS NOT NULL AND uid() = user_id);
-";
-    let classified = declared(sql, vec![claim_sub_declared_uuid()]);
+    let classified = classified_case(&known_caller_case());
     assert!(
         matches!(
             &classified[0].1,
@@ -974,19 +1223,11 @@ fn claim_sub_declared_uuid() -> SessionSetting {
 /// translation's results and reload them without re-planning.
 #[test]
 fn output_types_round_trip_through_serde() {
-    let sql = r"
-CREATE TABLE users(id UUID PRIMARY KEY);
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID NOT NULL REFERENCES users(id));
-CREATE FUNCTION auth_uid() RETURNS UUID LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.user_id'')::uuid';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner_id = auth_uid());
-";
-    let translation =
-        TranslatorBuilder::new(deployment([typed_caller("app.user_id", DataType::Uuid)]))
-            .build()
-            .translate(&db(sql))
-            .expect("translation should plan");
+    let case = serialization_case();
+    let translation = case
+        .translator
+        .translate(&case.source().expect("schema should parse"))
+        .expect("translation should plan");
 
     let notes = translation.notes().to_vec();
     let json = serde_json::to_string(&notes).expect("notes serialize");
@@ -1017,4 +1258,45 @@ fn the_request_time_parameter_rejects_names_cel_cannot_read() {
             "{name:?} must be rejected for request time"
         );
     }
+}
+
+fn uuid_array_accessor_case() -> CatalogCase {
+    catalog_case(
+        "uuid_array_accessor",
+        format!(
+            "{}{}",
+            crate::support::deployment::ROLES,
+            r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID[]);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE FUNCTION listed_ids_accessor() RETURNS UUID[]
+  LANGUAGE sql STABLE
+  AS 'SELECT current_setting(''app.current_user_id'')::uuid[]';
+CREATE POLICY p ON docs FOR SELECT USING (owner_id = listed_ids_accessor());
+"
+        ),
+        translator_builder().build(),
+    )
+}
+
+fn registry_deployment_case() -> CatalogCase {
+    catalog_case(
+        "registry_deployment",
+        format!(
+            "{}{}",
+            crate::support::deployment::ROLES,
+            r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE FUNCTION oauth_token() RETURNS UUID LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+CREATE POLICY p ON docs FOR SELECT USING (owner_id = oauth_token());
+"
+        ),
+        TranslatorBuilder::new(deployment([caller("tenant.current_user_uuid")]))
+            .with_registry_json(
+                r#"{"oauth_token": {"kind":"current_user_accessor","returns":"uuid"}}"#,
+            )
+            .expect("registry json should parse")
+            .build(),
+    )
 }

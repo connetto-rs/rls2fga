@@ -53,16 +53,28 @@ fn constant_truth(expr: &Expr) -> Option<bool> {
             target: InTarget::List(list),
             negated,
             global: false,
-        } => {
-            let probe = text_constant(expr)?;
-            let mut found = false;
-            for item in list {
-                found |= text_constant(item)? == probe;
-            }
-            Some(found != *negated)
-        }
+        } => constant_membership(expr, list, *negated),
+        Expr::AnyOp {
+            left,
+            compare_op: BinaryOperator::Eq,
+            right,
+            ..
+        } => match right.as_ref() {
+            Expr::Array(array) => constant_membership(left, &array.elem, false),
+            _ => None,
+        },
         _ => None,
     }
+}
+
+/// Membership of one text constant in a list of text constants.
+fn constant_membership(expression: &Expr, list: &[Expr], negated: bool) -> Option<bool> {
+    let probe = text_constant(expression)?;
+    let mut found = false;
+    for item in list {
+        found |= text_constant(item)? == probe;
+    }
+    Some(found != negated)
 }
 
 /// `expr` with every comparison between text constants replaced by its truth. Borrowed
@@ -119,6 +131,11 @@ mod tests {
             ("'reader'::name = 'reader'", "true"),
             ("'reader' IN ('writer', 'reader')", "true"),
             ("'reader' NOT IN ('writer', 'reader')", "false"),
+            (
+                "'reader' = ANY (ARRAY['writer'::TEXT, 'reader'::TEXT])",
+                "true",
+            ),
+            ("'reader' = ANY (ARRAY['writer'::TEXT])", "false"),
             ("owner = 'x' OR 'reader' = 'writer'", "owner = 'x' OR false"),
         ] {
             assert_eq!(folded(written), read, "{written}");
@@ -137,6 +154,10 @@ mod tests {
             long_name.as_str(),
             "'reader' ILIKE 'READER'",
             "'reader' IN ('writer', owner)",
+            "'reader' = ANY (ARRAY['reader', NULL])",
+            "'reader' = ANY (ARRAY['reader', owner])",
+            "'reader' = ANY (ARRAY['reader '::CHAR(7)])",
+            "'rea' = ANY (ARRAY['reader']::VARCHAR(3)[])",
             "'1' < '2'",
         ] {
             assert_eq!(folded(sql), parse_expr(sql).to_string(), "{sql}");

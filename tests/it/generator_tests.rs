@@ -6,6 +6,84 @@ use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::{ActionAnswer, ActionStatement};
 
 use crate::support;
+use crate::support::catalog::CatalogCase;
+
+const ROLE_PRIVILEGES: [(&str, &str, bool); 13] = [
+    ("MEMBER", "", true),
+    ("USAGE", "", true),
+    ("SET", "", true),
+    ("MEMBER WITH ADMIN OPTION", "", false),
+    ("MEMBER WITH ADMIN OPTION", " WITH ADMIN OPTION", true),
+    ("USAGE WITH ADMIN OPTION", " WITH ADMIN OPTION", true),
+    ("SET WITH ADMIN OPTION", " WITH ADMIN OPTION", true),
+    ("MEMBER", " WITH INHERIT FALSE", true),
+    ("USAGE", " WITH INHERIT FALSE", false),
+    ("SET", " WITH SET FALSE", false),
+    ("usage", "", true),
+    (" MEMBER ", "", true),
+    ("member with admin option", " WITH ADMIN OPTION", true),
+];
+const UNKNOWN_PRIVILEGES: [&str; 3] = ["'MEMBER WITH GRANT OPTION'", "'nonsense'", "some_column"];
+
+fn generation_case(name: &str, schema: &str) -> CatalogCase {
+    CatalogCase {
+        name: format!("generator/{name}"),
+        schema: format!("{}{schema}", support::deployment::ROLES),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
+}
+
+fn membership_privilege_case(privilege: &str, grant_options: &str) -> CatalogCase {
+    generation_case(
+        &format!("privilege/{privilege}/{grant_options}"),
+        &format!(
+            r"
+CREATE ROLE editor NOLOGIN;
+GRANT editor TO app_user{grant_options};
+CREATE TABLE docs (id TEXT PRIMARY KEY);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_select ON docs FOR SELECT
+    USING (pg_has_role(current_user, 'editor', '{privilege}'));
+"
+        ),
+    )
+}
+
+fn unknown_privilege_case(privilege: &str) -> CatalogCase {
+    generation_case(
+        &format!("unknown_privilege/{privilege}"),
+        &format!(
+            r"
+CREATE TABLE docs (id TEXT PRIMARY KEY, some_column TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_select ON docs FOR SELECT
+    USING (pg_has_role(current_user, 'editor', {privilege}));
+"
+        ),
+    )
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
+    let mut cases = vec![
+        schema_collision_tables_get_disambiguated_type_names_case(),
+        role_membership_case(),
+        missing_role_case(),
+        two_privileges_case(),
+    ];
+    cases.extend(
+        ROLE_PRIVILEGES
+            .into_iter()
+            .map(|(privilege, grant_options, _)| {
+                membership_privilege_case(privilege, grant_options)
+            }),
+    );
+    cases.extend(UNKNOWN_PRIVILEGES.into_iter().map(unknown_privilege_case));
+    cases
+}
 
 fn fixture_model_and_tuples(
     fixture: &str,
@@ -33,20 +111,8 @@ fn schema_collision_tables_get_disambiguated_type_names() {
     // Two schema-qualified tables that canonicalize to the same base name must receive
     // distinct OpenFGA type names.  The generator should append a stable hex suffix to
     // the colliding entry and emit a TranslationNote describing the collision.
-    let sql = r"
-CREATE SCHEMA app;
-CREATE SCHEMA auth;
-CREATE TABLE app.users (id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE app.users ENABLE ROW LEVEL SECURITY;
-CREATE POLICY app_users_select ON app.users FOR SELECT
-    USING (owner_id = current_setting('app.user_id', true));
-
-CREATE TABLE auth.users (id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE auth.users ENABLE ROW LEVEL SECURITY;
-CREATE POLICY auth_users_select ON auth.users FOR SELECT
-    USING (owner_id = current_setting('app.user_id', true));
-";
-    let db = support::deployment::db(sql);
+    let case = schema_collision_tables_get_disambiguated_type_names_case();
+    let db = case.source().expect("schema parses");
     let registry = FunctionRegistry::new();
     let (classified, registry) = policy_classifier::classify_policies_with_effective_registry(
         &db,
@@ -98,7 +164,7 @@ fn constant_fixtures_answer_their_reads_locally() {
         let (classified, db, registry) = support::try_load_fixture_classified(fixture);
         let outputs = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
         assert_eq!(
-            support::footgun::action_answer(&outputs, "docs", ActionStatement::Select),
+            support::footgun::action_answer(outputs.translation(), "docs", ActionStatement::Select),
             Some(&expected),
             "{fixture}"
         );
@@ -108,10 +174,7 @@ fn constant_fixtures_answer_their_reads_locally() {
 // ── Gap 1: the role gate, a constant for `pg_has_role` and a walked scope for
 // the role accessor ────────────────────────────────────────────────────────────
 
-/// `pg_has_role` names roles, so the schema's role memberships decide it before any row
-/// is read, and the policy grants exactly what they say.
-#[test]
-fn pg_has_role_is_the_constant_the_memberships_decide() {
+fn role_membership_case() -> CatalogCase {
     let sql = r"
 CREATE ROLE editor NOLOGIN;
 GRANT editor TO app_user;
@@ -120,7 +183,14 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_select ON docs FOR SELECT
     USING (pg_has_role(current_user, 'editor', 'MEMBER'));
 ";
-    let (classified, db, registry) = support::classify_sql(sql, None);
+    generation_case("role_membership", sql)
+}
+
+#[test]
+fn pg_has_role_is_the_constant_the_memberships_decide() {
+    let case = role_membership_case();
+    let db = case.source().expect("schema parses");
+    let (classified, registry) = case.translator.classify_with_effective_registry(&db);
     let pattern = &classified[0]
         .using_classification()
         .expect("USING classifies")
@@ -134,23 +204,27 @@ CREATE POLICY docs_select ON docs FOR SELECT
     );
     let model = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
     assert_eq!(
-        support::footgun::action_answer(&model, "docs", ActionStatement::Select),
+        support::footgun::action_answer(model.translation(), "docs", ActionStatement::Select),
         Some(&ActionAnswer::Unrestricted),
         "the membership admits every row"
     );
 }
 
-/// The same call about a role the schema never creates cannot be answered, so it is
-/// refused and the table stays closed.
-#[test]
-fn a_pg_has_role_about_a_role_the_schema_never_creates_refuses() {
+fn missing_role_case() -> CatalogCase {
     let sql = r"
 CREATE TABLE docs (id UUID PRIMARY KEY, title TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_select ON docs FOR SELECT
     USING (pg_has_role(current_user, 'editor', 'MEMBER'));
 ";
-    let (classified, db, registry) = support::classify_sql(sql, None);
+    generation_case("missing_role", sql)
+}
+
+#[test]
+fn a_pg_has_role_about_a_role_the_schema_never_creates_refuses() {
+    let case = missing_role_case();
+    let db = case.source().expect("schema parses");
+    let (classified, registry) = case.translator.classify_with_effective_registry(&db);
     let pattern = &classified[0]
         .using_classification()
         .expect("USING classifies")
@@ -177,37 +251,10 @@ CREATE POLICY docs_select ON docs FOR SELECT
 #[test]
 fn each_pg_has_role_privilege_answers_from_its_own_membership() {
     let mut complaints = Vec::new();
-    for (privilege, grant_options, expected) in [
-        ("MEMBER", "", true),
-        ("USAGE", "", true),
-        ("SET", "", true),
-        ("MEMBER WITH ADMIN OPTION", "", false),
-        // All three admin spellings are one answer: PostgreSQL ignores the kind once the
-        // admin option is asked about.
-        ("MEMBER WITH ADMIN OPTION", " WITH ADMIN OPTION", true),
-        ("USAGE WITH ADMIN OPTION", " WITH ADMIN OPTION", true),
-        ("SET WITH ADMIN OPTION", " WITH ADMIN OPTION", true),
-        // A member granted without inheritance holds `MEMBER` and not `USAGE`, one
-        // granted with `SET FALSE` holds `MEMBER` and not `SET`.
-        ("MEMBER", " WITH INHERIT FALSE", true),
-        ("USAGE", " WITH INHERIT FALSE", false),
-        ("SET", " WITH SET FALSE", false),
-        // Case and surrounding space do not change the answer in PostgreSQL either.
-        ("usage", "", true),
-        (" MEMBER ", "", true),
-        ("member with admin option", " WITH ADMIN OPTION", true),
-    ] {
-        let sql = format!(
-            r"
-CREATE ROLE editor NOLOGIN;
-GRANT editor TO app_user{grant_options};
-CREATE TABLE docs (id TEXT PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_select ON docs FOR SELECT
-    USING (pg_has_role(current_user, 'editor', '{privilege}'));
-"
-        );
-        let (classified, _db, _registry) = support::classify_sql(&sql, None);
+    for (privilege, grant_options, expected) in ROLE_PRIVILEGES {
+        let case = membership_privilege_case(privilege, grant_options);
+        let database = case.source().expect("schema parses");
+        let classified = case.translator.classify(&database);
         let pattern = &classified[0]
             .using_classification()
             .expect("USING classifies")
@@ -230,10 +277,7 @@ CREATE POLICY docs_select ON docs FOR SELECT
     assert!(complaints.is_empty(), "{}", complaints.join("\n"));
 }
 
-/// Two policies asking about different privileges of one role each decide their own
-/// constant, so a grant beside a denial composes into the action each one guards.
-#[test]
-fn two_privileges_of_one_role_each_decide_their_own_constant() {
+fn two_privileges_case() -> CatalogCase {
     let sql = r"
 CREATE ROLE editor NOLOGIN;
 GRANT editor TO app_user;
@@ -244,8 +288,19 @@ CREATE POLICY docs_read ON docs FOR SELECT
 CREATE POLICY docs_admin ON docs FOR DELETE
     USING (pg_has_role(current_user, 'editor', 'MEMBER WITH ADMIN OPTION'));
 ";
-    let (classified, db, registry) = support::classify_sql(sql, None);
-    let dsl = support::plan_at(classified, &db, &registry, ConfidenceLevel::B).model();
+    generation_case("two_privileges", sql)
+}
+
+#[test]
+fn two_privileges_of_one_role_each_decide_their_own_constant() {
+    let case = two_privileges_case();
+    let database = case.source().expect("schema parses");
+    let dsl = case
+        .translator
+        .translate(&database)
+        .expect("translation plans")
+        .outputs_accepting_gaps()
+        .model();
 
     assert_eq!(
         support::footgun::relation_definition(&dsl, "docs", "can_select").as_deref(),
@@ -264,17 +319,15 @@ CREATE POLICY docs_admin ON docs FOR DELETE
 /// literal cannot be known at all.
 #[test]
 fn a_pg_has_role_privilege_the_crate_cannot_read_falls_closed() {
-    for privilege in ["'MEMBER WITH GRANT OPTION'", "'nonsense'", "some_column"] {
-        let sql = format!(
-            r"
-CREATE TABLE docs (id TEXT PRIMARY KEY, some_column TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_select ON docs FOR SELECT
-    USING (pg_has_role(current_user, 'editor', {privilege}));
-"
-        );
-        let (classified, db, registry) = support::classify_sql(&sql, None);
-        let dsl = support::plan_at(classified, &db, &registry, ConfidenceLevel::B).model();
+    for privilege in UNKNOWN_PRIVILEGES {
+        let case = unknown_privilege_case(privilege);
+        let database = case.source().expect("schema parses");
+        let dsl = case
+            .translator
+            .translate(&database)
+            .expect("translation plans")
+            .outputs_accepting_gaps()
+            .model();
         assert_eq!(
             support::footgun::relation_definition(&dsl, "docs", "can_select").as_deref(),
             Some("no_access"),
@@ -473,4 +526,31 @@ fn generate_connetto_capability_model_and_tuples() {
         &support::try_load_fixture_registry("connetto_capability"),
         ConfidenceLevel::B,
     );
+}
+
+fn schema_collision_tables_get_disambiguated_type_names_case() -> CatalogCase {
+    CatalogCase {
+        name: "generator_tests/schema_collision_tables_get_disambiguated_type_names".into(),
+        schema: format!(
+            "{}{}",
+            support::deployment::ROLES,
+            r"
+CREATE SCHEMA app;
+CREATE SCHEMA auth;
+CREATE TABLE app.users (id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE app.users ENABLE ROW LEVEL SECURITY;
+CREATE POLICY app_users_select ON app.users FOR SELECT
+    USING (owner_id = current_setting('app.user_id', true));
+
+CREATE TABLE auth.users (id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE auth.users ENABLE ROW LEVEL SECURITY;
+CREATE POLICY auth_users_select ON auth.users FOR SELECT
+    USING (owner_id = current_setting('app.user_id', true));
+"
+        ),
+        translator: support::deployment::translator_builder()
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+        session_time_zone: None,
+    }
 }

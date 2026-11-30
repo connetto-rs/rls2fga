@@ -9,11 +9,13 @@ use rls2fga::classifier::patterns::ClassifiedPolicy;
 use rls2fga::generator::tuple_generator::{TupleCondition, TupleRow, TupleRowError};
 use rls2fga::generator::well_known::deny_relation;
 use rls2fga::parser::sql_parser::ParserDB;
-use rls2fga::translator::Outputs;
+use rls2fga::translator::{Outputs, Translator};
 use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::{records_from_row, Record, RecordDerivation};
 
 use crate::support;
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+use crate::support::catalog::CatalogCase;
 use crate::support::row;
 
 const OWNERSHIP: &str = "
@@ -32,15 +34,29 @@ fn ownership_db() -> ParserDB {
     support::deployment::db(OWNERSHIP)
 }
 
-fn ownership_outputs(db: &ParserDB) -> Outputs {
+fn ownership_translator() -> Translator {
     support::deployment::translator_builder()
         .with_min_confidence(ConfidenceLevel::B)
         .with_registry_json(ACCESSOR_REGISTRY)
         .expect("the registry should parse")
         .build()
+}
+
+fn ownership_outputs(db: &ParserDB) -> Outputs {
+    ownership_translator()
         .translate(db)
         .expect("translation should plan")
         .outputs_accepting_gaps()
+}
+
+#[cfg(all(not(target_os = "windows"), feature = "client"))]
+pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
+    vec![CatalogCase {
+        name: "tuple_row/ownership".into(),
+        schema: format!("{}{OWNERSHIP}", support::deployment::ROLES),
+        translator: ownership_translator(),
+        session_time_zone: None,
+    }]
 }
 
 fn qualified_tenant_setting() -> (Vec<ClassifiedPolicy>, ParserDB, FunctionRegistry) {
