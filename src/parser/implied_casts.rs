@@ -14,7 +14,7 @@ use core::ops::ControlFlow;
 use sql_traits::errors::LookupError;
 use sql_traits::prelude::{ExpressionScope, SemanticProofs};
 use sql_traits::utils::scalar_family::ScalarFamily;
-use sql_values::postgres::{ConstExpr, PgValue, ShowType};
+use sql_values::postgres::{BuiltinType, ConstExpr, PgValue, ShowType};
 use sqlparser::ast::{
     helpers::attached_token::AttachedToken, ArgMode, BinaryOperator, CastKind, DataType, Expr,
     Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget,
@@ -24,9 +24,9 @@ use sqlparser::ast::{
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 use sqlparser_canonicalize::SemanticContext;
 use sqlparser_expr_eval::{
-    coerce, evaluate, evaluate_with_facts, Coercion, Context, Evaluation, EvaluationSettings,
-    Guarantees, MembershipCoercions, MembershipElement, OperatorCoercions, PatternCoercions,
-    QuantifiedCoercions, QuantifiedElements, RangeCoercions, Type, Volatility,
+    coerce, evaluate, evaluate_with_facts, Coercion, CoercionStep, Context, Evaluation,
+    EvaluationSettings, Guarantees, MembershipCoercions, MembershipElement, OperatorCoercions,
+    PatternCoercions, QuantifiedCoercions, QuantifiedElements, RangeCoercions, Type, Volatility,
 };
 
 use crate::classifier::recognizers::unparenthesize;
@@ -385,23 +385,78 @@ impl<DB: DatabaseLike> Visitor for References<'_, '_, '_, DB> {
 fn constant_expression<Handle: Clone + Ord + core::fmt::Debug>(
     value: &Evaluation<Handle>,
 ) -> Option<Expr> {
-    if value.may_raise() {
-        return None;
-    }
     let Type::Builtin(target) = value.ty()? else {
         return None;
     };
-    let output = match value.constant() {
-        Some(PgValue::Text(value)) => Some(alloc::borrow::Cow::Borrowed(value.as_str())),
-        Some(PgValue::Boolean(value)) => {
-            Some(alloc::borrow::Cow::Borrowed(if *value { "t" } else { "f" }))
-        }
-        Some(value) => Some(alloc::borrow::Cow::Owned(value.to_string())),
-        None if value.is_always_null() => None,
-        None => return None,
+    builtin_literal(constant_output(value)?.as_deref(), *target)
+}
+
+/// The constant a written literal cast evaluates to, spelled as `PostgreSQL` stores it. A
+/// domain's constant is the literal of its base type under a cast to the domain, and an
+/// enumeration's is its label under a cast to the enumeration. Another catalog type's
+/// output is not proved, so its cast is kept as written.
+fn stored_constant<C: SemanticContext>(context: &C, value: &Evaluation<C::Type>) -> Option<Expr> {
+    let target = value.ty()?;
+    let Type::Catalog(_) = target else {
+        return constant_expression(value);
     };
+    let output = constant_output(value)?;
+    let cast = |literal: Expr, data_type: &Type<C::Type>| {
+        Some(Expr::Cast {
+            kind: CastKind::DoubleColon,
+            expr: Box::new(literal),
+            data_type: context.type_spelling(data_type).ok()??.into_owned(),
+            format: None,
+        })
+    };
+    let label = |enumeration: &Type<C::Type>| {
+        let Type::Catalog(handle) = enumeration else {
+            return None;
+        };
+        context.enum_labels(handle)?;
+        let label = Expr::value(output.as_deref().map_or(Value::Null, |label| {
+            Value::SingleQuotedString(label.to_string())
+        }));
+        cast(label, enumeration)
+    };
+    match target.base(context) {
+        alloc::borrow::Cow::Borrowed(enumeration) => label(enumeration),
+        alloc::borrow::Cow::Owned(Type::Builtin(base)) => {
+            cast(builtin_literal(output.as_deref(), base)?, target)
+        }
+        alloc::borrow::Cow::Owned(base) => cast(label(&base)?, target),
+    }
+}
+
+/// The text output of the constant `value` holds, `Some(None)` for a null, `None` when
+/// `value` may raise or holds no known constant.
+#[expect(
+    clippy::option_option,
+    reason = "an unproved constant, a proved null and a proved output are three readings"
+)]
+fn constant_output<Handle: Clone + Ord + core::fmt::Debug>(
+    value: &Evaluation<Handle>,
+) -> Option<Option<alloc::borrow::Cow<'_, str>>> {
+    if value.may_raise() {
+        return None;
+    }
+    match value.constant() {
+        Some(PgValue::Text(value)) => Some(Some(alloc::borrow::Cow::Borrowed(value.as_str()))),
+        Some(PgValue::Boolean(value)) => Some(Some(alloc::borrow::Cow::Borrowed(if *value {
+            "t"
+        } else {
+            "f"
+        }))),
+        Some(value) => Some(Some(alloc::borrow::Cow::Owned(value.to_string()))),
+        None if value.is_always_null() => Some(None),
+        None => None,
+    }
+}
+
+/// The literal of `output` read as the built-in `target`, as `PostgreSQL` deparses it.
+fn builtin_literal(output: Option<&str>, target: BuiltinType) -> Option<Expr> {
     Parser::new(&PostgreSqlDialect {})
-        .try_with_sql(&ConstExpr::new(output.as_deref(), *target, ShowType::IfNeeded).to_string())
+        .try_with_sql(&ConstExpr::new(output, target, ShowType::IfNeeded).to_string())
         .ok()?
         .parse_expr()
         .ok()
@@ -688,54 +743,85 @@ impl VisitorMut for Replace {
 
 /// `expression` with every written cast of a literal replaced by the constant the catalog
 /// proves `PostgreSQL` stores for it, so `'A0EE...'::uuid` reads as its lower-case output
-/// and `INTERVAL '90 minutes'` as `'01:30:00'::interval`.
+/// and `INTERVAL '90 minutes'` as `'01:30:00'::interval`. Each cast is read on its own, as
+/// the facts of the whole clause leave out the casts inside its subqueries.
 fn folded_literal_casts<DB: DatabaseLike>(
     mut expression: Expr,
     table: &DB::Table,
     database: &DB,
 ) -> Expr {
     let mut replacements = BTreeMap::new();
-    if let Ok(mut proofs) = SemanticProofs::for_expression(
+    // A type outside `pg_catalog` is spelled as the deparse reads it on the search path.
+    let path: Vec<(&str, bool)> = database.search_path().collect();
+    if let Ok(mut proofs) = SemanticProofs::for_expression_deparsed_on_path(
         &expression,
         &ExpressionScope::Table(table),
         database,
         IdentifierCase::AsWritten,
+        &path,
     ) {
         let mut view = proofs.view();
-        if let Ok(facts) = evaluate_with_facts(
-            &expression,
-            &PostgreSqlDialect {},
-            &sqlparser_expr_eval::PostgreSqlOptions::default(),
-            &mut view,
-            &Guarantees::new(),
-            EvaluationSettings::default(),
-        ) {
-            let _ = sqlparser::ast::visit_expressions(&expression, |occurrence| {
-                if matches!(
+        let _ = sqlparser::ast::visit_expressions(&expression, |occurrence| {
+            if matches!(
+                occurrence,
+                Expr::Cast { .. } | Expr::TypedString(_) | Expr::Interval(_)
+            ) && matches!(
+                peel_noting_casts(occurrence, |_| {}),
+                Expr::Value(_) | Expr::TypedString(_) | Expr::Interval(_)
+            ) {
+                if let Ok(facts) = evaluate_with_facts(
                     occurrence,
-                    Expr::Cast { .. } | Expr::TypedString(_) | Expr::Interval(_)
-                ) && matches!(
-                    peel_noting_casts(occurrence, |_| {}),
-                    Expr::Value(_) | Expr::TypedString(_) | Expr::Interval(_)
+                    &PostgreSqlDialect {},
+                    &sqlparser_expr_eval::PostgreSqlOptions::default(),
+                    &mut view,
+                    &Guarantees::new(),
+                    EvaluationSettings::default(),
                 ) {
                     if let Some(node) = facts.get(occurrence) {
                         if node.volatility() == Volatility::Immutable
                             || view.stores_constant(occurrence).unwrap_or(false)
+                            || read_before_domain_check(&mut view, occurrence)
                         {
-                            if let Some(constant) = constant_expression(node.base()) {
+                            if let Some(constant) = stored_constant(&view, node.base()) {
                                 replacements.insert(core::ptr::from_ref(occurrence), constant);
                             }
                         }
                     }
                 }
-                ControlFlow::<()>::Continue(())
-            });
-        }
+            }
+            ControlFlow::<()>::Continue(())
+        });
     }
     if !replacements.is_empty() {
         let _ = VisitMut::visit(&mut expression, &mut Replace(replacements));
     }
     expression
+}
+
+/// Whether `occurrence` casts a quoted literal to a domain through immutable steps before
+/// the domain's check. `PostgreSQL` reads the literal when it parses the clause and keeps
+/// only the check, which it stores as the cast to the domain.
+fn read_before_domain_check<C: Context>(context: &mut C, occurrence: &Expr) -> bool {
+    let Expr::Cast { expr, .. } = occurrence else {
+        return false;
+    };
+    if !matches!(
+        expr.as_ref(),
+        Expr::Value(ValueWithSpan {
+            value: Value::SingleQuotedString(_),
+            ..
+        })
+    ) {
+        return false;
+    }
+    let Ok(Some(mut plan)) =
+        context.explicit_cast(occurrence, &Type::Builtin(BuiltinType::Unknown))
+    else {
+        return false;
+    };
+    matches!(plan.steps.pop(), Some(CoercionStep::DomainCheck { .. }))
+        && sqlparser_expr_eval::coercion_volatility(context, &plan)
+            .is_ok_and(|volatility| volatility == Volatility::Immutable)
 }
 
 /// `expression` with every cast over an `ARRAY[...]` constructor the catalog proves
@@ -1901,6 +1987,89 @@ mod tests {
         assert_ne!(
             rewritten_using(&schema("id <> ANY (SELECT doc_id FROM members)")),
             membership
+        );
+    }
+
+    /// `PostgreSQL` names each output of a subquery in a clause and prints the name it
+    /// figures, quoted as `quote_identifier` quotes it, except for a column of that very
+    /// name and the `?column?` of an expression it names nothing. The stored names are
+    /// the ones `pg_get_expr` printed on `PostgreSQL` 18.7.
+    #[test]
+    fn a_subquery_output_reads_with_the_name_postgres_prints() {
+        let schema = |clause: &str| {
+            format!(
+                "CREATE TABLE docs (id INT PRIMARY KEY, name TEXT, \"Weird\" INT);
+                 CREATE FUNCTION f() RETURNS INT LANGUAGE sql STABLE AS 'SELECT 1';
+                 CREATE POLICY p ON docs USING ({clause});"
+            )
+        };
+        for (written, stored) in [
+            ("id = (SELECT f())", "id = ( SELECT f() AS f)"),
+            (
+                "id = ANY (ARRAY(SELECT f()))",
+                "id = ANY (ARRAY( SELECT f() AS f))",
+            ),
+            (
+                "name = (SELECT x.\"Weird\"::text FROM docs x)",
+                "name = (SELECT x.\"Weird\"::text AS \"Weird\" FROM docs x)",
+            ),
+            (
+                "name = (SELECT coalesce(x.name, x.name) FROM docs x)",
+                "name = (SELECT COALESCE(x.name, x.name) AS \"coalesce\" FROM docs x)",
+            ),
+            (
+                "name = (SELECT current_user)",
+                "name = (SELECT CURRENT_USER AS \"current_user\")",
+            ),
+            (
+                "EXISTS (SELECT EXISTS (SELECT 1))",
+                "EXISTS (SELECT EXISTS (SELECT 1) AS \"exists\")",
+            ),
+            (
+                "id IN (SELECT x.id AS id FROM docs x)",
+                "id IN (SELECT x.id FROM docs x)",
+            ),
+            (
+                "id = (SELECT x.id + 1 AS \"?column?\" FROM docs x)",
+                "id = (SELECT x.id + 1 FROM docs x)",
+            ),
+            (
+                "id = (SELECT (SELECT x.id FROM docs x))",
+                "id = (SELECT (SELECT x.id FROM docs x) AS id)",
+            ),
+        ] {
+            assert_eq!(
+                rewritten_using(&schema(written)),
+                rewritten_using(&schema(stored)),
+                "`{written}`"
+            );
+        }
+        assert_ne!(
+            rewritten_using(&schema("id = (SELECT x.id AS \"Odd\" FROM docs x)")),
+            rewritten_using(&schema("id = (SELECT x.id FROM docs x)"))
+        );
+    }
+
+    /// `PostgreSQL` reads a literal cast to a domain with its base type's input and stores
+    /// it as that literal under a cast to the domain, as `pg_get_expr` printed on
+    /// `PostgreSQL` 18.7.
+    #[test]
+    fn a_literal_cast_to_a_domain_reads_as_its_base_literal_under_the_domain() {
+        let schema = |clause: &str| {
+            format!(
+                "CREATE TYPE doc_role AS ENUM ('read', 'write');
+                 CREATE DOMAIN doc_role_domain AS doc_role;
+                 CREATE TABLE docs (id TEXT PRIMARY KEY);
+                 CREATE FUNCTION within(min_role doc_role_domain) RETURNS SETOF TEXT
+                 LANGUAGE sql STABLE AS $$ SELECT NULL::text $$;
+                 CREATE POLICY p ON docs USING ({clause});"
+            )
+        };
+        assert_eq!(
+            rewritten_using(&schema("id IN (SELECT within('write'::doc_role_domain))")),
+            rewritten_using(&schema(
+                "id IN (SELECT within('write'::doc_role::doc_role_domain) AS within)"
+            ))
         );
     }
 

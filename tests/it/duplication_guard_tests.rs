@@ -1071,11 +1071,14 @@ fn every_cast_peel_routes_through_the_shared_peeler() {
             "src/classifier/recognizers/subquery/mod.rs",
             "membership_exists_from_in_subquery",
         ),
+        // Read the direct operand of one cast.
+        ("src/parser/implied_casts.rs", "read_before_domain_check"),
         // Build casts.
         ("src/classifier/function_outputs.rs", "assigned_value"),
         ("src/parser/implied_casts.rs", "converted_operand"),
         ("src/parser/implied_casts.rs", "converted_array"),
         ("src/parser/implied_casts.rs", "folded_literal_casts"),
+        ("src/parser/implied_casts.rs", "stored_constant"),
         ("src/parser/implied_casts.rs", "pushed_constructor_casts"),
         ("src/parser/implied_casts.rs", "post_visit_expr"),
         ("src/parser/deparsed.rs", "post_visit_expr"),
