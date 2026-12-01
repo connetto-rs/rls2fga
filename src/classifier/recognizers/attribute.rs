@@ -1233,9 +1233,9 @@ pub(crate) fn column_comparison<DB: DatabaseLike>(
             return Some(Err(ColumnComparisonRefusal::Collations {
                 comparison: expr.to_string(),
                 column,
-                column_collation: named.name().to_string(),
+                column_collation: crate::parser::names::displayed_collation(&named),
                 other,
-                other_collation: other_named.name().to_string(),
+                other_collation: crate::parser::names::displayed_collation(&other_named),
             }));
         }
     }

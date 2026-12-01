@@ -61,9 +61,7 @@ fn immutable_row_expression<DB: DatabaseLike>(
     column: &mut Option<ColumnName>,
 ) -> Option<Expr> {
     match expr {
-        Expr::Nested(inner) => Some(Expr::Nested(Box::new(immutable_row_expression(
-            inner, db, registry, column,
-        )?))),
+        Expr::Nested(inner) => immutable_row_expression(inner, db, registry, column),
         Expr::Value(value) => matches!(
             value.value,
             Value::SingleQuotedString(_) | Value::Number(..) | Value::Boolean(_)
@@ -108,7 +106,7 @@ fn immutable_row_expression<DB: DatabaseLike>(
 }
 
 /// `call`'s name qualified by the schema of every function it reaches with `arguments`
-/// arguments, left unqualified where the schema leaves those functions on the search path.
+/// arguments, `public` for a function its declaration names no schema for.
 ///
 /// `None` where the call reaches nothing the schema knows, reaches a function not declared
 /// `IMMUTABLE`, or reaches functions of more than one schema, whose choice the search path
@@ -124,16 +122,17 @@ fn immutable_call_name<DB: DatabaseLike>(
     let written_schema = written
         .schema()
         .map(|schema| stored_identifier(schema, written.schema_is_quoted()));
-    let mut reached: Vec<Option<String>> = Vec::new();
+    let mut reached: Vec<String> = Vec::new();
     for function in db.functions() {
         let declared = function.target_name();
-        let declared_schema = declared
-            .schema()
-            .map(|schema| stored_identifier(schema, declared.schema_is_quoted()).into_owned());
+        let declared_schema = declared.schema().map_or_else(
+            || "public".to_string(),
+            |schema| stored_identifier(schema, declared.schema_is_quoted()).into_owned(),
+        );
         if function.stored_name() != name
             || written_schema
                 .as_deref()
-                .is_some_and(|schema| declared_schema.as_deref() != Some(schema))
+                .is_some_and(|schema| declared_schema != schema)
             || !function.accepts_argument_count(arguments)
         {
             continue;
@@ -147,11 +146,10 @@ fn immutable_call_name<DB: DatabaseLike>(
     if rest.iter().any(|other| other != schema) {
         return None;
     }
-    let name = Ident::with_quote('"', name);
-    Some(ObjectName::from(match schema {
-        Some(schema) => vec![Ident::with_quote('"', schema.as_str()), name],
-        None => vec![name],
-    }))
+    Some(ObjectName::from(vec![
+        Ident::with_quote('"', schema.as_str()),
+        Ident::with_quote('"', name),
+    ]))
 }
 
 #[cfg(test)]

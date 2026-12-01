@@ -1,6 +1,6 @@
 #[cfg(not(feature = "std"))]
 use crate::no_std_prelude::*;
-use crate::parser::names::{lookup_table_id, stored_identifier};
+use crate::parser::names::{displayed_collation, lookup_table_id};
 use crate::parser::sql_parser::{
     ColumnCollation, ColumnLike, DataTypeLike, DatabaseLike, ForeignKeyLike, IndexLike,
     TableIndexLike, TableLike,
@@ -8,7 +8,6 @@ use crate::parser::sql_parser::{
 use crate::types::ColumnKind;
 use crate::types::{ColumnName, TableId};
 use core::num::NonZeroU32;
-use sql_traits::structs::TargetName;
 use sql_traits::utils::scalar_family::ScalarFamily;
 
 /// SQL tables a user principal conventionally lives in, most specific first.
@@ -206,17 +205,7 @@ pub(crate) fn key_collation_refusal<DB: DatabaseLike>(
             return None;
         }
         Ok(ColumnCollation::Named(named)) => {
-            if let Some((identity, schema)) = named
-                .postgres_resolution()
-                .and_then(|identity| identity.schema().map(|schema| (identity, schema)))
-            {
-                let name = stored_identifier(identity.name(), identity.name_is_quoted());
-                let schema = stored_identifier(schema, identity.schema_is_quoted());
-                let identity = TargetName::new(&name, true).with_schema(&schema, true);
-                format!("the collation {identity}")
-            } else {
-                format!("the collation {}", named.name())
-            }
+            format!("the collation {}", displayed_collation(&named))
         }
         Ok(ColumnCollation::Unknown) | Err(_) => "a collation the schema does not resolve".into(),
     };
