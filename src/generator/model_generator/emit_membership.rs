@@ -1995,7 +1995,10 @@ fn helper_call_relation<DB: DatabaseLike>(
             Some(combine_union(kept)?)
         }
     };
-    let name = helper_call_relation_name(&call.function, call.arguments.iter().chain(&call.labels));
+    let name = helper_call_relation_name(
+        &call.function,
+        call.arguments.iter().chain(&call.item).chain(&call.labels),
+    );
     // The walk names the rows it reached, which the selection keeps some of under `name`.
     let (reached_name, kept) = match kept {
         None => (name, None),
@@ -3576,20 +3579,29 @@ fn reached_pairs<DB: DatabaseLike>(
 
 /// The relation holding whoever the call `pairs` makes returns a pair to, at the labels it
 /// is read at, `sharable_grants_reader` for the pairs `authz.sharable_grants()` returns
-/// beside `'reader'`.
+/// beside `'reader'`, and `resources_with_reader_organizations` for the pairs the item
+/// `organizations` of `authz.resources_with('reader')` holds.
 fn pairs_relation_name(pairs: &HelperPairs) -> String {
-    helper_call_relation_name(&pairs.function, pairs.arguments.iter().chain(&pairs.labels))
+    helper_call_relation_name(
+        &pairs.function,
+        pairs
+            .arguments
+            .iter()
+            .chain(&pairs.item)
+            .chain(&pairs.labels),
+    )
 }
 
 /// The type named after the call `pairs` makes and `suffix`, `capped_kinds_reader_pair`
 /// for the pairs `authz.capped_kinds('reader')` returns.
 fn cap_type_name(pairs: &HelperPairs, suffix: &str, table_types: &TableTypes) -> TypeName {
-    let call = helper_call_relation_name(&pairs.function, &pairs.arguments);
+    let call =
+        helper_call_relation_name(&pairs.function, pairs.arguments.iter().chain(&pairs.item));
     let base = canonical_fga_type_name(&format!("{call}_{suffix}"));
     if table_types.claims(&base) {
         let mut key = pairs.function.clone();
-        for argument in &pairs.arguments {
-            source_key_part(&mut key, argument);
+        for part in pairs.arguments.iter().chain(&pairs.item) {
+            source_key_part(&mut key, part);
         }
         return canonical_fga_type_name(&format!("{base}_{}", stable_hex_suffix(&key)));
     }
@@ -4635,7 +4647,7 @@ fn grant_relation_exprs<DB: DatabaseLike>(
                 &mut key,
                 &helper_call_relation_name(
                     &call.function,
-                    call.arguments.iter().chain(&call.labels),
+                    call.arguments.iter().chain(&call.item).chain(&call.labels),
                 ),
             );
         }

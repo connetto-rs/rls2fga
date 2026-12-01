@@ -39,11 +39,11 @@ use crate::parser::names::{
     table_identity,
 };
 use crate::parser::sql_parser::{
-    ArmCondition, CalledArm, CallerGate, CapOperand, CheckConstraintLike, ColumnLike,
+    ArmCondition, BodyItem, CalledArm, CallerGate, CapOperand, CheckConstraintLike, ColumnLike,
     ComparisonOperands, DataTypeLike, DatabaseLike, Deployment, EnumerationKind, ForeignKeyLike,
     FunctionLike, GrantArm, GrantedTo, HelperArm, HelperSet, JoinedRow, ParentArm, Restriction,
-    Returned, RowCap, SessionSetting, SettingComparison, SettingContent, SettingPresence,
-    SettingValue, TableLike, TimeBound, TimeComparison, UnsetSetting, WalkArm,
+    Returned, RowCap, SessionSetting, SetSource, SettingComparison, SettingContent,
+    SettingPresence, SettingValue, TableLike, TimeBound, TimeComparison, UnsetSetting, WalkArm,
 };
 use crate::types::{ColumnKind, ColumnName, RequestNormalization, TypeName};
 use sql_traits::errors::{HelperSetError, LookupError};
@@ -856,7 +856,13 @@ fn row_in_helper_pairs<DB: DatabaseLike>(
     db: &DB,
     registry: &FunctionRegistry,
 ) -> Result<RowInHelperPairs, HelperRefusal> {
-    let (pairs, rows) = helper_pairs(&Capped::Policy, function, values, set, None, db, registry)?;
+    let (pairs, rows) = helper_pairs(
+        &Capped::Policy,
+        &ReadSet::called(function, values, set),
+        None,
+        db,
+        registry,
+    )?;
     let declared = function.returned_columns(db).map(|(_, declared)| declared);
     row_in_pairs(
         operands.iter().zip(declared),
@@ -1053,7 +1059,7 @@ fn row_in_labelled_rows<DB: DatabaseLike>(
                     labels,
                 };
                 let call = helper_call(
-                    (function, values, set),
+                    &ReadSet::called(function, values, set),
                     &selection,
                     column,
                     level,
@@ -1071,9 +1077,7 @@ fn row_in_labelled_rows<DB: DatabaseLike>(
             LabelledKeys::Pairs(declared) => {
                 let (pairs, rows) = helper_pairs(
                     &Capped::Policy,
-                    function,
-                    values,
-                    set,
+                    &ReadSet::called(function, values, set),
                     Some(&labels),
                     db,
                     registry,
@@ -1671,7 +1675,7 @@ fn declared_helper<'db, DB: DatabaseLike>(
         labels: Vec::new(),
     };
     let call = helper_call(
-        (function, &values, &set),
+        &ReadSet::called(function, &values, &set),
         &selection,
         &column,
         &named,
@@ -1913,8 +1917,8 @@ fn label_columns<DB: DatabaseLike>(set: &HelperSet<'_, DB>, width: usize, db: &D
                 }
             }
             HelperArm::Called(called) => {
-                let width = called.function().returned_columns(db).count().max(1);
-                let labelled_by_callee = label_columns(called.set(), width, db);
+                let read = ReadSet::read(called.source(), called.set());
+                let labelled_by_callee = label_columns(read.set, read.width(db), db);
                 for (column, returned) in labelled.iter_mut().zip(called.returned()) {
                     *column |= match returned {
                         Returned::Labels(_) => true,
@@ -1930,6 +1934,88 @@ fn label_columns<DB: DatabaseLike>(set: &HelperSet<'_, DB>, width: usize, db: &D
     labelled
 }
 
+/// The rows a set holds, read from `function` called with `arguments`, or from `item` of
+/// its body where the set is one, as the model names them.
+struct ReadSet<'a, 'db, DB: DatabaseLike> {
+    /// The helper called, or the one whose body declares `item`.
+    function: &'db DB::Function,
+    /// The arguments the helper is answered for.
+    arguments: &'a [Value],
+    /// The item of the helper's body the rows come from, `None` for the rows the helper
+    /// returns.
+    item: Option<&'a BodyItem<'db, DB>>,
+    /// The rows.
+    set: &'a HelperSet<'db, DB>,
+}
+
+impl<'a, 'db, DB: DatabaseLike> ReadSet<'a, 'db, DB> {
+    /// The rows `set` holds, the ones a policy's call of `function` with `arguments`
+    /// returns.
+    fn called(
+        function: &'db DB::Function,
+        arguments: &'a [Value],
+        set: &'a HelperSet<'db, DB>,
+    ) -> Self {
+        Self {
+            function,
+            arguments,
+            item: None,
+            set,
+        }
+    }
+
+    /// The rows `set` holds, the ones an arm reads from `source`.
+    fn read(source: &'a SetSource<'db, DB>, set: &'a HelperSet<'db, DB>) -> Self {
+        let (call, item) = match source {
+            SetSource::Helper(call) => (call, None),
+            SetSource::Item(item) => (item.helper(), Some(item)),
+        };
+        Self {
+            function: call.function(),
+            arguments: call.arguments(),
+            item,
+            set,
+        }
+    }
+
+    /// How many columns each row holds.
+    fn width(&self, db: &DB) -> usize {
+        match self.item {
+            Some(item) => item.columns().len(),
+            None => self.function.returned_columns(db).count(),
+        }
+        .max(1)
+    }
+
+    /// The item's name as `PostgreSQL` stores it.
+    fn item_name(&self) -> Option<String> {
+        self.item
+            .map(|item| stored_identifier(item.name(), item.name_is_quoted()).into_owned())
+    }
+
+    /// Where the rows come from as a refusal names it, the helper, or the item and the
+    /// helper declaring it.
+    fn named(&self, registry: &FunctionRegistry) -> String {
+        let helper = registry.resolved_target_name(&self.function.target_name());
+        match self.item {
+            Some(item) => format!("{} of {helper}", item.name()),
+            None => helper,
+        }
+    }
+
+    /// Refuses the rows unless the helper they come from is declared, read in a body of
+    /// `function`.
+    fn declared(&self, function: &str, registry: &FunctionRegistry) -> Result<(), HelperRefusal> {
+        if registry.declares_helper(self.function) {
+            return Ok(());
+        }
+        Err(HelperRefusal::UndeclaredCallee {
+            function: function.to_string(),
+            called: registry.resolved_target_name(&self.function.target_name()),
+        })
+    }
+}
+
 /// One call and what it returns at `selection`, read at `named`, the table whose rows
 /// `compared` names, else at the first table along `named`'s keys whose rows the call
 /// returns.
@@ -1938,7 +2024,7 @@ fn label_columns<DB: DatabaseLike>(set: &HelperSet<'_, DB>, width: usize, db: &D
 /// the keys of a table `named` extends, as an ownable's key is a resource's, is read at
 /// that table.
 fn helper_call<DB: DatabaseLike>(
-    call: (&DB::Function, &[Value], &HelperSet<'_, DB>),
+    call: &ReadSet<'_, '_, DB>,
     selection: &Selection,
     compared: &ColumnName,
     named: &TableId,
@@ -1970,15 +2056,15 @@ fn helper_call<DB: DatabaseLike>(
 /// column holding labels, so the keys it returns at a label are the ones its rows pair
 /// with that label.
 fn helper_call_at<DB: DatabaseLike>(
-    (function, arguments, set): (&DB::Function, &[Value], &HelperSet<'_, DB>),
+    read: &ReadSet<'_, '_, DB>,
     selection: &Selection,
     compared: &ColumnName,
     level: &TableId,
     db: &DB,
     registry: &FunctionRegistry,
 ) -> Result<HelperCall, HelperRefusal> {
-    let name = registry.resolved_target_name(&function.target_name());
-    let labelled = label_columns(set, function.returned_columns(db).count().max(1), db);
+    let name = registry.resolved_target_name(&read.function.target_name());
+    let labelled = label_columns(read.set, read.width(db), db);
     if labelled.get(selection.key) != Some(&false) {
         return Err(HelperRefusal::LabelledKey { function: name });
     }
@@ -2026,8 +2112,8 @@ fn helper_call_at<DB: DatabaseLike>(
         )?;
         Ok::<_, HelperRefusal>(Some((returned, lowered)))
     };
-    let mut arms = Vec::with_capacity(set.arms().len());
-    for arm in set.arms() {
+    let mut arms = Vec::with_capacity(read.set.arms().len());
+    for arm in read.set.arms() {
         let (returned, arm) = match arm {
             HelperArm::Grant(grant) => {
                 let Some((returned, lowered)) = grant_at(grant)? else {
@@ -2058,7 +2144,8 @@ fn helper_call_at<DB: DatabaseLike>(
         on_level(returned)?;
         arms.push(arm);
     }
-    let reselected = set
+    let reselected = read
+        .set
         .selection()
         .map(|kept| {
             kept.iter()
@@ -2073,7 +2160,8 @@ fn helper_call_at<DB: DatabaseLike>(
         .transpose()?;
     Ok(HelperCall {
         function: name,
-        arguments: arguments.iter().map(ToString::to_string).collect(),
+        arguments: read.arguments.iter().map(ToString::to_string).collect(),
+        item: read.item_name(),
         labels: selection
             .labels
             .iter()
@@ -2111,13 +2199,8 @@ fn called_call<DB: DatabaseLike>(
     db: &DB,
     registry: &FunctionRegistry,
 ) -> Result<Option<HelperCall>, HelperRefusal> {
-    let helper = called.function();
-    if !registry.declares_helper(helper) {
-        return Err(HelperRefusal::UndeclaredCallee {
-            function: function.to_string(),
-            called: registry.resolved_target_name(&helper.target_name()),
-        });
-    }
+    let read = ReadSet::read(called.source(), called.set());
+    read.declared(function, registry)?;
     let Some(selected) = selection.of(function, called.returned())? else {
         return Ok(None);
     };
@@ -2134,15 +2217,7 @@ fn called_call<DB: DatabaseLike>(
         key: selected.key,
         labels,
     };
-    helper_call_at(
-        (helper, called.arguments(), called.set()),
-        &selection,
-        compared,
-        level,
-        db,
-        registry,
-    )
-    .map(Some)
+    helper_call_at(&read, &selection, compared, level, db, registry).map(Some)
 }
 
 /// Whether every key of `table` is a key of `level`, its one-column key referencing
@@ -2239,20 +2314,15 @@ fn helper_parent<DB: DatabaseLike>(
     db: &DB,
     registry: &FunctionRegistry,
 ) -> Result<HelperParent, HelperRefusal> {
-    let called = parent.function();
-    if !registry.declares_helper(called) {
-        return Err(HelperRefusal::UndeclaredCallee {
-            function: function.to_string(),
-            called: registry.resolved_target_name(&called.target_name()),
-        });
-    }
+    let read = ReadSet::read(parent.source(), parent.set());
+    read.declared(function, registry)?;
     let edges = helper_edges::<DB>(parent.table(), &[parent.key()], &[parent.column()]);
     let compared = ColumnName::from_stored(parent.column().stored_column_name());
     // Without a foreign key the parent is the table the called set covers.
     let referenced = rows_named_by(parent.table(), parent.column(), db)?
         .unwrap_or_else(|| table_identity(parent.parent_table()));
     let call = helper_call(
-        (called, parent.arguments(), parent.set()),
+        &read,
         &Selection::default(),
         &compared,
         &referenced,
@@ -2397,17 +2467,12 @@ fn helper_grant<DB: DatabaseLike>(
     let grantee = match grant.granted_to() {
         GrantedTo::Request(compared) => request_grantee(function, table, compared, registry)?,
         GrantedTo::Set(set) => {
-            let called = set.function();
-            if !registry.declares_helper(called) {
-                return Err(HelperRefusal::UndeclaredCallee {
-                    function: function.to_string(),
-                    called: registry.resolved_target_name(&called.target_name()),
-                });
-            }
+            let read = ReadSet::read(set.source(), set.set());
+            read.declared(function, registry)?;
             let grantee_column = ColumnName::from_stored(set.column().stored_column_name());
             let named = compared_rows(table, set.column(), set.set(), db)?;
             let call = helper_call(
-                (called, set.arguments(), set.set()),
+                &read,
                 &Selection::default(),
                 &grantee_column,
                 &named,
@@ -2728,17 +2793,12 @@ fn declared_exclusion<'db, DB: DatabaseLike>(
     registry: &FunctionRegistry,
     named: impl FnOnce() -> Result<TableId, HelperRefusal>,
 ) -> Result<DeclaredHelper, HelperRefusal> {
-    let called = excluded.function();
-    if !registry.declares_helper(called) {
-        return Err(HelperRefusal::UndeclaredCallee {
-            function: function.to_string(),
-            called: registry.resolved_target_name(&called.target_name()),
-        });
-    }
+    let read = ReadSet::read(excluded.source(), excluded.set());
+    read.declared(function, registry)?;
     let compared = ColumnName::from_stored(column.stored_column_name());
     let nullable = |source| HelperRefusal::NullableExclusion {
         function: function.to_string(),
-        excluded: registry.resolved_target_name(&called.target_name()),
+        excluded: read.named(registry),
         source: Box::new(source),
     };
     if column.is_nullable(db) != Ok(false) {
@@ -2748,7 +2808,7 @@ fn declared_exclusion<'db, DB: DatabaseLike>(
         }));
     }
     let call = helper_call(
-        (called, excluded.arguments(), excluded.set()),
+        &read,
         &Selection::default(),
         &compared,
         &named()?,
@@ -3270,7 +3330,7 @@ fn uncapped<DB: DatabaseLike>(
         Some(cap) => Err(HelperRefusal::Capped {
             function: function.to_string(),
             table: table_identity(grant.table()).to_string(),
-            cap: registry.resolved_target_name(&cap.function().target_name()),
+            cap: ReadSet::read(cap.source(), cap.set()).named(registry),
         }),
     }
 }
@@ -3302,7 +3362,7 @@ fn unjoined<DB: DatabaseLike>(
         Some(excluded) => Err(HelperRefusal::Excluding {
             function: function.to_string(),
             table: table(),
-            excluded: registry.resolved_target_name(&excluded.function().target_name()),
+            excluded: ReadSet::read(excluded.source(), excluded.set()).named(registry),
         }),
     }
 }
@@ -3443,15 +3503,10 @@ fn within_call<DB: DatabaseLike>(
     db: &DB,
     registry: &FunctionRegistry,
 ) -> Result<HelperCall, HelperRefusal> {
-    let called = cap.function();
-    if !registry.declares_helper(called) {
-        return Err(HelperRefusal::UndeclaredCallee {
-            function: function.to_string(),
-            called: registry.resolved_target_name(&called.target_name()),
-        });
-    }
+    let read = ReadSet::read(cap.source(), cap.set());
+    read.declared(function, registry)?;
     helper_call_at(
-        (called, cap.arguments(), cap.set()),
+        &read,
         &Selection::default(),
         &ColumnName::from_stored(object.stored_column_name()),
         level,
@@ -3463,12 +3518,8 @@ fn within_call<DB: DatabaseLike>(
 /// The call a cap or an exclusion of pairs compares a row's operands with, and the rows it
 /// keeps.
 struct PairsCall<'a, 'db, DB: DatabaseLike> {
-    /// The helper returning the pairs.
-    function: &'db DB::Function,
-    /// The arguments the row's arm passes to it.
-    arguments: &'a [Value],
-    /// What it returns for them.
-    set: &'a HelperSet<'db, DB>,
+    /// The rows holding the pairs, and where they come from.
+    read: ReadSet<'a, 'db, DB>,
     /// The operands naming each row's pair, one per column the helper returns.
     operands: &'a [CapOperand<'db, DB>],
     /// The setting whose absence lifts a cap.
@@ -3481,9 +3532,7 @@ impl<'a, 'db, DB: DatabaseLike> PairsCall<'a, 'db, DB> {
     /// The call `cap` keeps the rows within.
     fn within(cap: &'a RowCap<'db, DB>) -> Self {
         Self {
-            function: cap.function(),
-            arguments: cap.arguments(),
-            set: cap.set(),
+            read: ReadSet::read(cap.source(), cap.set()),
             operands: cap.operands(),
             lift: cap.lift(),
             keeps: CapKeeps::Within,
@@ -3496,9 +3545,7 @@ impl<'a, 'db, DB: DatabaseLike> PairsCall<'a, 'db, DB> {
         operands: &'a [CapOperand<'db, DB>],
     ) -> Self {
         Self {
-            function: excluded.function(),
-            arguments: excluded.arguments(),
-            set: excluded.set(),
+            read: ReadSet::read(excluded.source(), excluded.set()),
             operands,
             lift: None,
             keeps: CapKeeps::Outside,
@@ -3569,16 +3616,10 @@ fn paired_cap<'db, DB: DatabaseLike, L>(
     registry: &FunctionRegistry,
     link: impl FnOnce(&PairedCap<'_, 'db, DB>) -> Result<L, HelperRefusal>,
 ) -> Result<(HelperPairs, L, Option<DeclaredSource>), HelperRefusal> {
-    let called = call.function;
-    if !registry.declares_helper(called) {
-        return Err(HelperRefusal::UndeclaredCallee {
-            function: function.to_string(),
-            called: registry.resolved_target_name(&called.target_name()),
-        });
-    }
+    call.read.declared(function, registry)?;
     let nullable = |source| HelperRefusal::NullableExclusion {
         function: function.to_string(),
-        excluded: registry.resolved_target_name(&called.target_name()),
+        excluded: call.read.named(registry),
         source: Box::new(source),
     };
     if call.keeps == CapKeeps::Outside {
@@ -3594,15 +3635,7 @@ fn paired_cap<'db, DB: DatabaseLike, L>(
         }
     }
     let capped = Capped::Helper(function.to_string());
-    let (pairs, rows) = helper_pairs(
-        &capped,
-        called,
-        call.arguments,
-        call.set,
-        None,
-        db,
-        registry,
-    )?;
+    let (pairs, rows) = helper_pairs(&capped, &call.read, None, db, registry)?;
     if call.keeps == CapKeeps::Outside {
         if let Some(source) = nullable_pairs(&pairs, db) {
             return Err(nullable(source));
@@ -3637,32 +3670,29 @@ fn paired_cap<'db, DB: DatabaseLike, L>(
     Ok((pairs, link, lift))
 }
 
-/// The pairs `called` returns for `arguments`, each read from the arm of `set` returning
-/// it, through each of the arm's rows where the arm joins them, from the edge row a walk
-/// adds it through, or from the pairs of a declared helper an arm calls, beside the grant
-/// arms, the called helpers' among them, for the checks pairing operands with their
-/// columns.
+/// The pairs `read` holds, each read from the arm of its set returning it, through each
+/// of the arm's rows where the arm joins them, from the edge row a walk adds it through,
+/// or from the pairs of a declared helper an arm calls, beside the grant arms, the called
+/// helpers' among them, for the checks pairing operands with their columns.
 ///
 /// `labels` reads a helper returning labels at the label each column it lists holds, and
 /// at any label in every other column of labels, the pairs then being the columns holding
 /// none. A cap reads no labels, its pairs every column the helper returns.
 fn helper_pairs<'set, 'db, DB: DatabaseLike>(
     capped: &Capped,
-    called: &DB::Function,
-    arguments: &[Value],
-    set: &'set HelperSet<'db, DB>,
+    read: &ReadSet<'set, 'db, DB>,
     labels: Option<&[(usize, Value)]>,
     db: &DB,
     registry: &FunctionRegistry,
 ) -> Result<(HelperPairs, Vec<PairArm<'set, 'db, DB>>), HelperRefusal> {
-    let name = registry.resolved_target_name(&called.target_name());
-    let keys = labels.map(|labels| pair_columns(called, set, labels, db));
+    let name = registry.resolved_target_name(&read.function.target_name());
+    let keys = labels.map(|labels| pair_columns(read, labels, db));
     let selected = labels.unwrap_or_default();
-    let mut arms = Vec::with_capacity(set.arms().len());
-    let mut rows = Vec::with_capacity(set.arms().len());
+    let mut arms = Vec::with_capacity(read.set.arms().len());
+    let mut rows = Vec::with_capacity(read.set.arms().len());
     let mut walked = Vec::new();
     let mut calls = Vec::new();
-    for arm in set.arms() {
+    for arm in read.set.arms() {
         let grant = match arm {
             HelperArm::Grant(grant) => grant,
             HelperArm::Walk(walk) => {
@@ -3707,13 +3737,8 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
     }
     let mut called_pairs = Vec::with_capacity(calls.len());
     for call in calls {
-        let helper = call.function();
-        if !registry.declares_helper(helper) {
-            return Err(HelperRefusal::UndeclaredCallee {
-                function: name,
-                called: registry.resolved_target_name(&helper.target_name()),
-            });
-        }
+        let called = ReadSet::read(call.source(), call.set());
+        called.declared(&name, registry)?;
         let Some((columns, read)) =
             pair_at(call.returned(), keys.as_deref(), selected, (capped, &name))?
         else {
@@ -3732,7 +3757,7 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
             continue;
         }
         called_labels.sort_unstable_by_key(|(position, _)| *position);
-        let called_keys = labels.map(|_| pair_columns(helper, call.set(), &called_labels, db));
+        let called_keys = labels.map(|_| pair_columns(&called, &called_labels, db));
         let returned = match &called_keys {
             None => columns,
             Some(called_keys) => columns
@@ -3743,9 +3768,7 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
         };
         let (pairs, called_rows) = helper_pairs(
             capped,
-            helper,
-            call.arguments(),
-            call.set(),
+            &called,
             labels.map(|_| called_labels.as_slice()),
             db,
             registry,
@@ -3779,7 +3802,8 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
     Ok((
         HelperPairs {
             function: name,
-            arguments: arguments.iter().map(ToString::to_string).collect(),
+            arguments: read.arguments.iter().map(ToString::to_string).collect(),
+            item: read.item_name(),
             labels: selected
                 .iter()
                 .map(|(_, label)| label.to_string())
@@ -3792,17 +3816,14 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
     ))
 }
 
-/// The positions of the columns `function` returns that no arm of `set`, its rows, returns
-/// labels in and `labels` reads no label in, the columns of its pairs where it is read at
-/// `labels`.
+/// The positions of the columns `read` holds that no arm of its set returns labels in
+/// and `labels` reads no label in, the columns of its pairs where it is read at `labels`.
 fn pair_columns<DB: DatabaseLike>(
-    function: &DB::Function,
-    set: &HelperSet<'_, DB>,
+    read: &ReadSet<'_, '_, DB>,
     labels: &[(usize, Value)],
     db: &DB,
 ) -> Vec<usize> {
-    let width = function.returned_columns(db).count().max(1);
-    label_columns(set, width, db)
+    label_columns(read.set, read.width(db), db)
         .iter()
         .enumerate()
         .filter(|(position, labelled)| {
