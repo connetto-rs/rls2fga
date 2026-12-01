@@ -793,7 +793,7 @@ fn with_typed_operands<DB: DatabaseLike>(
                     target: InTarget::Subquery(_),
                     ..
                 } => {
-                    if let Some(coercions) = view
+                    if let Some(converted) = view
                         .quantified_coercions(occurrence)
                         .ok()
                         .flatten()
@@ -802,12 +802,11 @@ fn with_typed_operands<DB: DatabaseLike>(
                                 && coercions.array.is_none()
                                 && matches!(coercions.elements, QuantifiedElements::Whole)
                         })
-                    {
-                        if let Some(converted) =
+                        .and_then(|coercions| {
                             converted_tested(&materialized(expr, &replacements), coercions.left)
-                        {
-                            replacements.insert(core::ptr::from_ref(&**expr), converted);
-                        }
+                        })
+                    {
+                        replacements.insert(core::ptr::from_ref(&**expr), converted);
                     }
                     None
                 }
@@ -1439,6 +1438,29 @@ impl VisitorMut for Restore<'_> {
 mod tests {
     use super::*;
     use crate::parser::sql_parser::{parse_schema, PolicyLike, TargetName};
+
+    /// A row proof converts only a row constructor with one field per conversion, so a proof
+    /// that fits no such row leaves the operand as written.
+    #[test]
+    fn a_row_proof_converts_only_a_row_it_fits() {
+        let parsed = |operand: &str| {
+            sqlparser::parser::Parser::new(&sqlparser::dialect::PostgreSqlDialect {})
+                .try_with_sql(operand)
+                .and_then(|mut parser| parser.parse_expr())
+                .expect("the operand parses")
+        };
+        let proof = QuantifiedOperand::Row(&[None, None]);
+        for operand in ["(a, b, c)", "ROW(a => 1, b)", "a"] {
+            assert!(
+                converted_tested(&parsed(operand), proof).is_none(),
+                "{operand}"
+            );
+        }
+        assert_eq!(
+            converted_tested(&parsed("ROW(a, b)"), proof).map(|row| row.to_string()),
+            Some("(a, b)".to_string())
+        );
+    }
 
     #[test]
     fn proved_text_operands_preserve_trailing_blanks() {
