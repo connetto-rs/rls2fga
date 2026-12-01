@@ -150,14 +150,17 @@ CREATE POLICY d ON docs USING (can_read(id));
 
 #[test]
 fn a_body_the_schema_cannot_show_leaves_the_policy_unresolved() {
-    let translation = translate(
+    let translation = support::deployment::db(
         "
 CREATE TABLE docs (id INT PRIMARY KEY, owner_id INT);
 CREATE FUNCTION allowed(u INT) RETURNS BOOLEAN LANGUAGE c AS 'access', 'allowed';
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY d ON docs USING (allowed(owner_id));
 ",
-    );
+    )
+    .parser_only("External C library access is unavailable")
+    .translate(&translator())
+    .expect("translation should plan");
     let entry = entry(&translation, "d");
     assert_eq!(reads(entry), ["public.docs"]);
     assert!(
@@ -302,14 +305,17 @@ CREATE POLICY d ON docs USING (owner = current_setting('app.user_id'));
 
 #[test]
 fn a_relation_name_the_catalog_cannot_look_up_leaves_the_policy_unresolved() {
-    let translation = translate(
+    let translation = support::deployment::db(
         "
 CREATE TABLE docs (id INT PRIMARY KEY);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY d ON docs
   USING (id IN (SELECT doc_id FROM elsewhere.public.extra.members));
 ",
-    );
+    )
+    .parser_only("Relation name has four components")
+    .translate(&translator())
+    .expect("translation should plan");
     let entry = entry(&translation, "d");
     assert_eq!(reads(entry), ["public.docs"]);
     assert!(

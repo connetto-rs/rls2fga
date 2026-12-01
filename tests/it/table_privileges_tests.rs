@@ -758,10 +758,10 @@ REVOKE UPDATE ON docs FROM app_owner;
 /// Inherited privileges reach acting roles.
 #[test]
 fn grants_reach_the_acting_roles_through_their_inherited_roles() {
-    let planned = privilege_case(
-        Vec::new(),
-        &["anon", "authenticated"],
+    let database = Schema::parse(
         "
+CREATE ROLE app_login LOGIN NOINHERIT;
+CREATE ROLE keeper NOLOGIN;
 CREATE ROLE anon NOLOGIN;
 CREATE ROLE authenticated NOLOGIN;
 CREATE ROLE writers NOLOGIN;
@@ -774,7 +774,14 @@ GRANT SELECT ON docs TO anon, authenticated;
 GRANT INSERT ON docs TO writers;
 GRANT UPDATE ON docs TO ghost, authenticated;
 ",
-    );
+    )
+    .expect("the schema parses")
+    .parser_only("Table grant names undeclared role ghost");
+    let deployment = Deployment::new("app_login", ["anon", "authenticated"], Vec::new())
+        .expect("a valid test deployment");
+    let planned = database
+        .translate(&TranslatorBuilder::new(deployment).build())
+        .expect("the translation plans");
     assert!(admits(&planned, "docs", ActionStatement::Select));
     assert!(admits(&planned, "docs", ActionStatement::Insert));
     assert!(admits(&planned, "docs", ActionStatement::Update));

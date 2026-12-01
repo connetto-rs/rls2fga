@@ -12,6 +12,7 @@ use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::{NoteSeverity, TranslationNote};
 use sqlparser::ast::DataType;
 
+use crate::support::catalog::Schema;
 use crate::support::deployment::{deployment, typed_caller};
 use crate::support::footgun::{db_of, relation_denies};
 
@@ -28,8 +29,11 @@ fn translator(min_confidence: ConfidenceLevel) -> Translator {
 
 /// The classified USING pattern of the one policy on `docs`.
 fn docs_using_pattern(sql: &str) -> PatternClass {
-    let db = db_of(sql);
-    let classified = db.classify(&translator(ConfidenceLevel::B));
+    docs_schema_pattern(&db_of(sql))
+}
+
+fn docs_schema_pattern(schema: &Schema) -> PatternClass {
+    let classified = schema.classify(&translator(ConfidenceLevel::B));
     let policy = classified
         .iter()
         .find(|policy| matches!(policy.table_name(), "docs" | "public.docs"))
@@ -43,7 +47,11 @@ fn docs_using_pattern(sql: &str) -> PatternClass {
 
 /// The refusal reason when the `docs` policy falls closed.
 fn docs_refusal_reason(sql: &str) -> String {
-    match docs_using_pattern(sql) {
+    docs_schema_refusal(&db_of(sql))
+}
+
+fn docs_schema_refusal(schema: &Schema) -> String {
+    match docs_schema_pattern(schema) {
         PatternClass::Unknown(UnclassifiedExpr { reason, .. }) => reason,
         other => panic!("expected a refusal, got {other:?}"),
     }
@@ -341,7 +349,8 @@ CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE "SQL" SECURITY DEFINE
 'SELECT TRUE';
 CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
 "#;
-    let reason = docs_refusal_reason(sql);
+    let reason =
+        docs_schema_refusal(&db_of(sql).parser_only("Function names undeclared language SQL"));
     assert!(
         reason.contains("SQL"),
         "quoted uppercase LANGUAGE \"SQL\" is not the built-in sql identifier: {reason}"
@@ -711,7 +720,9 @@ fn a_self_calling_function_refuses_the_cycle() {
 #[test]
 fn mutually_recursive_functions_refuse() {
     let sql = mutually_recursive_functions_schema();
-    let reason = docs_refusal_reason(sql);
+    let reason = docs_schema_refusal(
+        &db_of(sql).parser_only("Mutually recursive SQL functions contain a forward reference"),
+    );
     assert!(
         reason.contains("cycle"),
         "mutual recursion must terminate and name why: {reason}"
@@ -834,7 +845,10 @@ fn a_string_body_uses_its_function_local_search_path() {
 #[test]
 fn a_string_body_without_a_fixed_search_path_refuses() {
     let sql = unfixed_search_path_schema();
-    let reason = docs_refusal_reason(sql);
+    let reason = docs_schema_refusal(
+        &db_of(sql)
+            .parser_only("Function body references doc_members outside its creation search path"),
+    );
     assert!(reason.contains("search_path"), "{reason}");
 }
 
@@ -858,7 +872,13 @@ fn unresolved_function_search_paths_refuse() {
     CREATE POLICY docs_sel ON docs FOR SELECT USING (public.is_member(id));
     "
         );
-        let reason = docs_refusal_reason(&sql);
+        let schema = db_of(&sql);
+        let schema = if setting == "SET search_path TO 1" {
+            schema.parser_only("Function search path excludes doc_members")
+        } else {
+            schema
+        };
+        let reason = docs_schema_refusal(&schema);
         assert!(reason.contains("search_path"), "{setting}: {reason}");
     }
 }
@@ -866,7 +886,9 @@ fn unresolved_function_search_paths_refuse() {
 #[test]
 fn a_function_search_path_keeps_quoted_schema_identity() {
     let sql = quoted_schema_search_path_schema();
-    let pattern = docs_using_pattern(sql);
+    let pattern = docs_schema_pattern(
+        &db_of(sql).parser_only("Function search path names a nonexistent quoted schema"),
+    );
     assert!(
         matches!(
             &pattern,
@@ -929,7 +951,9 @@ fn matching_alter_owner_without_create_role_expands() {
          ALTER TABLE doc_members OWNER TO app_owner;\
          ALTER FUNCTION is_member(UUID) OWNER TO app_owner;"
     );
-    let pattern = docs_using_pattern(&sql);
+    let pattern = docs_schema_pattern(
+        &db_of(&sql).parser_only("Table and function name undeclared owner app_owner"),
+    );
     assert!(
         matches!(
             pattern,
@@ -1273,9 +1297,9 @@ fn both_whole_row_spellings_translate_alike() {
 #[test]
 fn a_whole_rows_field_keys_the_membership_its_body_reads() {
     const WHOLE_ROW_MEMBERSHIPS: [&str; 2] = [
-    "SELECT EXISTS (SELECT 1 FROM order_members m WHERE m.order_id = o.id AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)",
-    "SELECT EXISTS (SELECT 1 FROM order_members m WHERE m.order_id = row_rule.o.id AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)",
-];
+        "SELECT EXISTS (SELECT 1 FROM order_members m WHERE m.order_id = o.id AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)",
+        "SELECT EXISTS (SELECT 1 FROM order_members m WHERE m.order_id = row_rule.o.id AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)",
+    ];
     for argument in WHOLE_ROW_ARGUMENTS {
         for body in WHOLE_ROW_MEMBERSHIPS {
             let db = db_of(&whole_row_schema(argument, body));

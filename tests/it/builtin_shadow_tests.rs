@@ -7,9 +7,8 @@ use crate::support;
 
 use crate::support::footgun::{db_of, translator};
 
-fn using_pattern(sql: &str, table: &str) -> PatternClass {
-    let db = db_of(sql);
-    let classified = db.classify(&translator(ConfidenceLevel::B));
+fn using_pattern(schema: &support::catalog::Schema, table: &str) -> PatternClass {
+    let classified = schema.classify(&translator(ConfidenceLevel::B));
     let policy = classified
         .iter()
         .find(|policy| policy.table_name() == table)
@@ -26,6 +25,7 @@ fn using_pattern(sql: &str, table: &str) -> PatternClass {
 #[test]
 fn a_qualified_now_is_not_the_clock() {
     let sql = "
+CREATE SCHEMA app;
 CREATE TABLE docs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);
 CREATE FUNCTION app.now() RETURNS TIMESTAMPTZ LANGUAGE sql IMMUTABLE AS 'SELECT ''infinity''::timestamptz';
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
@@ -74,7 +74,10 @@ CREATE TABLE docs(id UUID PRIMARY KEY);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (app.pg_has_role('editor', 'MEMBER'));
 ";
-    let pattern = using_pattern(sql, "docs");
+    let pattern = using_pattern(
+        &db_of(sql).parser_only("Qualified role-gate shadow is undeclared"),
+        "docs",
+    );
     assert!(
         matches!(&pattern, PatternClass::Unknown(UnclassifiedExpr { .. })),
         "`app.pg_has_role` is somebody's function, got {pattern:?}"
@@ -86,7 +89,7 @@ CREATE TABLE docs(id UUID PRIMARY KEY);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (pg_has_role('editor', 'MEMBER'));
 ";
-    let pattern = using_pattern(control, "docs");
+    let pattern = using_pattern(&db_of(control), "docs");
     assert!(
         matches!(&pattern, PatternClass::P10ConstantBool(_)),
         "the unqualified spelling is the builtin, got {pattern:?}"
@@ -102,7 +105,10 @@ CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (owner_id = app.current_setting('app.user_id'));
 ";
-    let pattern = using_pattern(sql, "docs");
+    let pattern = using_pattern(
+        &db_of(sql).parser_only("Qualified session-reader shadow is undeclared"),
+        "docs",
+    );
     assert!(
         !matches!(&pattern, PatternClass::P3DirectOwnership(_)),
         "`app.current_setting` is somebody's function, got {pattern:?}"
@@ -112,7 +118,7 @@ CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
 ";
-    let pattern = using_pattern(control, "docs");
+    let pattern = using_pattern(&db_of(control), "docs");
     assert!(
         matches!(&pattern, PatternClass::P3DirectOwnership(_)),
         "the unqualified spelling is the builtin, got {pattern:?}"
@@ -132,7 +138,10 @@ CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
     AND m.user_id = current_setting('app.user_id', true)
     AND app.lower(m.status) = 'active'));
 ";
-    let pattern = using_pattern(sql, "docs");
+    let pattern = using_pattern(
+        &db_of(sql).parser_only("Qualified row-pure builtin shadow is undeclared"),
+        "docs",
+    );
     assert!(
         matches!(&pattern, PatternClass::Unknown(UnclassifiedExpr { .. })),
         "`app.lower` is somebody's function, got {pattern:?}"
@@ -146,7 +155,7 @@ CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
     AND m.user_id = current_setting('app.user_id', true)
     AND lower(m.status) = 'active'));
 ";
-    let pattern = using_pattern(control, "docs");
+    let pattern = using_pattern(&db_of(control), "docs");
     assert!(
         matches!(&pattern, PatternClass::P4ExistsMembership(_)),
         "the unqualified spelling is the row-pure builtin, got {pattern:?}"
@@ -158,6 +167,7 @@ CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
 #[test]
 fn a_qualified_string_to_array_is_not_the_splitter() {
     let classified = db_of(&splitter_schema("app.string_to_array"))
+        .parser_only("Qualified array-splitter shadow is undeclared")
         .classify(&set_translator(splitter_setting()));
     let pattern = classified[0]
         .using_classification()

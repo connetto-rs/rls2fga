@@ -128,8 +128,7 @@ fn compound_or_owner_or_public() {
 
 #[test]
 fn supabase_auth_uid_pattern() {
-    let sql = std::fs::read_to_string("tests/fixtures/supabase_auth/input.sql").unwrap();
-    let db = Schema::parse(&sql).expect("Supabase auth schema should parse");
+    let db = support::parse_fixture_db("supabase_auth");
 
     let mut registry = FunctionRegistry::new();
     registry.register_if_absent(

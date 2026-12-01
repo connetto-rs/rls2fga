@@ -37,7 +37,13 @@ fn acting_owner_schema(schema: &str, forced: bool) -> String {
 
 /// Plan one generated schema at the threshold the parity runner uses.
 fn plan(schema: &str) -> Translation {
-    support::deployment::db(schema)
+    let database = support::deployment::db(schema);
+    let database = if schema.contains("ALTER TABLE \"guarded\" OWNER TO alice;") {
+        database.parser_only("Raw forced-owner schema names undeclared alice")
+    } else {
+        database
+    };
+    database
         .translate(&grammar_translator())
         .expect("a case the grammar admits has to plan")
 }

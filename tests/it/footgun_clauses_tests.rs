@@ -615,7 +615,6 @@ fn every_table_defines_the_blanket_update_relation() {
 /// USING-to-check mirror.
 #[test]
 fn an_illegal_clause_refuses_the_policy() {
-    // Live catalog creation rejects this input because `INSERT USING` and `SELECT` or `DELETE WITH CHECK` are illegal policy clauses.
     let cases = [
         (
             "CREATE POLICY p ON docs FOR INSERT USING (owner_id = current_setting('app.user_id'));",
@@ -645,7 +644,8 @@ CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 {policy_sql}
 "
-        ));
+        ))
+        .parser_only("Policy command prohibits its USING or WITH CHECK clause");
         let outputs = db
             .translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")

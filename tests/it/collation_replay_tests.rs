@@ -18,6 +18,11 @@ fn replays_from_row(column_type: &str, clause: &str) -> bool {
          CREATE POLICY docs_sel ON docs FOR SELECT USING ({clause});\n"
     );
     let database = crate::support::deployment::db(&schema);
+    let database = if column_type.contains("CHARACTER SET") {
+        database.parser_only("PostgreSQL rejects the MySQL CHARACTER SET clause")
+    } else {
+        database
+    };
     let outputs = database
         .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
@@ -77,6 +82,11 @@ fn read_relation_and_report(schema: &str, object_type: &str) -> (Option<String>,
 /// [`read_relation_and_report`] with the functions `registry` declares.
 fn read_with_registry(schema: &str, object_type: &str, registry: &str) -> (Option<String>, String) {
     let database = crate::support::deployment::db(&format!("{CASE_INSENSITIVE}\n{schema}"));
+    let database = if schema.contains("CHARACTER SET") {
+        database.parser_only("PostgreSQL rejects the MySQL CHARACTER SET clause")
+    } else {
+        database
+    };
     let translator = TranslatorBuilder::new(caller_deployment_with([scalar("app.region")]))
         .with_registry_json(registry)
         .expect("the registry loads")

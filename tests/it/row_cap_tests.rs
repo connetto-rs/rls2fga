@@ -354,8 +354,8 @@ fn a_pair_type_named_like_a_table_takes_a_name_of_its_own() {
 /// [`INSTALLATION_CAPS`] with `authz.member_organizations` capped by `authz.reader_kinds`,
 /// which returns the installation's permissions meeting `condition`.
 fn reader_kinds(condition: &str) -> String {
-    format!(
-        "{INSTALLATION_CAPS}CREATE FUNCTION authz.reader_kinds()
+    let reader = format!(
+        "CREATE FUNCTION authz.reader_kinds()
 RETURNS TABLE (organization_id UUID, kind authz.resource_kind)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
   SELECT permission.organization_id, permission.kind FROM public.installation_permissions permission
@@ -363,11 +363,16 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
 $$;
 ALTER FUNCTION authz.reader_kinds() OWNER TO authz_owner;
 "
-    )
-    .replace(
-        "(SELECT * FROM authz.capped_kinds('reader'))",
-        "(SELECT * FROM authz.reader_kinds())",
-    )
+    );
+    INSTALLATION_CAPS
+        .replace(
+            "CREATE FUNCTION authz.member_organizations()",
+            &format!("{reader}\nCREATE FUNCTION authz.member_organizations()"),
+        )
+        .replace(
+            "(SELECT * FROM authz.capped_kinds('reader'))",
+            "(SELECT * FROM authz.reader_kinds())",
+        )
 }
 
 /// [`INSTALLATION_CAPS`] with teams read through `authz.caller_grantees`, capped by
@@ -720,7 +725,24 @@ ALTER FUNCTION authz.granted_kinds() OWNER TO authz_owner;
             ],
         ]
         .concat();
-        let using = using_of(&rewritten, &helpers, policy);
+        let database = db_of(&rewritten);
+        let database = if reason.contains("not of one type") {
+            database.parser_only("Cap compares TEXT with authz.resource_kind")
+        } else if reason.contains("which returns pairs through a parent") {
+            database.parser_only("Cap references authz.installation_resources() before its declaration")
+        } else if reason.starts_with("declared helper 'authz.granted_kinds'") {
+            database.parser_only("Cap references authz.granted_kinds() before its declaration")
+        } else {
+            database
+        };
+        let using = database
+            .classify(&installation_translator(&helpers))
+            .into_iter()
+            .find(|classified| classified.name() == policy)
+            .unwrap_or_else(|| panic!("{policy} should classify"))
+            .using_classification()
+            .unwrap_or_else(|| panic!("{policy} USING should classify"))
+            .clone();
         assert_eq!(using.confidence, ConfidenceLevel::D, "{reason}");
         match using.pattern {
             PatternClass::Unknown(UnclassifiedExpr {
@@ -1755,6 +1777,11 @@ fn a_walk_over_pairs_skipping_excluded_parents_subtracts_them_from_each_edge() {
         let mut helpers = PAIR_WALK_HELPERS.to_vec();
         helpers.push("authz.sealed_teams");
         let database = db_of(&schema);
+        let database = if ordered {
+            database
+        } else {
+            database.parser_only("Walk references authz.sealed_teams() before its declaration")
+        };
         let translator =
             TranslatorBuilder::new(deployment([typed_caller("app.user_id", DataType::Uuid)]))
                 .with_min_confidence(ConfidenceLevel::B)

@@ -534,12 +534,15 @@ pub(crate) fn membership_translation(clause: &str) -> (String, String) {
 /// Collected rather than asserted so one test reports every spelling of a clause instead
 /// of stopping at the first, which is how a guard wired into one extractor and not the
 /// other stays hidden.
-pub(crate) fn shaped_membership_subquery_complaints(clause: &str, shaping: &str) -> Vec<String> {
-    let db = db_of(&membership_schema(clause));
+pub(crate) fn shaped_membership_subquery_complaints(
+    database: &Schema,
+    clause: &str,
+    shaping: &str,
+) -> Vec<String> {
     let translator = translator(ConfidenceLevel::B);
     let mut complaints = Vec::new();
 
-    let classified = db.classify(&translator);
+    let classified = database.classify(&translator);
     let [policy] = classified.as_slice() else {
         panic!("expected one classified policy for `{clause}`");
     };
@@ -561,7 +564,7 @@ pub(crate) fn shaped_membership_subquery_complaints(clause: &str, shaping: &str)
         }
     }
 
-    let outputs = db
+    let outputs = database
         .translate(&translator)
         .expect("translation should plan")
         .outputs_accepting_gaps();

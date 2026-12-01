@@ -7,7 +7,7 @@ use rls2fga::classifier::patterns::{PatternClass, UnclassifiedExpr};
 use rls2fga::types::ConfidenceLevel;
 
 use crate::support::footgun::{
-    db_of, is_structural_type, membership_translation, relation_definition,
+    db_of, is_structural_type, membership_schema, membership_translation, relation_definition,
     shaped_membership_subquery_complaints, translator, tuples_reading_from, type_names,
     TEAMS_SCHEMA,
 };
@@ -35,7 +35,15 @@ fn a_row_limited_membership_subquery_is_refused() {
 fn assert_every_spelling_refused(spellings: &[(&str, &str)]) {
     let complaints: Vec<String> = spellings
         .iter()
-        .flat_map(|(clause, shaping)| shaped_membership_subquery_complaints(clause, shaping))
+        .flat_map(|(clause, shaping)| {
+            let database = db_of(&membership_schema(clause));
+            let database = if *shaping == "QUALIFY" {
+                database.parser_only("PostgreSQL does not support QUALIFY")
+            } else {
+                database
+            };
+            shaped_membership_subquery_complaints(&database, clause, shaping)
+        })
         .collect();
     assert!(
         complaints.is_empty(),

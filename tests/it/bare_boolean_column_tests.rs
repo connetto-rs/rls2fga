@@ -97,8 +97,9 @@ fn a_bare_domain_over_boolean_column_translates_as_its_comparison() {
 #[test]
 fn a_bare_text_column_stays_unclassified() {
     for clause in ["team", "NOT team"] {
-        let classified =
-            db_of(&schema_guarded_by(clause)).classify(&translator(ConfidenceLevel::B));
+        let classified = db_of(&schema_guarded_by(clause))
+            .parser_only("Text columns cannot serve as boolean policy predicates")
+            .classify(&translator(ConfidenceLevel::B));
         let using = classified[0]
             .using_classification()
             .expect("the policy carries a USING clause");

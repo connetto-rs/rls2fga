@@ -726,9 +726,8 @@ fn assert_consistent_without_each_flag_in_shard(shard: usize) {
                 variant.push_str(line);
                 variant.push('\n');
             }
-            // The deployment resolves against the variant, so the variant carries the
-            // deployment's roles.
-            let Ok(db) = Schema::parse(&format!("{ROLES}{variant}")) else {
+            let declarations = support::fixture_bootstrap::declarations(&fixture);
+            let Ok(db) = Schema::parse(&format!("{declarations}{variant}")) else {
                 continue;
             };
             let (classified, db, _) =

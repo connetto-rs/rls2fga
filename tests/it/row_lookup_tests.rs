@@ -372,13 +372,30 @@ fn accessor_refusal(lookup: &str) -> String {
 fn a_lookup_reading_anything_but_one_column_of_one_table_is_not_proven() {
     for lookup in {
         [
-        format!("SELECT n.id FROM public.namespaces n, public.objects o WHERE {USER_ARM}"),
-        format!("SELECT n.id FROM public.namespaces n JOIN public.objects o ON o.namespace_id = n.id WHERE {USER_ARM}"),
-        format!("SELECT n.id FROM public.namespaces n (user_id, id, user_namespace_id) WHERE {USER_ARM}"),
-        format!("SELECT n.id, n.user_id FROM public.namespaces n WHERE {USER_ARM}"),
-    ]
+            format!("SELECT n.id FROM public.namespaces n, public.objects o WHERE {USER_ARM}"),
+            format!(
+                "SELECT n.id FROM public.namespaces n JOIN public.objects o ON o.namespace_id = n.id WHERE {USER_ARM}"
+            ),
+            format!(
+                "SELECT n.id FROM public.namespaces n (user_id, id, user_namespace_id) WHERE {USER_ARM}"
+            ),
+            format!("SELECT n.id, n.user_id FROM public.namespaces n WHERE {USER_ARM}"),
+        ]
     } {
-        let reason = accessor_refusal(&lookup);
+        let sql = schema(&lookup, "namespace_id = (SELECT authz.caller_namespace())");
+        let database = Schema::parse(&format!("{ROLES}{sql}")).expect("schema parses");
+        let database = if lookup.starts_with("SELECT n.id, n.user_id ") {
+            database.parser_only("Scalar UUID lookup returns two columns")
+        } else {
+            database
+        };
+        let classified = database
+            .classify(&translator(settings(false)))
+            .into_iter()
+            .find(|policy| policy.table_name() == "objects")
+            .and_then(|policy| policy.with_check_classification().cloned())
+            .expect("the insert check classifies");
+        let reason = refusal(&classified);
         assert!(
             reason.contains("selects no single column of one table"),
             "{lookup}: {reason}"

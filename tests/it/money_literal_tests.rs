@@ -20,6 +20,11 @@ fn translate(clause: &str, locale: Option<&str>) -> Outputs {
          ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
          CREATE POLICY docs_sel ON docs FOR SELECT USING ({clause});\n"
     ));
+    let database = if clause == "(code > ('true'::boolean)::money)" {
+        database.parser_only("PostgreSQL cannot cast boolean to money")
+    } else {
+        database
+    };
     database
         .translate(&builder.with_min_confidence(ConfidenceLevel::B).build())
         .expect("translation should plan")

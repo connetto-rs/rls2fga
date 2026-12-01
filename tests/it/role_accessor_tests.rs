@@ -223,7 +223,24 @@ fn a_declared_accessor_without_a_body_is_refused() {
         "auth.role() = 'authenticated'",
         "auth.role() IN ('authenticated', 'admin')",
     ] {
-        let reason = refusal(&docs(using), Some(DECLARED));
+        let database = deployment::db(&format!("{ACTING_ROLES}{}", docs(using)))
+            .parser_only("Registry accessor auth.role has no schema declaration");
+        let classified = database.classify(&accessor_translator(
+            Some(DECLARED),
+            &["reader"],
+            &scalar_settings(),
+            ConfidenceLevel::D,
+        ));
+        let [policy] = classified.as_slice() else {
+            panic!("one acting role");
+        };
+        let pattern = &policy
+            .using_classification()
+            .expect("the policy has a USING clause")
+            .pattern;
+        let PatternClass::Unknown(UnclassifiedExpr { reason, .. }) = pattern else {
+            panic!("the policy is refused, got {pattern:?}");
+        };
         assert!(
             reason.contains("'auth.role' is declared a role accessor")
                 && reason.contains("the schema does not define it"),

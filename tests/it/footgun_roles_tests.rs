@@ -593,7 +593,8 @@ CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app
 CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR SELECT TO contractor
     USING (secret = false);
 ",
-    );
+    )
+    .parser_only("Restrictive policy names undeclared contractor role");
     let outputs = db
         .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
@@ -889,6 +890,11 @@ CREATE POLICY p ON docs FOR SELECT TO {spelling} USING (owner_id = current_setti
 fn a_pseudo_role_barrier_binds_everyone() {
     for to_clause in ["CURRENT_USER", "editors, CURRENT_USER"] {
         let db = db_of(&pseudo_barrier_schema(to_clause));
+        let db = if to_clause == "editors, CURRENT_USER" {
+            db.parser_only("Restrictive policy names undeclared editors beside CURRENT_USER")
+        } else {
+            db
+        };
         let outputs = db
             .translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")

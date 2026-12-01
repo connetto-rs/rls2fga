@@ -101,7 +101,11 @@ fn case_model(case: &(String, String, Translator)) -> String {
 
 /// The `USING` classification of the policy named `policy`.
 pub(crate) fn using_of(sql: &str, helpers: &[&str], policy: &str) -> ClassifiedExpr {
-    db_of(sql)
+    using_of_schema(&db_of(sql), helpers, policy)
+}
+
+fn using_of_schema(schema: &Schema, helpers: &[&str], policy: &str) -> ClassifiedExpr {
+    schema
         .classify(&translator(ConfidenceLevel::B, helpers))
         .into_iter()
         .find(|classified| classified.name() == policy)
@@ -124,7 +128,11 @@ fn case_using_of(case: &(String, String, Translator), policy: &str) -> Classifie
 }
 
 pub(crate) fn refusal_of(sql: &str, helpers: &[&str], policy: &str) -> String {
-    let classified = using_of(sql, helpers, policy);
+    refusal_of_schema(&db_of(sql), helpers, policy)
+}
+
+pub(crate) fn refusal_of_schema(schema: &Schema, helpers: &[&str], policy: &str) -> String {
+    let classified = using_of_schema(schema, helpers, policy);
     assert_eq!(classified.confidence, ConfidenceLevel::D, "{classified:?}");
     match classified.pattern {
         PatternClass::Unknown(UnclassifiedExpr { reason, .. }) => reason,
@@ -230,7 +238,13 @@ fn a_call_in_from_projecting_or_filtering_its_rows_is_not_the_declared_set() {
              CREATE POLICY orders_read ON orders FOR SELECT USING (
                project_id IN ({subquery}));"
         );
-        let classified = using_of(&sql, BOTH, "orders_read");
+        let schema = db_of(&sql);
+        let schema = if subquery == "SELECT p.id FROM authz.projects_with('read') p(id, n)" {
+            schema.parser_only("Scalar helper output declares two column aliases")
+        } else {
+            schema
+        };
+        let classified = using_of_schema(&schema, BOTH, "orders_read");
         assert!(
             matches!(classified.pattern, PatternClass::Unknown(_)),
             "{subquery}: {classified:?}"
@@ -582,7 +596,7 @@ fn enum_role_grants(using: &str) -> String {
          CREATE FUNCTION authz.docs_within(min_role public.doc_role_domain) RETURNS SETOF TEXT
          LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
            SELECT g.doc_id FROM public.doc_grants g
-           WHERE g.principal_id = current_setting('app.user_id', true) AND g.role = min_role
+           WHERE g.principal_id = current_setting('app.user_id', true) AND g.role = min_role::public.doc_role
          $$;
          CREATE FUNCTION authz.docs_named(role_name VARCHAR) RETURNS SETOF TEXT
          LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
@@ -762,7 +776,7 @@ fn every_unproven_call_is_refused() {
         case_refusal_of(&unproven_case("orders", using), "orders_read");
     }
     let invalid = unproven_case("orders", "project_id = ANY (ARRAY(SELECT current_date))");
-    assert!(invalid.source().is_err());
+    assert!(Schema::parse(&invalid.1).is_err());
 
     // A column whose foreign keys name two tables, or a non-key, names no one row.
     for case in {

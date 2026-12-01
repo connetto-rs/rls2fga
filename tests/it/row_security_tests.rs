@@ -44,7 +44,7 @@ fn a_role_no_acting_role_reaches_leaves_the_policy_out() {
         "CREATE POLICY staff ON docs FOR SELECT TO support_staff USING (true);",
         "CREATE POLICY hide ON docs AS RESTRICTIVE FOR SELECT TO support_staff USING (status = 'draft');",
         "CREATE POLICY review ON docs FOR SELECT TO reviewers USING (true);",
-];
+    ];
 
     let without = kinds("").model();
     for policy in UNREACHED_POLICIES {
@@ -87,7 +87,13 @@ fn a_membership_without_inheritance_does_not_reach() {
 /// each acting role it would decide, and the refusal blocks the outputs.
 #[test]
 fn a_role_the_schema_never_creates_is_refused() {
-    let outputs = kinds("CREATE POLICY p ON docs FOR SELECT TO ghost USING (true);");
+    let outputs = db_of(&kinds_schema(
+        "CREATE POLICY p ON docs FOR SELECT TO ghost USING (true);",
+    ))
+    .parser_only("Policy names undeclared role ghost")
+    .translate(&translator(&["anon", "authenticated"]))
+    .expect("translation should plan")
+    .outputs_accepting_gaps();
     let refusals: Vec<&TranslationNote> = outputs
         .notes()
         .iter()
@@ -268,7 +274,12 @@ CREATE POLICY shared ON docs FOR SELECT
 /// grants nothing.
 #[test]
 fn an_unreadable_membership_barrier_grants_nothing() {
-    let outputs = acting_as(&["authenticated"], &barred_membership("CREATE POLICY members_since ON members AS RESTRICTIVE FOR SELECT USING (since > '2026-01-01 09:00');"));
+    let outputs = acting_as(
+        &["authenticated"],
+        &barred_membership(
+            "CREATE POLICY members_since ON members AS RESTRICTIVE FOR SELECT USING (since > '2026-01-01 09:00');",
+        ),
+    );
     assert!(
         outputs.notes().iter().any(|note| matches!(
             note,

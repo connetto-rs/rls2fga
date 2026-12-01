@@ -250,7 +250,30 @@ fn a_body_reading_other_than_one_output_is_unread() {
         "SELECT id FROM authz.acting_installation() CROSS JOIN objects",
         "SELECT i FROM authz.acting_installation() AS identity(n, i)",
     ] {
-        let policies = classified(pair(true), &local_body(VALIDATOR, body));
+        let schema = db_of(&local_body(VALIDATOR, body));
+        let schema = match body {
+            "SELECT id, namespace_id FROM authz.acting_installation()" => {
+                schema.parser_only("Scalar UUID accessor returns two columns")
+            }
+            "SELECT id FROM elsewhere.authz.acting_installation()" => {
+                schema.parser_only("Function name has three components")
+            }
+            "SELECT elsewhere.id FROM authz.acting_installation()" => {
+                schema.parser_only("Accessor references undeclared table elsewhere")
+            }
+            "SELECT missing FROM authz.acting_installation()" => {
+                schema.parser_only("Accessor references undeclared column missing")
+            }
+            "SELECT id FROM authz.acting_installation() CROSS JOIN objects" => {
+                schema.parser_only("Accessor references objects outside its function search path")
+            }
+            _ => schema,
+        };
+        let policies = schema.classify(
+            &TranslatorBuilder::new(pair(true))
+                .with_min_confidence(ConfidenceLevel::B)
+                .build(),
+        );
         let reason = refusal(&policies, "local_wrapped");
         assert!(
             reason.contains("is neither a role keyword nor one declared setting"),
@@ -267,7 +290,17 @@ fn a_body_reading_other_than_one_output_is_unread() {
             "more than one row of 'objects'",
         ),
     ] {
-        let policies = classified(pair(true), &schema);
+        let database = db_of(&schema);
+        let database = if expected == "reads unqualified table 'objects'" {
+            database.parser_only("Accessor references objects outside its function search path")
+        } else {
+            database
+        };
+        let policies = database.classify(
+            &TranslatorBuilder::new(pair(true))
+                .with_min_confidence(ConfidenceLevel::B)
+                .build(),
+        );
         let reason = refusal(&policies, "local_wrapped");
         assert!(reason.contains(expected), "{reason}");
     }
@@ -289,12 +322,19 @@ fn an_output_holding_no_declared_read_is_unread() {
         "",
     )
     .replace("OUT id UUID", "OUT id TEXT");
-    for schema in [schema(unassigned, ""), undeclared] {
-        let policies = classified(pair(false), &schema);
+    for database in [
+        db_of(&schema(unassigned, "")),
+        db_of(&undeclared).parser_only("UUID wrapper selects a TEXT validator output"),
+    ] {
+        let policies = database.classify(
+            &TranslatorBuilder::new(pair(false))
+                .with_min_confidence(ConfidenceLevel::B)
+                .build(),
+        );
         let reason = refusal(&policies, "local_wrapped");
         assert!(
             reason.contains("is neither a role keyword nor one declared setting"),
-            "{schema}: {reason}"
+            "{reason}"
         );
     }
 }

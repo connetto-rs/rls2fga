@@ -4,7 +4,8 @@
 use rls2fga::classifier::patterns::PatternClass;
 use rls2fga::types::ConfidenceLevel;
 
-use crate::declared_helper_tests::{model, refusal_of, using_of};
+use crate::declared_helper_tests::{model, refusal_of, refusal_of_schema, using_of};
+use crate::support::footgun::db_of;
 
 /// Folders owned by a caller, each under an optional parent folder.
 pub(crate) const FOLDERS: &str = "
@@ -85,7 +86,11 @@ fn a_column_of_a_domain_over_an_array_is_refused() {
         reading("ARRAY[id, tags] <@ ARRAY(SELECT authz.owned_folders())")
     )
     .replace("tags TEXT[]", "tags tag_list");
-    let reason = refusal_of(&sql, OWNED, "folders_read");
+    let reason = refusal_of_schema(
+        &db_of(&sql).parser_only("Array elements mix TEXT with a domain over TEXT[]"),
+        OWNED,
+        "folders_read",
+    );
     assert!(reason.contains("'<@'"), "{reason}");
 }
 

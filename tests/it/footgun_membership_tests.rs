@@ -406,7 +406,7 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_member ON docs FOR SELECT USING (
   EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
 ";
-    let db = db_of(sql);
+    let db = db_of(sql).parser_only("Membership policy names undeclared auditor role");
     let model = db
         .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
@@ -854,6 +854,11 @@ CREATE POLICY docs_read ON docs FOR SELECT USING (
     }
 
     let db = db_of(&team_schema(members_rules));
+    let db = if members_rules.contains("TO contractor") {
+        db.parser_only("Policy names undeclared contractor role")
+    } else {
+        db
+    };
     db.translate(&team_translator())
         .expect("translation should plan")
         .outputs_accepting_gaps()

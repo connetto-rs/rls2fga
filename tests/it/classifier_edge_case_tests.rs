@@ -591,7 +591,9 @@ CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (owner_id = (SELECT auth.uid()));
 ";
-    let db = Schema::parse(sql).unwrap();
+    let db = Schema::parse(sql)
+        .unwrap()
+        .parser_only("Registered auth.uid accessor is absent from the schema");
     let mut registry = FunctionRegistry::new();
     registry.register_if_absent(
         "auth.uid",

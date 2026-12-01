@@ -598,7 +598,8 @@ CREATE POLICY docs_tree ON app.docs FOR SELECT USING (
 #[test]
 fn a_policy_no_acting_role_reaches_denies_and_contributes_nothing() {
     assert_invalid_identity_schema(UNREACHABLE_ROLE_CYCLE_INVALID);
-    let db = db_of(UNRESOLVED_ROLE_CYCLE_SCHEMA);
+    let db = db_of(UNRESOLVED_ROLE_CYCLE_SCHEMA)
+        .parser_only("Recursive policy names undeclared auditor role");
     let outputs = db
         .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")

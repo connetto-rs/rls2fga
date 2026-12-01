@@ -4,7 +4,7 @@
 
 use rls2fga::types::ConfidenceLevel;
 
-use crate::declared_helper_tests::{model, refusal_of, translator, using_of};
+use crate::declared_helper_tests::{model, refusal_of, refusal_of_schema, translator, using_of};
 use crate::support::footgun::{db_of, relation_definition, relation_definitions};
 
 /// Objects their owner reads, flagged archived by a boolean column read through a definer
@@ -677,11 +677,13 @@ fn a_walk_or_test_outside_the_followed_shapes_is_refused() {
         ),
     ];
     for body in bodies {
-        let reason = refusal_of(
-            &format!("{}{NEGATED_WALK}", with_body(RESOURCES, &body)),
-            &[],
-            "resources_archived",
-        );
+        let schema = db_of(&format!("{}{NEGATED_WALK}", with_body(RESOURCES, &body)));
+        let schema = if body.contains("UNION BY NAME") {
+            schema.parser_only("PostgreSQL rejects UNION BY NAME")
+        } else {
+            schema
+        };
+        let reason = refusal_of_schema(&schema, &[], "resources_archived");
         assert!(
             !reason.contains("negation cannot be expressed"),
             "{body}\n{reason}"
@@ -880,6 +882,7 @@ fn a_negated_flag_under_is_true_is_refused_without_ruling_out_negation() {
 #[test]
 fn a_flag_behind_too_many_helpers_is_refused() {
     let chain = (0..70)
+        .rev()
         .map(|at| {
             format!(
                 "CREATE FUNCTION authz.hop{at}(resource TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE
@@ -891,9 +894,10 @@ fn a_flag_behind_too_many_helpers_is_refused() {
         .join("\n");
     let reason = refusal_of(
         &format!(
-            "{OBJECTS}{chain}
+            "{OBJECTS}
              CREATE FUNCTION authz.hop70(resource TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE
              AS $$ SELECT authz.is_archived(resource) $$;
+             {chain}
              CREATE POLICY archived ON objects AS RESTRICTIVE FOR SELECT
                USING (NOT authz.hop0(id));"
         ),
@@ -1256,15 +1260,16 @@ fn a_union_of_parent_flags_over_a_case_insensitive_edge_is_refused() {
         "parent_id TEXT NOT NULL REFERENCES",
         "parent_id TEXT COLLATE ci NOT NULL REFERENCES",
     );
-    let reason = refusal_of(
-        &grants_below(
+    let reason = refusal_of_schema(
+        &db_of(&grants_below(
             &format!(
                 "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', \
                  deterministic = false);
                  {schema}"
             ),
             "authz.either_archived(edge.parent_id, edge.parent_id)",
-        ),
+        ))
+        .parser_only("Foreign key columns have incompatible collations"),
         &[],
         "grants_below_archived",
     );

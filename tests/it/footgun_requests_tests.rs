@@ -1324,7 +1324,21 @@ fn an_offset_no_threshold_follows_falls_closed_naming_why() {
             format!("expires_at BETWEEN now() - {interval_sql} AND now()"),
         ] {
             let schema = clock_predicate_schema(&predicate);
-            let outputs = db_of(&schema)
+            let database = db_of(&schema);
+            let database = if matches!(
+                interval_sql,
+                "interval '1' day(3)"
+                    | "interval '1' minute to hour"
+                    | "interval 1 hour"
+                    | "interval 'fortnight'"
+                    | "'fortnight'::interval"
+                    | "now()::interval"
+            ) {
+                database.parser_only("Interval syntax, input, or cast is invalid")
+            } else {
+                database
+            };
+            let outputs = database
                 .translate(&translator(ConfidenceLevel::B))
                 .expect("translation should plan")
                 .outputs_accepting_gaps();
@@ -1472,7 +1486,19 @@ fn a_cast_that_can_change_a_compared_value_falls_closed_naming_it() {
          CREATE POLICY q ON docs FOR UPDATE USING \
          (owner_id = current_setting('app.user_id', true) AND {guard});\n"
         );
-        let outputs = db_of(&schema)
+        let database = db_of(&schema);
+        let database = if matches!(
+            guard,
+            "level >= '2.5'::int"
+                | "code = 'ab'::varchar(MAX)"
+                | "code = 'ab'::bpchar(MAX)"
+                | "level >= 1::numeric(0,0)"
+        ) {
+            database.parser_only("Integer literal or type modifier is invalid")
+        } else {
+            database
+        };
+        let outputs = database
             .translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps();

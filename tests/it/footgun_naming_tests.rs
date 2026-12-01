@@ -401,7 +401,7 @@ CREATE POLICY zzz_sel ON zzz.docs FOR SELECT USING (owner_id = current_setting('
 /// denies.
 #[test]
 fn a_policy_naming_a_role_the_schema_cannot_settle_is_reported_refused() {
-    let db = db_of(UNSETTLED_ROLE);
+    let db = db_of(UNSETTLED_ROLE).parser_only("Policy names undeclared billing admin role");
     let model = db
         .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan")
@@ -746,6 +746,11 @@ fn duplicate_configured_well_known_type_names_are_rejected_at_construction() {
 fn tables_cannot_take_configured_well_known_type_names() {
     for setting in RESERVED_TYPE_TABLES {
         let db = db_of(&reserved_type_collision_schema(setting));
+        let db = if setting == "user" {
+            db.parser_only("Reserved table name user is unquoted")
+        } else {
+            db
+        };
         let error = db
             .translate(&translator(ConfidenceLevel::A))
             .expect_err("a table must not take a reserved type name");
@@ -761,6 +766,11 @@ fn tables_cannot_take_configured_well_known_type_names() {
 fn renaming_the_well_known_type_releases_the_table_name() {
     for setting in RESERVED_TYPE_TABLES {
         let db = db_of(&reserved_type_collision_schema(setting));
+        let db = if setting == "user" {
+            db.parser_only("Reserved table name user is unquoted")
+        } else {
+            db
+        };
         let type_name = format!("configured_{setting}");
         let outputs = db
             .translate(&translator_with_types(custom_well_known_types(
@@ -806,7 +816,6 @@ fn well_known_names_have_a_single_source_of_truth() {
         "role_scoped_membership",
         "role_threshold_compound_key",
     ] {
-        let sql = support::read_fixture_sql(fixture);
         let registry =
             std::fs::read_to_string(format!("tests/fixtures/{fixture}/function_registry.json"))
                 .ok();
@@ -818,7 +827,7 @@ fn well_known_names_have_a_single_source_of_truth() {
                 .with_registry_json(&registry)
                 .expect("fixture registry should parse");
         }
-        let db = db_of(&sql);
+        let db = support::parse_fixture_db(fixture);
         let translation = db
             .translate(&builder.build())
             .expect("fixture should translate");
@@ -1427,7 +1436,8 @@ fn overlength_schema_rejects_invalid_identity() {
 #[test]
 fn overlength_schema_reports_undeclared_role() {
     let schema = support::footgun::valid_overlength_name_schema(Some("some_long_reporting_role"));
-    let database = db_of(&schema);
+    let database =
+        db_of(&schema).parser_only("Policy names undeclared some_long_reporting_role role");
     let outputs = database
         .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")

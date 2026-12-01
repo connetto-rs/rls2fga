@@ -110,7 +110,9 @@ CREATE FUNCTION wrong_user_id() RETURNS UUID
   AS 'SELECT current_setting(''timezone'')';
 CREATE POLICY p ON docs FOR SELECT USING (owner_id = wrong_user_id());
 ";
-    let db = Schema::parse(sql).expect("schema should parse");
+    let db = Schema::parse(sql)
+        .expect("schema should parse")
+        .parser_only("UUID accessor returns TEXT without a cast");
     let translator = translator_builder().build();
 
     let classified = db.classify(&translator);
@@ -139,7 +141,9 @@ CREATE FUNCTION who() RETURNS UUID
   AS 'SELECT current_setting(''app.who'')';
 CREATE POLICY p ON docs FOR SELECT USING (owner_id = who());
 ";
-    let db = Schema::parse(sql).expect("schema should parse");
+    let db = Schema::parse(sql)
+        .expect("schema should parse")
+        .parser_only("UUID accessor returns TEXT without a cast");
     let translator = TranslatorBuilder::new(deployment([caller("app.who")])).build();
 
     let classified = db.classify(&translator);
@@ -204,7 +208,9 @@ CREATE FUNCTION current_user_id() RETURNS UUID
   AS 'SELECT current_setting(''app.current_user_id'') AS from_id';
 CREATE POLICY p ON docs FOR SELECT USING (owner_id = current_user_id());
 ";
-    let db = Schema::parse(sql).expect("schema should parse");
+    let db = Schema::parse(sql)
+        .expect("schema should parse")
+        .parser_only("UUID accessor returns TEXT without a cast");
     let translator = translator_builder().build();
 
     let classified = db.classify(&translator);
@@ -706,14 +712,6 @@ fn a_schema_without_the_deployments_roles_is_refused() {
 
 // ── The session setting vocabulary ──────────────────────────────────
 
-/// Every in-scope spelling, read for the suite's callers and `settings`.
-fn declared(
-    sql: &str,
-    settings: Vec<SessionSetting>,
-) -> Vec<(String, PatternClass, ConfidenceLevel)> {
-    classified_case(&settings_case(sql, settings))
-}
-
 /// Inventory row 1 and `shares_read`: the caller's held set against a row column.
 #[test]
 fn a_declared_set_holds_the_rows_value() {
@@ -1103,7 +1101,11 @@ CREATE FUNCTION auth.uid() RETURNS UUID LANGUAGE sql STABLE
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (approved_at IS NOT NULL AND auth.uid() = user_id);
 ";
-    let classified = declared(sql, vec![claim_sub_declared_uuid()]);
+    let (schema, translator) = settings_case(sql, vec![claim_sub_declared_uuid()]);
+    let classified = classified_case(&(
+        schema.parser_only("Function is declared in absent schema auth"),
+        translator,
+    ));
     assert!(
         !matches!(
             &classified[0].1,
