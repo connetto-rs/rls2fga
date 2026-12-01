@@ -916,8 +916,8 @@ fn policy_caps_with_no_pair_relation_are_refused() {
                 ),
             POLICY_CAP_HELPERS,
             "projects_capped",
-            "the policy pairs column 'kind' of 'public.projects' with column 'kind' of the rows \
-             'authz.capped_kinds' returns, and the two are not of one type",
+            "the policy pairs 'kind::TEXT' with the rows 'authz.capped_kinds' returns, which is \
+             no literal a pair is named by",
         ),
         (
             POLICY_CAPS.replace(
