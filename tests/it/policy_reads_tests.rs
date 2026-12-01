@@ -508,7 +508,7 @@ CREATE POLICY merged ON docs USING (EXISTS (
 /// body reading the guarded table.
 #[test]
 fn a_reference_the_catalog_cannot_bind_names_every_guarded_column() {
-    let translation = translate(
+    let translation = support::deployment::db(
         "
 CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);
 CREATE TABLE members (id INT, order_id INT, user_id INT);
@@ -519,7 +519,10 @@ CREATE POLICY in_clause ON orders
   USING (EXISTS (SELECT 1 FROM members a, members b WHERE user_id = 1));
 CREATE POLICY in_body ON orders USING (is_open(1));
 ",
-    );
+    )
+    .parser_only("PostgreSQL refuses a column reference two relations both hold")
+    .translate(&translator())
+    .expect("translation should plan");
     for policy in ["in_clause", "in_body"] {
         assert_eq!(
             columns(entry(&translation, policy)),
