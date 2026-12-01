@@ -22,7 +22,7 @@ use sqlparser::ast::{
 };
 use sqlparser_canonicalize::{
     Conversion, MembershipCoercions, MembershipElement, OperatorCoercions, PatternCoercions,
-    QuantifiedCoercions, QuantifiedElements, RangeCoercions, SemanticContext,
+    QuantifiedCoercions, QuantifiedElements, QuantifiedOperand, RangeCoercions, SemanticContext,
 };
 
 use crate::classifier::recognizers::unparenthesize;
@@ -399,6 +399,63 @@ fn converted_operand(operand: &Expr, conversion: Option<Conversion<'_>>) -> Expr
     }
 }
 
+/// Whether `proof` may change the tested operand, which a value proof does only when it
+/// converts the value and a row proof does by spelling the row as `PostgreSQL` stores it.
+fn converts_tested(proof: QuantifiedOperand<'_>) -> bool {
+    match proof {
+        QuantifiedOperand::Value(conversion) => conversion.is_some(),
+        QuantifiedOperand::Row(_) => true,
+    }
+}
+
+/// The tested operand of a quantified comparison or a subquery membership as `PostgreSQL`
+/// stores it under `proof`. A row constructor compared with a subquery converts field by
+/// field and is spelled `(a, b)` without `ROW`, and a one-field row as its field alone.
+///
+/// `None` when a row proof does not convert exactly the fields of a row constructor.
+fn converted_tested(operand: &Expr, proof: QuantifiedOperand<'_>) -> Option<Expr> {
+    let conversions = match proof {
+        QuantifiedOperand::Value(conversion) => {
+            return Some(converted_operand(operand, conversion));
+        }
+        QuantifiedOperand::Row(conversions) => conversions,
+    };
+    let fields = row_fields(operand)?;
+    if fields.len() != conversions.len() {
+        return None;
+    }
+    let mut converted: Vec<Expr> = fields
+        .into_iter()
+        .zip(conversions)
+        .map(|(field, conversion)| converted_operand(field, *conversion))
+        .collect();
+    Some(if converted.len() == 1 {
+        converted.remove(0)
+    } else {
+        Expr::Tuple(converted)
+    })
+}
+
+/// The fields of the row constructor `operand`, `(a, b)` or `ROW(a, b)`, under any
+/// parentheses.
+fn row_fields(operand: &Expr) -> Option<Vec<&Expr>> {
+    match unparenthesize(operand) {
+        Expr::Tuple(fields) => Some(fields.iter().collect()),
+        Expr::Function(Function {
+            args: FunctionArguments::List(list),
+            ..
+        }) => list
+            .args
+            .iter()
+            .map(|argument| match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(field)) => Some(field),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
 fn converted_array(operand: &Expr, coercions: QuantifiedCoercions<'_>) -> Option<Expr> {
     let operand = unparenthesize(operand);
     let (constructor, conversions) = match coercions.elements {
@@ -701,7 +758,7 @@ fn with_typed_operands<DB: DatabaseLike>(
                     .ok()
                     .flatten()
                     .filter(|coercions| {
-                        coercions.left.is_some()
+                        converts_tested(coercions.left)
                             || coercions.array.is_some()
                             || match coercions.elements {
                                 QuantifiedElements::Whole => false,
@@ -741,12 +798,16 @@ fn with_typed_operands<DB: DatabaseLike>(
                         .ok()
                         .flatten()
                         .filter(|coercions| {
-                            coercions.left.is_some()
+                            converts_tested(coercions.left)
                                 && coercions.array.is_none()
                                 && matches!(coercions.elements, QuantifiedElements::Whole)
                         })
                     {
-                        record_conversion(&mut replacements, expr, coercions.left);
+                        if let Some(converted) =
+                            converted_tested(&materialized(expr, &replacements), coercions.left)
+                        {
+                            replacements.insert(core::ptr::from_ref(&**expr), converted);
+                        }
                     }
                     None
                 }
@@ -887,7 +948,7 @@ fn rebuilt(current: &Expr, proved: Proved<'_>) -> Option<Expr> {
             Proved::Quantified(coercions),
         ) => {
             let right = Box::new(converted_array(right, coercions)?);
-            let left = Box::new(converted_operand(left, coercions.left));
+            let left = Box::new(converted_tested(left, coercions.left)?);
             let compare_op = compare_op.clone();
             Some(match current {
                 Expr::AnyOp { is_some, .. } => Expr::AnyOp {
@@ -1598,6 +1659,41 @@ mod tests {
                 "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' = ANY (SELECT subjects())"
             )),
             membership
+        );
+    }
+
+    /// A row compared with a subquery converts each field as `PostgreSQL` stores it and
+    /// reads as `(a, b)` without `ROW`, whichever of `IN` and `= ANY` the clause spells,
+    /// and a one-field row reads as its field alone.
+    #[test]
+    fn a_row_tested_against_a_subquery_converts_each_field() {
+        let schema = |clause: &str| {
+            format!(
+                "CREATE TABLE docs (id UUID PRIMARY KEY);
+                 CREATE TABLE members (doc_id UUID, subject UUID);
+                 CREATE POLICY p ON docs USING ({clause});"
+            )
+        };
+        let membership = rewritten_using(&schema(
+            "(id, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') IN (SELECT doc_id, subject FROM members)",
+        ));
+        assert!(
+            membership.contains("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'"),
+            "{membership}"
+        );
+        for written in [
+            "ROW(id, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') IN (SELECT doc_id, subject FROM members)",
+            "(id, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') = ANY (SELECT doc_id, subject FROM members)",
+        ] {
+            assert_eq!(rewritten_using(&schema(written)), membership, "{written}");
+        }
+        assert_eq!(
+            rewritten_using(&schema(
+                "ROW('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') IN (SELECT subject FROM members)"
+            )),
+            rewritten_using(&schema(
+                "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' IN (SELECT subject FROM members)"
+            ))
         );
     }
 
