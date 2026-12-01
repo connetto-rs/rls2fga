@@ -1716,8 +1716,9 @@ fn cast_target(data_type: &DataType) -> Option<sql_values::postgres::BuiltinType
         }
         DataType::Date => BuiltinType::Date,
         DataType::Timestamp(precision, _) => {
-            // A precision above six is six, as `PostgreSQL` clamps it.
-            let precision = precision.map(|precision| u8::try_from(precision).unwrap_or(u8::MAX));
+            let precision = precision.map(|precision| {
+                sql_values::postgres::TimePrecision::new(u8::try_from(precision).unwrap_or(u8::MAX))
+            });
             if temporal_zone(data_type) == Some(true) {
                 BuiltinType::TimestampTz(precision)
             } else {
