@@ -468,12 +468,7 @@ fn converted_array<C: SemanticContext>(
     let operand = unparenthesize(operand);
     let (constructor, conversions) = match elements {
         QuantifiedElements::Whole => {
-            return Some(converted_operand(
-                context,
-                operand,
-                array,
-                replacements,
-            ));
+            return Some(converted_operand(context, operand, array, replacements));
         }
         QuantifiedElements::Constructor(conversions) => (operand, conversions),
         QuantifiedElements::PushedCast(conversions) => {
