@@ -459,8 +459,8 @@ CREATE POLICY d ON docs USING (current_setting('app.open') = 'yes');
 
 const EVERY_ORDER_COLUMN: [&str; 4] = ["id", "price", "quantity", "status"];
 
-/// Joins, wildcards and whole rows of the guarded table read every column of it, in the
-/// clause and in a subquery alike.
+/// Wildcards and whole rows of the guarded table read every column of it, in the clause
+/// and in a subquery alike.
 #[test]
 fn a_read_comparing_or_listing_whole_rows_names_every_guarded_column() {
     let translation = translate(
@@ -468,19 +468,41 @@ fn a_read_comparing_or_listing_whole_rows_names_every_guarded_column() {
 CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);
 CREATE TABLE members (id INT, order_id INT, user_id INT);
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-CREATE POLICY natural_join ON orders
-  USING (EXISTS (SELECT 1 FROM members NATURAL JOIN orders AS other));
 CREATE POLICY joined_wildcard ON orders
   USING (EXISTS (SELECT * FROM members JOIN orders AS other ON other.id = members.order_id));
 CREATE POLICY starred_row ON orders USING ((orders.*) IS NOT NULL);
 ",
     );
-    for policy in ["natural_join", "joined_wildcard", "starred_row"] {
+    for policy in ["joined_wildcard", "starred_row"] {
         assert_eq!(
             columns(entry(&translation, policy)),
             EVERY_ORDER_COLUMN,
             "{policy}"
         );
+    }
+}
+
+/// A `NATURAL` join compares the columns its two sides share, which `PostgreSQL` stores
+/// as the `USING` list of the join.
+#[test]
+fn a_natural_join_names_the_columns_its_sides_share() {
+    let translation = translate(
+        "
+CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);
+CREATE TABLE members (id INT, order_id INT, user_id INT);
+CREATE TABLE notes (id INT, status TEXT, body TEXT);
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY one_shared ON orders
+  USING (EXISTS (SELECT 1 FROM members NATURAL JOIN orders AS other));
+CREATE POLICY two_shared ON orders
+  USING (EXISTS (SELECT 1 FROM notes NATURAL JOIN orders AS other));
+",
+    );
+    for (policy, expected) in [
+        ("one_shared", &["id"][..]),
+        ("two_shared", &["id", "status"]),
+    ] {
+        assert_eq!(columns(entry(&translation, policy)), expected, "{policy}");
     }
 }
 
