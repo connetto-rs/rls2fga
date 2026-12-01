@@ -2,16 +2,22 @@
 
 #[cfg(not(feature = "std"))]
 use crate::no_std_prelude::*;
+use alloc::borrow::Cow;
 use core::ops::ControlFlow;
 use sql_traits::prelude::*;
 use sql_traits::utils::identifier_resolution::stored_identifier;
 use sqlparser::{
-    ast::{Expr, Ident, Query, SetExpr, Visit, Visitor},
+    ast::{
+        BinaryOperator, DataType, Expr, Function, Ident, ObjectName, Query, SetExpr, Visit, Visitor,
+    },
     dialect::PostgreSqlDialect,
 };
-use sqlparser_canonicalize::{
-    CallCoercions, CanonicalizeError, Canonicalizer, Conversion, MembershipCoercions,
-    OperatorCoercions, PatternCoercions, QuantifiedCoercions, RangeCoercions, SemanticContext,
+use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer, SemanticContext, Site};
+use sqlparser_expr_eval::{
+    CallResolution, Callee, CastDescription, Coercion, CommonType, CommonTypeKind, Context,
+    Evaluation, Guarantees, MembershipCoercions, OperatorCoercions, OperatorDescription,
+    PatternCoercions, QuantifiedCoercions, QueryEvaluation, RangeCoercions, Resolved, TextRules,
+    Type,
 };
 
 pub(crate) fn canonical_expression<Database: DatabaseLike>(
@@ -19,7 +25,7 @@ pub(crate) fn canonical_expression<Database: DatabaseLike>(
     table: &Database::Table,
     database: &Database,
 ) -> Result<String, CanonicalizeError> {
-    let proofs = SemanticProofs::for_expression(
+    let mut proofs = SemanticProofs::for_expression(
         expression,
         &ExpressionScope::Table(table),
         database,
@@ -41,11 +47,13 @@ pub(crate) fn canonical_expression<Database: DatabaseLike>(
     references
         .columns
         .sort_unstable_by_key(|(address, _)| *address);
-    let context = OutputReferences {
+    let mut context = OutputReferences {
         proofs: proofs.view(),
         columns: references.columns,
     };
-    Canonicalizer::new(&PostgreSqlDialect {}).normalize_with_context(&context)
+    Canonicalizer::new(&PostgreSqlDialect {})
+        .normalize_with_context(expression, &mut context, Site::Value)
+        .map(|canonical| canonical.to_string())
 }
 
 struct ReferenceNames<'expression, 'database, Database: DatabaseLike> {
@@ -141,16 +149,12 @@ impl<Database: DatabaseLike> Visitor for ReferenceNames<'_, '_, Database> {
     }
 }
 
-struct OutputReferences<'proofs> {
-    proofs: SemanticProofView<'proofs>,
+struct OutputReferences<Proofs> {
+    proofs: Proofs,
     columns: Vec<(usize, [Ident; 2])>,
 }
 
-impl SemanticContext for OutputReferences<'_> {
-    fn expression(&self) -> &Expr {
-        self.proofs.expression()
-    }
-
+impl<Proofs: SemanticContext> SemanticContext for OutputReferences<Proofs> {
     fn column_reference(&self, occurrence: &Expr) -> Result<Option<&[Ident]>, CanonicalizeError> {
         let upstream = self.proofs.column_reference(occurrence)?;
         Ok(self
@@ -164,61 +168,229 @@ impl SemanticContext for OutputReferences<'_> {
             .or(upstream))
     }
 
-    fn operator_coercions(
+    fn operator_spelling(
         &self,
-        occurrence: &Expr,
-    ) -> Result<Option<OperatorCoercions<'_>>, CanonicalizeError> {
-        self.proofs.operator_coercions(occurrence)
+        identity: &Self::Operator,
+    ) -> Result<Option<Cow<'_, BinaryOperator>>, CanonicalizeError> {
+        self.proofs.operator_spelling(identity)
+    }
+
+    fn type_spelling(
+        &self,
+        identity: &Type<Self::Type>,
+    ) -> Result<Option<Cow<'_, DataType>>, CanonicalizeError> {
+        self.proofs.type_spelling(identity)
+    }
+
+    fn stores_constant(&self, occurrence: &Expr) -> Result<bool, CanonicalizeError> {
+        self.proofs.stores_constant(occurrence)
+    }
+}
+
+impl<Proofs: Context> Context for OutputReferences<Proofs> {
+    type Reference = Proofs::Reference;
+    type Type = Proofs::Type;
+    type Operator = Proofs::Operator;
+    type Function = Proofs::Function;
+    type Cast = Proofs::Cast;
+    type OperatorFamily = Proofs::OperatorFamily;
+    type Error = Proofs::Error;
+
+    fn has_catalog(&self) -> bool {
+        self.proofs.has_catalog()
+    }
+
+    fn operator(
+        &mut self,
+        handle: &Self::Operator,
+    ) -> Result<
+        Option<
+            OperatorDescription<Self::Operator, Self::Function, Self::OperatorFamily, Self::Type>,
+        >,
+        Self::Error,
+    > {
+        self.proofs.operator(handle)
+    }
+
+    fn function(
+        &mut self,
+        handle: &Self::Function,
+    ) -> Result<Option<Callee<Self::Type>>, Self::Error> {
+        self.proofs.function(handle)
+    }
+
+    fn cast(
+        &mut self,
+        handle: &Self::Cast,
+        typmod: Option<i32>,
+    ) -> Result<Option<CastDescription<Self::Function>>, Self::Error> {
+        self.proofs.cast(handle, typmod)
+    }
+
+    fn explicit_cast(
+        &mut self,
+        cast: &Expr,
+        source: &Type<Self::Type>,
+    ) -> Result<Option<Coercion<Self::Cast, Self::Type>>, Self::Error> {
+        self.proofs.explicit_cast(cast, source)
+    }
+
+    fn explicit_coercion(
+        &mut self,
+        source: &Type<Self::Type>,
+        target: &Type<Self::Type>,
+    ) -> Result<Option<Coercion<Self::Cast, Self::Type>>, Self::Error> {
+        self.proofs.explicit_coercion(source, target)
+    }
+
+    fn operator_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<OperatorCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
+    {
+        self.proofs.operator_coercions(expression)
+    }
+
+    fn case_comparison(
+        &mut self,
+        expression: &Expr,
+        position: usize,
+    ) -> Result<Option<OperatorCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
+    {
+        self.proofs.case_comparison(expression, position)
+    }
+
+    fn root_conversion(
+        &mut self,
+        root: &Expr,
+    ) -> Result<Option<Coercion<Self::Cast, Self::Type>>, Self::Error> {
+        self.proofs.root_conversion(root)
+    }
+
+    fn call_resolution(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<CallResolution<Self::Function, Self::Cast, Self::Type>>, Self::Error> {
+        self.proofs.call_resolution(expression)
     }
 
     fn membership_coercions(
-        &self,
-        occurrence: &Expr,
-    ) -> Result<Option<MembershipCoercions<'_>>, CanonicalizeError> {
-        self.proofs.membership_coercions(occurrence)
-    }
-
-    fn pattern_coercions(
-        &self,
-        occurrence: &Expr,
-    ) -> Result<Option<PatternCoercions<'_>>, CanonicalizeError> {
-        self.proofs.pattern_coercions(occurrence)
-    }
-
-    fn range_coercions(
-        &self,
-        occurrence: &Expr,
-    ) -> Result<Option<RangeCoercions<'_>>, CanonicalizeError> {
-        self.proofs.range_coercions(occurrence)
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<MembershipCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
+    {
+        self.proofs.membership_coercions(expression)
     }
 
     fn quantified_coercions(
-        &self,
-        occurrence: &Expr,
-    ) -> Result<Option<QuantifiedCoercions<'_>>, CanonicalizeError> {
-        self.proofs.quantified_coercions(occurrence)
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<QuantifiedCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error>
+    {
+        self.proofs.quantified_coercions(expression)
     }
 
-    fn call_coercions(
-        &self,
-        occurrence: &Expr,
-    ) -> Result<Option<CallCoercions<'_>>, CanonicalizeError> {
-        self.proofs.call_coercions(occurrence)
+    fn range_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<RangeCoercions<Self::Operator, Self::Cast, Self::Type>>, Self::Error> {
+        self.proofs.range_coercions(expression)
     }
 
-    fn literal_cast(&self, occurrence: &Expr) -> Result<Option<&Expr>, CanonicalizeError> {
-        self.proofs.literal_cast(occurrence)
+    fn pattern_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<PatternCoercions<Self::Operator, Self::Function, Self::Cast, Self::Type>>,
+        Self::Error,
+    > {
+        self.proofs.pattern_coercions(expression)
     }
 
-    fn identity_cast(&self, occurrence: &Expr) -> Result<bool, CanonicalizeError> {
-        self.proofs.identity_cast(occurrence)
+    fn common_type(
+        &mut self,
+        kind: CommonTypeKind,
+        inputs: &[&Expr],
+    ) -> Result<Option<CommonType<Self::Cast, Self::Type>>, Self::Error> {
+        self.proofs.common_type(kind, inputs)
     }
 
-    fn constructor_cast(
-        &self,
-        occurrence: &Expr,
-    ) -> Result<Option<&[Option<Conversion<'_>>]>, CanonicalizeError> {
-        self.proofs.constructor_cast(occurrence)
+    fn reference(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Resolved<Self::Reference, Self::Type>>, Self::Error> {
+        self.proofs.reference(expression)
+    }
+
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee<Self::Type>>, Self::Error> {
+        self.proofs.callees(call)
+    }
+
+    fn evaluate_body(
+        &mut self,
+        callee: &Callee<Self::Type>,
+        arguments: &[Evaluation<Self::Type>],
+    ) -> Result<Option<Evaluation<Self::Type>>, Self::Error> {
+        self.proofs.evaluate_body(callee, arguments)
+    }
+
+    fn expression(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<Evaluation<Self::Type>>, Self::Error> {
+        self.proofs.expression(expression)
+    }
+
+    fn query(
+        &mut self,
+        query: &Query,
+        guarantees: &Guarantees<Self::Reference, Self::Type>,
+    ) -> Result<QueryEvaluation<Self::Type>, Self::Error> {
+        self.proofs.query(query, guarantees)
+    }
+
+    fn data_type(&self, data_type: &DataType) -> Option<Type<Self::Type>> {
+        self.proofs.data_type(data_type)
+    }
+
+    fn enum_labels(&self, handle: &Self::Type) -> Option<&[String]> {
+        self.proofs.enum_labels(handle)
+    }
+
+    fn domain_base(&self, handle: &Self::Type) -> Option<Type<Self::Type>> {
+        self.proofs.domain_base(handle)
+    }
+
+    fn composite_fields(&self, handle: &Self::Type) -> Option<&[(String, Type<Self::Type>)]> {
+        self.proofs.composite_fields(handle)
+    }
+
+    fn array_element(&self, handle: &Self::Type) -> Option<Type<Self::Type>> {
+        self.proofs.array_element(handle)
+    }
+
+    fn array_type(&self, element: &Type<Self::Type>) -> Option<Type<Self::Type>> {
+        self.proofs.array_type(element)
+    }
+
+    fn cast_checks(&mut self, handle: &Self::Type) -> Result<bool, Self::Error> {
+        self.proofs.cast_checks(handle)
+    }
+
+    fn checked_cast(
+        &mut self,
+        handle: &Self::Type,
+        converted: Evaluation<Self::Type>,
+    ) -> Result<Evaluation<Self::Type>, Self::Error> {
+        self.proofs.checked_cast(handle, converted)
+    }
+
+    fn collation(&mut self, name: &ObjectName) -> Result<TextRules, Self::Error> {
+        self.proofs.collation(name)
+    }
+
+    fn may_plan_as_constant(&self, reference: &Self::Reference) -> bool {
+        self.proofs.may_plan_as_constant(reference)
     }
 }
 

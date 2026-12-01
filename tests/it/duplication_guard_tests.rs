@@ -1001,7 +1001,6 @@ fn every_cast_peel_routes_through_the_shared_peeler() {
         ("src/classifier/function_outputs.rs", "assigned_value"),
         ("src/parser/implied_casts.rs", "converted_operand"),
         ("src/parser/implied_casts.rs", "converted_array"),
-        ("src/parser/implied_casts.rs", "resolved_membership"),
         ("src/parser/implied_casts.rs", "folded_literal_casts"),
         ("src/parser/implied_casts.rs", "pushed_constructor_casts"),
         ("src/parser/implied_casts.rs", "post_visit_expr"),

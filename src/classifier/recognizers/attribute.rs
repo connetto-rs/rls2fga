@@ -891,7 +891,7 @@ pub(crate) enum LocalLiteralRefusal {
         /// The literal's text.
         text: String,
         /// The type the literal is cast to.
-        pg_type: sql_values::postgres::PgType,
+        pg_type: sql_values::postgres::BuiltinType,
         /// Why the cast has no value.
         #[source]
         source: sql_values::postgres::CastError,
@@ -1312,12 +1312,12 @@ fn relabeled_to_boolean(expr: &Expr) -> Option<&Expr> {
 /// `timestamptz`, a precision applied as `PostgreSQL` applies it. `None` for any other
 /// literal, and for one the cast has no value for, which every other reading refuses.
 fn temporal_literal(expr: &Expr) -> Option<(TemporalKind, String)> {
-    use sql_values::postgres::CastTarget;
+    use sql_values::postgres::BuiltinType;
     let (text, data_type) = cast_once(expr)?;
     let (target, kind) = match cast_target(data_type)? {
-        target @ CastTarget::Date => (target, TemporalKind::Date),
-        target @ CastTarget::Timestamp(_) => (target, TemporalKind::Timestamp),
-        target @ CastTarget::TimestampTz(_) => (target, TemporalKind::TimestampTz),
+        target @ BuiltinType::Date => (target, TemporalKind::Date),
+        target @ BuiltinType::Timestamp(_) => (target, TemporalKind::Timestamp),
+        target @ BuiltinType::TimestampTz(_) => (target, TemporalKind::TimestampTz),
         _ => return None,
     };
     let value =
@@ -1359,14 +1359,16 @@ fn bare_column(expr: &Expr) -> Option<ColumnName> {
 fn local_literal(
     expr: &Expr,
 ) -> Option<Result<sql_values::postgres::PgTimestamp, LocalLiteralRefusal>> {
-    use sql_values::postgres::{CastError, CastTarget, CastValue};
+    use sql_values::postgres::{BuiltinType, CastError, CastValue};
     let expr = match unparenthesize(expr) {
         Expr::Cast {
             expr,
             data_type,
             format: None,
             ..
-        } if matches!(cast_target(data_type), Some(CastTarget::TimestampTz(None))) => expr.as_ref(),
+        } if matches!(cast_target(data_type), Some(BuiltinType::TimestampTz(None))) => {
+            expr.as_ref()
+        }
         other => other,
     };
     let data_type = match unparenthesize(expr) {
@@ -1375,7 +1377,7 @@ fn local_literal(
         _ => return None,
     };
     let target = cast_target(data_type)
-        .filter(|target| matches!(target, CastTarget::Date | CastTarget::Timestamp(_)))?;
+        .filter(|target| matches!(target, BuiltinType::Date | BuiltinType::Timestamp(_)))?;
     local_literal_value(expr)?
         .and_then(|value| {
             Ok(match value {
@@ -1399,10 +1401,10 @@ fn local_literal(
 fn local_literal_value(
     expr: &Expr,
 ) -> Option<Result<sql_values::postgres::CastValue, sql_values::postgres::CastError>> {
-    use sql_values::postgres::{cast_literal, cast_value, CastTarget, Literal};
+    use sql_values::postgres::{cast_literal, cast_value, BuiltinType, Literal};
     let local_target = |data_type: &DataType| {
         cast_target(data_type)
-            .filter(|target| matches!(target, CastTarget::Date | CastTarget::Timestamp(_)))
+            .filter(|target| matches!(target, BuiltinType::Date | BuiltinType::Timestamp(_)))
     };
     let mut casts = Vec::new();
     let peeled = peel_noting_casts(expr, |data_type| casts.push(data_type));
@@ -1664,8 +1666,8 @@ fn money_literal(
 
 /// The cast `sql-values` computes for a cast to `data_type`, or `None` for a type it does
 /// not model or a modifier `PostgreSQL` refuses.
-fn cast_target(data_type: &DataType) -> Option<sql_values::postgres::CastTarget> {
-    use sql_values::postgres::{CastTarget, CharLength, NumericTypmod};
+fn cast_target(data_type: &DataType) -> Option<sql_values::postgres::BuiltinType> {
+    use sql_values::postgres::{BuiltinType, CharLength, NumericTypmod};
     let length = |length: &Option<ast::CharacterLength>| match length {
         None => Some(None),
         Some(ast::CharacterLength::IntegerLength { length, unit: None }) => {
@@ -1674,12 +1676,14 @@ fn cast_target(data_type: &DataType) -> Option<sql_values::postgres::CastTarget>
         Some(_) => None,
     };
     Some(match data_type {
-        DataType::Bool | DataType::Boolean => CastTarget::Boolean,
-        DataType::SmallInt(None) | DataType::Int2(None) => CastTarget::Smallint,
-        DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) => CastTarget::Integer,
-        DataType::BigInt(None) | DataType::Int8(None) => CastTarget::Bigint,
+        DataType::Bool | DataType::Boolean => BuiltinType::Boolean,
+        DataType::SmallInt(None) | DataType::Int2(None) => BuiltinType::Smallint,
+        DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) => {
+            BuiltinType::Integer
+        }
+        DataType::BigInt(None) | DataType::Int8(None) => BuiltinType::Bigint,
         DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info) => {
-            CastTarget::Numeric(match info {
+            BuiltinType::Numeric(match info {
                 ast::ExactNumberInfo::None => None,
                 ast::ExactNumberInfo::Precision(precision) => {
                     Some(NumericTypmod::new(u16::try_from(*precision).ok()?, 0)?)
@@ -1692,17 +1696,17 @@ fn cast_target(data_type: &DataType) -> Option<sql_values::postgres::CastTarget>
                 }
             })
         }
-        DataType::Text => CastTarget::Text,
+        DataType::Text => BuiltinType::Text,
         DataType::Varchar(chars)
         | DataType::CharacterVarying(chars)
-        | DataType::CharVarying(chars) => CastTarget::Varchar(length(chars)?),
+        | DataType::CharVarying(chars) => BuiltinType::Varchar(length(chars)?),
         DataType::Char(chars) | DataType::Character(chars) => {
             // A bare `char` is `char(1)`.
-            CastTarget::Bpchar(Some(length(chars)?.or_else(|| CharLength::new(1))?))
+            BuiltinType::Bpchar(Some(length(chars)?.or_else(|| CharLength::new(1))?))
         }
         // An unbounded `bpchar` keeps the value's own blanks.
         DataType::Custom(_, modifiers) if bpchar_name(data_type) => {
-            CastTarget::Bpchar(match modifiers.as_slice() {
+            BuiltinType::Bpchar(match modifiers.as_slice() {
                 [] => None,
                 [ast::TypeModifier::Number(length, false)] => {
                     Some(CharLength::new(length.parse().ok()?)?)
@@ -1710,14 +1714,14 @@ fn cast_target(data_type: &DataType) -> Option<sql_values::postgres::CastTarget>
                 _ => return None,
             })
         }
-        DataType::Date => CastTarget::Date,
+        DataType::Date => BuiltinType::Date,
         DataType::Timestamp(precision, _) => {
             // A precision above six is six, as `PostgreSQL` clamps it.
             let precision = precision.map(|precision| u8::try_from(precision).unwrap_or(u8::MAX));
             if temporal_zone(data_type) == Some(true) {
-                CastTarget::TimestampTz(precision)
+                BuiltinType::TimestampTz(precision)
             } else {
-                CastTarget::Timestamp(precision)
+                BuiltinType::Timestamp(precision)
             }
         }
         _ => return None,

@@ -5,7 +5,7 @@
 //! unbounded `varchar` renders the value it is given, so both sides still compare the
 //! same strings. Any other cast can rename the value (`'01'::integer` is `1`, an
 //! upper-case uuid is lower-cased), so it translates only where the deployment declared
-//! the request value already canonical for that type, and never on the row side.
+//! the request value already canonical for that type, and never on the row side. Constants fold exactly.
 
 use rls2fga::parser::sql_parser::{SessionSetting, SetPacking, SettingValue};
 use rls2fga::translator::{Translation, Translator, TranslatorBuilder};
@@ -336,7 +336,7 @@ const CASES: &[(&str, Declarations, bool)] = &[
     // A constant compared with a value cast away from text is coerced to that type too.
     ("current_setting('app.tenant', true) = '7'", NONE, true),
     ("current_setting('app.tenant', true)::integer = '7'", &[("app.tenant", "integer")], false),
-    ("current_setting('app.tenant', true) = '07'::integer::text", NONE, false),
+    ("current_setting('app.tenant', true) = '07'::integer::text", NONE, true),
     // `PostgreSQL` stores a literal cast to uuid as the type's canonical output, whether the
     // read's cast coerces it or its own cast does, so every spelling it accepts compares as
     // that output. The request side still needs its declaration.
@@ -413,6 +413,34 @@ fn every_request_reader_refuses_a_cast_that_can_rename_the_value() {
         })
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Constants fold exactly before comparison with the request value.
+#[test]
+fn constant_casts_compare_their_exact_output_with_the_request() {
+    use rls2fga::classifier::patterns::RequestTest;
+    use rls2fga::types::{RequestAtom, RequestComparison, RequestPredicate};
+
+    let database = support::deployment::db(&schema(
+        "current_setting('app.tenant', true) = '07'::integer::text",
+    ));
+    let classified = caller_translator(NONE).classify(&database);
+    let predicate = classified
+        .iter()
+        .find(|policy| policy.name() == "docs_read")
+        .and_then(|policy| policy.using_classification())
+        .and_then(|classified| classified.pattern.request_test());
+    assert_eq!(
+        predicate,
+        Some(RequestTest::Predicate(RequestPredicate::Holds(
+            RequestAtom {
+                request_parameter: "app_tenant".to_string(),
+                comparison: RequestComparison::CallerValueEquals,
+                value: "7".to_string(),
+                fallback: vec![],
+            }
+        )))
+    );
 }
 
 /// A wrapper whose body reads a setting a request may leave unset through `NULLIF(_, '')`

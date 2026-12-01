@@ -328,7 +328,7 @@ fn a_recast_far_list_item_keeps_its_own_membership() {
     assert_eq!(
         conditions,
         [
-            Some("(\"role\" = CAST(CAST('read' AS CHARACTER(2)) AS TEXT))".to_string()),
+            Some("(\"role\" = CAST('re' AS TEXT))".to_string()),
             Some("(\"role\" = CAST('read' AS TEXT))".to_string())
         ]
     );
@@ -754,7 +754,7 @@ fn a_computed_role_in_list_keeps_its_row_filter() {
     assert_eq!(indirect.memberships.len(), 1);
     assert_eq!(
         indirect.memberships[0].extra_predicates.sql().as_deref(),
-        Some("(\"role\" || CAST('_team' AS TEXT)) = ANY(ARRAY[CAST('read_team' AS TEXT), CAST('write_team' AS TEXT)])")
+        Some("(\"role\" || CAST('_team' AS TEXT)) = ANY(CAST('{read_team,write_team}' AS TEXT[]))")
     );
 }
 
