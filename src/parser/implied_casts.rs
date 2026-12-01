@@ -458,6 +458,68 @@ fn converted_operand<C: SemanticContext>(
     }
 }
 
+/// One comparison per field of a row compared with a subquery, `None` for an unproved field.
+type RowComparisons<C> = [Option<
+    OperatorCoercions<<C as Context>::Operator, <C as Context>::Cast, <C as Context>::Type>,
+>];
+
+/// The row constructor `operand` compared with a subquery as `PostgreSQL` stores it under
+/// `fields`, one comparison per field. Each field converts as its comparison converts it, and
+/// the row is spelled `(a, b)` without `ROW`, a one-field row as its field alone.
+///
+/// `None` when a field is unproved or `fields` does not fit the fields of a row constructor.
+fn converted_row<C: SemanticContext>(
+    context: &mut C,
+    operand: &Expr,
+    fields: &RowComparisons<C>,
+    replacements: &BTreeMap<*const Expr, Expr>,
+) -> Option<Expr> {
+    let written = row_fields(operand)?;
+    if written.len() != fields.len() {
+        return None;
+    }
+    let converted = written
+        .into_iter()
+        .zip(fields)
+        .map(|(field, comparison)| {
+            comparison.as_ref().map(|comparison| {
+                converted_operand(context, field, comparison.left.as_ref(), replacements)
+            })
+        })
+        .collect::<Option<Vec<Expr>>>()?;
+    Some(spelled_row(converted))
+}
+
+/// The row of `fields` as `PostgreSQL` writes it, `(a, b)` without `ROW`, and a one-field row
+/// as its field alone.
+fn spelled_row(mut fields: Vec<Expr>) -> Expr {
+    if fields.len() == 1 {
+        fields.remove(0)
+    } else {
+        Expr::Tuple(fields)
+    }
+}
+
+/// The fields of the row constructor `operand`, `(a, b)` or `ROW(a, b)`, under any
+/// parentheses.
+fn row_fields(operand: &Expr) -> Option<Vec<&Expr>> {
+    match unparenthesize(operand) {
+        Expr::Tuple(fields) => Some(fields.iter().collect()),
+        Expr::Function(Function {
+            args: FunctionArguments::List(list),
+            ..
+        }) => list
+            .args
+            .iter()
+            .map(|argument| match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(field)) => Some(field),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
 fn converted_array<C: SemanticContext>(
     context: &mut C,
     operand: &Expr,
@@ -823,7 +885,7 @@ fn with_typed_operands<DB: DatabaseLike>(
                                     QuantifiedElements::PushedCast(_) => true,
                                 }
                         }
-                        QuantifiedCoercions::Row(_) => false,
+                        QuantifiedCoercions::Row(_) => true,
                     })
                     .map(Proved::Quantified),
                 Expr::Function(Function {
@@ -876,18 +938,25 @@ fn with_typed_operands<DB: DatabaseLike>(
                     target: InTarget::Subquery(_),
                     ..
                 } => {
-                    if let Some(QuantifiedCoercions::Scalar {
-                        comparison: comparison @ OperatorCoercions { left: Some(_), .. },
-                        elements: QuantifiedElements::Whole,
-                        array: None,
-                    }) = view.quantified_coercions(occurrence).ok().flatten()
-                    {
-                        record_conversion(
+                    match view.quantified_coercions(occurrence).ok().flatten() {
+                        Some(QuantifiedCoercions::Scalar {
+                            comparison: comparison @ OperatorCoercions { left: Some(_), .. },
+                            elements: QuantifiedElements::Whole,
+                            array: None,
+                        }) => record_conversion(
                             &mut view,
                             &mut replacements,
                             expr,
                             comparison.left.as_ref(),
-                        );
+                        ),
+                        Some(QuantifiedCoercions::Row(fields)) => {
+                            if let Some(converted) =
+                                converted_row(&mut view, expr, &fields, &replacements)
+                            {
+                                replacements.insert(core::ptr::from_ref(&**expr), converted);
+                            }
+                        }
+                        _ => {}
                     }
                     None
                 }
@@ -1084,6 +1153,37 @@ fn rebuilt<C: SemanticContext>(
                 comparison.left.as_ref(),
                 replacements,
             ));
+            let compare_op = compare_op.clone();
+            Some(match current {
+                Expr::AnyOp { is_some, .. } => Expr::AnyOp {
+                    left,
+                    compare_op,
+                    right,
+                    is_some: *is_some,
+                },
+                _ => Expr::AllOp {
+                    left,
+                    compare_op,
+                    right,
+                },
+            })
+        }
+        (
+            Expr::AnyOp {
+                left,
+                compare_op,
+                right,
+                ..
+            }
+            | Expr::AllOp {
+                left,
+                compare_op,
+                right,
+            },
+            Proved::Quantified(QuantifiedCoercions::Row(fields)),
+        ) => {
+            let left = Box::new(converted_row(context, left, &fields, replacements)?);
+            let right = Box::new(materialized(right, replacements));
             let compare_op = compare_op.clone();
             Some(match current {
                 Expr::AnyOp { is_some, .. } => Expr::AnyOp {
@@ -1575,6 +1675,30 @@ mod tests {
     use super::*;
     use crate::parser::sql_parser::{parse_schema, PolicyLike, TargetName};
 
+    /// A two-field row proof fits only a row constructor with two positional fields, and the
+    /// fitted row reads as `(a, b)` without `ROW`.
+    #[test]
+    fn a_row_proof_converts_only_a_row_it_fits() {
+        let parsed = |operand: &str| {
+            Parser::new(&PostgreSqlDialect {})
+                .try_with_sql(operand)
+                .and_then(|mut parser| parser.parse_expr())
+                .expect("the operand parses")
+        };
+        for operand in ["(a, b, c)", "ROW(a => 1, b)", "a"] {
+            assert!(
+                row_fields(&parsed(operand)).is_none_or(|fields| fields.len() != 2),
+                "{operand}"
+            );
+        }
+        let row = parsed("ROW(a, b)");
+        let fields = row_fields(&row).expect("ROW(a, b) is a row constructor");
+        assert_eq!(
+            spelled_row(fields.into_iter().cloned().collect()).to_string(),
+            "(a, b)"
+        );
+    }
+
     #[test]
     fn interval_input_modifiers_preserve_the_written_unit() {
         let database = parse_schema("CREATE TABLE docs (id INT PRIMARY KEY)").unwrap();
@@ -1845,6 +1969,41 @@ mod tests {
                 "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' = ANY (SELECT subjects())"
             )),
             membership
+        );
+    }
+
+    /// A row compared with a subquery converts each field as `PostgreSQL` stores it and
+    /// reads as `(a, b)` without `ROW`, whichever of `IN` and `= ANY` the clause spells,
+    /// and a one-field row reads as its field alone.
+    #[test]
+    fn a_row_tested_against_a_subquery_converts_each_field() {
+        let schema = |clause: &str| {
+            format!(
+                "CREATE TABLE docs (id UUID PRIMARY KEY);
+                 CREATE TABLE members (doc_id UUID, subject UUID);
+                 CREATE POLICY p ON docs USING ({clause});"
+            )
+        };
+        let membership = rewritten_using(&schema(
+            "(id, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') IN (SELECT doc_id, subject FROM members)",
+        ));
+        assert!(
+            membership.contains("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'"),
+            "{membership}"
+        );
+        for written in [
+            "ROW(id, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') IN (SELECT doc_id, subject FROM members)",
+            "(id, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') = ANY (SELECT doc_id, subject FROM members)",
+        ] {
+            assert_eq!(rewritten_using(&schema(written)), membership, "{written}");
+        }
+        assert_eq!(
+            rewritten_using(&schema(
+                "ROW('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') IN (SELECT subject FROM members)"
+            )),
+            rewritten_using(&schema(
+                "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' IN (SELECT subject FROM members)"
+            ))
         );
     }
 
