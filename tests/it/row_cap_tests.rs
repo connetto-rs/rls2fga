@@ -938,8 +938,8 @@ fn policy_caps_with_no_pair_relation_are_refused() {
                 ),
             POLICY_CAP_HELPERS,
             "projects_capped",
-            "the policy pairs 'kind::TEXT' with the rows 'authz.capped_kinds' returns, which is \
-             no literal a pair is named by",
+            "the policy pairs column 'kind' of 'public.projects' with column 'kind' of the rows \
+             'authz.capped_kinds' returns, and the two are not of one type",
         ),
         (
             POLICY_CAPS.replace(
@@ -951,17 +951,6 @@ fn policy_caps_with_no_pair_relation_are_refused() {
             "projects_capped",
             "the policy pairs literals with the rows 'authz.capped_kinds' returns beside no \
              column of 'public.projects'",
-        ),
-        (
-            POLICY_CAPS.replace(
-                star,
-                "(organization_id, 1::authz.resource_kind) \
-                 IN (SELECT * FROM authz.capped_kinds('writer'))",
-            ),
-            POLICY_CAP_HELPERS,
-            "projects_capped",
-            "the policy pairs '1::authz.resource_kind' with the rows 'authz.capped_kinds' \
-             returns, which is no literal a pair is named by",
         ),
         (
             POLICY_CAPS.replace(
@@ -995,6 +984,25 @@ fn policy_caps_with_no_pair_relation_are_refused() {
             "expected {reason}, got {refused:?}"
         );
     }
+    let schema = POLICY_CAPS.replace(
+        star,
+        "(organization_id, 1::authz.resource_kind) IN (SELECT * FROM authz.capped_kinds('writer'))",
+    );
+    let using = db_of(&schema)
+        .parser_only("PostgreSQL casts no integer to an enum")
+        .classify(&installation_translator(POLICY_CAP_HELPERS))
+        .into_iter()
+        .find(|classified| classified.name() == "projects_capped")
+        .and_then(|classified| classified.using_classification().cloned())
+        .expect("projects_capped USING should classify");
+    assert_eq!(using.confidence, ConfidenceLevel::D);
+    let reason = "the policy pairs '1::authz.resource_kind' with the rows \
+                  'authz.capped_kinds' returns, which is no literal a pair is named by";
+    let refused = refusal_reasons(&using.pattern);
+    assert!(
+        refused.iter().any(|refused| refused.contains(reason)),
+        "expected {reason}, got {refused:?}"
+    );
     let schema = POLICY_CAPS.replace(
         star,
         "(organization_id, projects.missing) IN (SELECT * FROM authz.capped_kinds('writer'))",
