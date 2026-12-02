@@ -73,7 +73,7 @@ pub(crate) fn renaming_casts(expr: &Expr, registry: &FunctionRegistry) -> Vec<St
             reasons.push(reason);
         }
     };
-    let _ = sqlparser::ast::visit_expressions(expr, |node| {
+    let _ = crate::visit::visit_expressions(expr, |node| {
         if let Some(request) = request_read(node, registry) {
             if let Some(cast) = &request.renaming {
                 note(renaming_reason(

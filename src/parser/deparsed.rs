@@ -9,7 +9,7 @@ use sql_traits::utils::{figured_output_name, quote_identifier};
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, Expr, Fetch, FunctionArguments, Ident, InTarget,
     LimitClause, ObjectNamePart, Query, SelectItem, SetExpr, TypedString, UnaryOperator, Value,
-    ValueWithSpan, VisitMut, VisitorMut,
+    ValueWithSpan, VisitorMut,
 };
 
 use crate::classifier::recognizers::unparenthesize;
@@ -76,7 +76,7 @@ pub(crate) fn expanded_row_comparisons(clause: &mut Expr) {
             ControlFlow::Continue(())
         }
     }
-    let walk = VisitMut::visit(clause, &mut Expanded);
+    let walk = crate::visit::walk_mut(clause, &mut Expanded);
     debug_assert!(walk.is_continue(), "the rewrite never breaks");
 }
 
@@ -121,7 +121,7 @@ pub(crate) fn listed_memberships(clause: &mut Expr) {
             ControlFlow::Continue(())
         }
     }
-    let walk = VisitMut::visit(clause, &mut Listed);
+    let walk = crate::visit::walk_mut(clause, &mut Listed);
     debug_assert!(walk.is_continue(), "the rewrite never breaks");
 }
 
@@ -133,7 +133,7 @@ pub(crate) fn listed_memberships(clause: &mut Expr) {
 /// store, a niladic keyword or a conditional expression in upper case, `FETCH FIRST`
 /// as `LIMIT`, and each output of a subquery under the name the deparse prints for it.
 pub(crate) fn deparsed_spellings(clause: &mut Expr) {
-    let walk = VisitMut::visit(clause, &mut Deparsed);
+    let walk = crate::visit::walk_mut(clause, &mut Deparsed);
     debug_assert!(walk.is_continue(), "the rewrite never breaks");
 }
 

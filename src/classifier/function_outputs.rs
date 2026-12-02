@@ -14,8 +14,8 @@ use core::ops::ControlFlow;
 use sql_traits::errors::ReturnedValuesError;
 use sql_traits::structs::{ReturnedOutput, ReturnedValue};
 use sqlparser::ast::{
-    visit_expressions, visit_expressions_mut, ArgMode, CaseWhen, CastKind, DataType, Expr,
-    InTarget, ObjectName, ObjectNamePart, SelectItem, Statement, Value,
+    ArgMode, CaseWhen, CastKind, DataType, Expr, InTarget, ObjectName, ObjectNamePart, SelectItem,
+    Statement, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -230,7 +230,7 @@ impl Outputs<'_> {
         projection: &mut Expr,
         qualifier: &str,
     ) -> ControlFlow<Option<OutputReadRefusal>> {
-        let scoped = visit_expressions(projection, |expr| match expr {
+        let scoped = crate::visit::visit_expressions(projection, |expr| match expr {
             Expr::Subquery(_)
             | Expr::Exists { .. }
             | Expr::In {
@@ -242,7 +242,7 @@ impl Outputs<'_> {
         if scoped.is_break() {
             return ControlFlow::Break(None);
         }
-        visit_expressions_mut(projection, |expr| {
+        crate::visit::visit_expressions_mut(projection, |expr| {
             let column = match expr {
                 Expr::Identifier(column) => column,
                 Expr::CompoundIdentifier(parts) => match parts.as_slice() {
@@ -324,7 +324,7 @@ fn setting_the_body_sets<F: FunctionLike>(function: &F, expr: &Expr) -> Option<S
         .map(|parameter| normalize_setting_key(&parameter.name.to_string()))
         .collect();
     let mut set = None;
-    let _ = visit_expressions(expr, |node| match current_setting_literal_key(node) {
+    let _ = crate::visit::visit_expressions(expr, |node| match current_setting_literal_key(node) {
         Some(key) if configured.contains(&key) => {
             set = Some(key);
             ControlFlow::Break(())

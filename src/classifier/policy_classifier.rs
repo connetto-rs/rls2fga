@@ -418,7 +418,7 @@ fn apply_monetary_check(
         return classified;
     }
     let mut money_cast = None;
-    let _ = sqlparser::ast::visit_expressions(expr, |node| {
+    let _ = crate::visit::visit_expressions(expr, |node| {
         if CastChain::peeled(node).0.outermost() == Some("money") {
             money_cast = Some(node.to_string());
             return ControlFlow::Break(());

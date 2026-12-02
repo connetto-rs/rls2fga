@@ -17,7 +17,7 @@ use crate::no_std_prelude::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, Ident, Value, VisitMut, VisitorMut};
+use sqlparser::ast::{Expr, Ident, Value, VisitorMut};
 
 use crate::classifier::function_registry::FunctionRegistry;
 use crate::classifier::patterns::{
@@ -355,14 +355,17 @@ fn view_path<'db, DB: DatabaseLike>(
     }
     let condition = condition.map(|condition| {
         let mut rewritten = condition.clone();
-        let _ = rewritten.visit(&mut BaseColumns {
-            table: table.stored_table_name().to_string(),
-            columns: condition_columns
-                .iter()
-                .map(|(index, column)| (*index, column.stored_column_name().to_string()))
-                .collect(),
-            index: 0,
-        });
+        let _ = crate::visit::walk_mut(
+            &mut rewritten,
+            &mut BaseColumns {
+                table: table.stored_table_name().to_string(),
+                columns: condition_columns
+                    .iter()
+                    .map(|(index, column)| (*index, column.stored_column_name().to_string()))
+                    .collect(),
+                index: 0,
+            },
+        );
         without_implied_casts(&rewritten, table, db)
     });
     Ok(Some(OwnerRightsView {

@@ -10,7 +10,7 @@ use core::cmp::Ordering;
 use core::ops::ControlFlow;
 use sqlparser::ast::{
     BinaryOperator, DataType, Expr, Ident, InTarget, ObjectName, ObjectNamePart, Query, SelectItem,
-    SetExpr, TableAlias, TableFactor, Value, Visit, VisitMut, Visitor, VisitorMut,
+    SetExpr, TableAlias, TableFactor, Value, Visit, Visitor, VisitorMut,
 };
 
 use super::attribute::{attribute_operator, ROW_PURE_FUNCTIONS};
@@ -65,7 +65,7 @@ pub(crate) fn residual_relations<'db, DB: DatabaseLike>(
     state: &ExpansionState<'_, 'db, DB>,
 ) -> Option<Vec<TableId>> {
     let mut names = RelationNames::default();
-    if Visit::visit(&*conjunct, &mut names).is_break() {
+    if crate::visit::walk(&*conjunct, &mut names).is_break() {
         return None;
     }
     if names.0.is_empty() {
@@ -103,7 +103,7 @@ pub(crate) fn residual_relations<'db, DB: DatabaseLike>(
     if reaches_the_guarded_row(conjunct, db, scope) {
         return None;
     }
-    if VisitMut::visit(conjunct, &mut QualifyRelations { db }).is_break() {
+    if crate::visit::walk_mut(conjunct, &mut QualifyRelations { db }).is_break() {
         return None;
     }
     Some(relations.into_iter().collect())
@@ -152,7 +152,7 @@ impl SessionColumns {
             }
         }
 
-        expr.visit(&mut Named(family)).is_break()
+        crate::visit::walk(expr, &mut Named(family)).is_break()
     }
 }
 
@@ -362,9 +362,7 @@ fn answer_depends_on_the_asker(
         }
     }
 
-    conjunct
-        .visit(&mut AskerDependence { registry, columns })
-        .is_break()
+    crate::visit::walk(conjunct, &mut AskerDependence { registry, columns }).is_break()
 }
 
 /// The two sides of a comparison, absent where `expr` is not one.
@@ -468,13 +466,15 @@ fn reaches_the_guarded_row<DB: DatabaseLike>(
             .map(|column| (column.clone(), 1))
             .collect(),
     };
-    conjunct
-        .visit(&mut GuardedReference {
+    crate::visit::walk(
+        conjunct,
+        &mut GuardedReference {
             db,
             enclosing: &enclosing,
             scopes: vec![membership],
-        })
-        .is_break()
+        },
+    )
+    .is_break()
 }
 
 /// What one query's own `FROM` binds, or [`None`] where one of its relations is not a
@@ -571,7 +571,7 @@ fn residual_never_true_when_empty<DB: DatabaseLike>(
         db,
         ok: true,
     };
-    let _ = VisitMut::visit(&mut substituted, &mut visitor);
+    let _ = crate::visit::walk_mut(&mut substituted, &mut visitor);
     visitor.ok && never_true(&substituted)
 }
 
@@ -761,7 +761,7 @@ pub(super) fn row_changing_call(node: &impl Visit) -> Option<String> {
     }
 
     let mut found = RowChangingCall(None);
-    let _ = node.visit(&mut found);
+    let _ = crate::visit::walk(node, &mut found);
     found.0
 }
 
@@ -875,7 +875,7 @@ mod tests {
                 panic!("expected query");
             };
             assert_eq!(
-                query.visit(&mut RelationNames::default()).is_continue(),
+                crate::visit::walk(query, &mut RelationNames::default()).is_continue(),
                 plain,
                 "{sql}"
             );

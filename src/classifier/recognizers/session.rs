@@ -552,7 +552,7 @@ fn tells_presence(source: &DeclaredSource) -> bool {
 /// Answers for diagnosis, after recognition failed.
 pub(crate) fn refused_absence_tests(expr: &Expr, registry: &FunctionRegistry) -> Vec<String> {
     let mut reasons: Vec<String> = Vec::new();
-    let _ = sqlparser::ast::visit_expressions(expr, |node| {
+    let _ = crate::visit::visit_expressions(expr, |node| {
         let (Expr::IsNull { expr: tested, .. } | Expr::IsNotNull { expr: tested, .. }) = node
         else {
             return core::ops::ControlFlow::<()>::Continue(());
@@ -631,7 +631,7 @@ fn absence_refusal(tested: &Expr, registry: &FunctionRegistry) -> Option<String>
 /// Answers for diagnosis, after recognition failed.
 pub(crate) fn refused_emptied_reads(expr: &Expr, registry: &FunctionRegistry) -> Vec<String> {
     let mut reasons: Vec<String> = Vec::new();
-    let _ = sqlparser::ast::visit_expressions(expr, |node| {
+    let _ = crate::visit::visit_expressions(expr, |node| {
         if let Some(reason) = emptied_read_refusal(node, registry) {
             if !reasons.contains(&reason) {
                 reasons.push(reason);
@@ -918,7 +918,7 @@ pub(super) fn set_read<'r>(
 /// are then not what is missing, the declaration is.
 pub(crate) fn undeclared_set_reads(expr: &Expr, registry: &FunctionRegistry) -> Vec<String> {
     let mut reasons: Vec<String> = Vec::new();
-    let _ = sqlparser::ast::visit_expressions(expr, |node| {
+    let _ = crate::visit::visit_expressions(expr, |node| {
         let source = match node {
             Expr::AnyOp {
                 compare_op: BinaryOperator::Eq,

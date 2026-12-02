@@ -32,7 +32,7 @@ pub(crate) fn empty_readings<'r>(
     registry: &'r FunctionRegistry,
 ) -> Vec<(&'r DeclaredSource, String)> {
     let mut readings: Vec<(&DeclaredSource, String)> = Vec::new();
-    let _ = sqlparser::ast::visit_expressions(expr, |node| {
+    let _ = crate::visit::visit_expressions(expr, |node| {
         let mut record = |source: &'r DeclaredSource| {
             let reading = (source, node.to_string());
             if !readings.contains(&reading) {
@@ -134,7 +134,7 @@ pub(crate) fn fallback_empty_readings(
     registry: &FunctionRegistry,
 ) -> Vec<(String, String)> {
     let mut readings: Vec<(String, String)> = Vec::new();
-    let _ = sqlparser::ast::visit_expressions(expr, |node| {
+    let _ = crate::visit::visit_expressions(expr, |node| {
         let mut record = |first: &FallbackStep, rest: &[FallbackStep], admits: bool| {
             if !admits {
                 return;

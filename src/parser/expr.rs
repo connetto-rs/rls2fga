@@ -336,7 +336,7 @@ pub fn is_coalesce_wrapped(expr: &Expr) -> bool {
 /// Column qualifiers are identifiers, so `docs.owner_id` never reports `docs`.
 pub fn reads_relation(expr: &Expr, mut matches: impl FnMut(&str) -> bool) -> bool {
     let mut reads = false;
-    let _ = sqlparser::ast::visit_relations(expr, |name| {
+    let _ = crate::visit::visit_relations(expr, |name| {
         if matches(&name.to_string()) {
             reads = true;
             return core::ops::ControlFlow::Break(());

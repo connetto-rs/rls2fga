@@ -14,7 +14,7 @@ use core::ops::ControlFlow;
 use sqlparser::ast::{
     helpers::attached_token::AttachedToken, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArguments, FunctionCalledOnNull, FunctionSecurity, FunctionSetValue, Ident, ObjectName,
-    ObjectNamePart, Query, TableFactor, Value, Visit, VisitMut, Visitor, VisitorMut,
+    ObjectNamePart, Query, TableFactor, Value, Visitor, VisitorMut,
 };
 
 use crate::classifier::function_registry::FunctionRegistry;
@@ -279,7 +279,7 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
             bound: &bound,
             failed: None,
         };
-        let _ = VisitMut::visit(&mut body, &mut qualify);
+        let _ = crate::visit::walk_mut(&mut body, &mut qualify);
         if let Some(reason) = qualify.failed {
             return Some(refused(format!(
                 "The body of '{function_name}' {reason}, so the call is not expanded"
@@ -305,7 +305,7 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
         bound,
         ..BodyScan::default()
     };
-    let _ = body.visit(&mut scan);
+    let _ = crate::visit::walk(&body, &mut scan);
     if let Some(shape) = scan.unmodeled_relation {
         return Some(refused(format!(
             "The body of '{function_name}' reads {shape}, a relation shape the \
@@ -504,7 +504,7 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
         scope_names: &scan.scope_names,
         failed: None,
     };
-    let _ = VisitMut::visit(&mut substituted, &mut rewrite);
+    let _ = crate::visit::walk_mut(&mut substituted, &mut rewrite);
     if let Some(reason) = rewrite.failed {
         return Some(refused(format!(
             "The body of '{function_name}' {reason}, so the call is not expanded"
@@ -900,7 +900,7 @@ fn bound_names(body: &Expr) -> Vec<String> {
         }
     }
     let mut collect = Collect(Vec::new());
-    let _ = body.visit(&mut collect);
+    let _ = crate::visit::walk(body, &mut collect);
     collect.0
 }
 
@@ -964,7 +964,7 @@ fn argument_columns(expr: &Expr) -> ArgumentColumns {
         has_bare_column: false,
         qualifiers: Vec::new(),
     });
-    let _ = expr.visit(&mut collector);
+    let _ = crate::visit::walk(expr, &mut collector);
     collector.0
 }
 /// Whether the computed argument's expression contains a subquery.
@@ -978,7 +978,7 @@ fn contains_query(expr: &Expr) -> bool {
         }
     }
     let mut finder = FindsQuery(false);
-    let _ = expr.visit(&mut finder);
+    let _ = crate::visit::walk(expr, &mut finder);
     finder.0
 }
 
@@ -1013,7 +1013,7 @@ fn qualify_argument_columns(expr: &Expr, outer_parts: &[Ident]) -> Option<Expr> 
     }
     let mut rewritten = expr.clone();
     let mut qualify = Qualify { outer_parts };
-    let _ = VisitMut::visit(&mut rewritten, &mut qualify);
+    let _ = crate::visit::walk_mut(&mut rewritten, &mut qualify);
     Some(rewritten)
 }
 

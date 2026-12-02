@@ -335,7 +335,7 @@ impl P19Table {
             ControlFlow::Continue(())
         });
         select.selection.iter_mut().for_each(|selection| {
-            let _ = selection.visit(&mut qualify);
+            let _ = crate::visit::walk_mut(selection, &mut qualify);
         });
     }
 }
@@ -528,7 +528,7 @@ fn p19_conjunct_role(
         ));
         ControlFlow::Continue(())
     });
-    let _ = conjunct.visit(&mut collect);
+    let _ = crate::visit::walk(conjunct, &mut collect);
     if sides.contains(&P19Side::Other) || sides.contains(&P19Side::Guarded) || sides.len() == 2 {
         return None;
     }
@@ -638,7 +638,7 @@ fn p19_reads_link_deep(conjunct: &Expr, link: &P19Table) -> bool {
         name: link.name.as_str(),
         alias: link.alias.as_deref(),
     };
-    conjunct.visit(&mut reader).is_break()
+    crate::visit::walk(conjunct, &mut reader).is_break()
 }
 
 struct P19LinkReader<'a> {

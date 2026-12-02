@@ -14,7 +14,7 @@ use core::ops::ControlFlow;
 use sql_traits::prelude::{ExpressionScope, IdentifierCase, SemanticProofs};
 use sqlparser::ast::{
     Distinct, GroupByExpr, Ident, JoinOperator, LimitClause, ObjectName, Query, SetExpr,
-    TableAlias, TableInheritance, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut,
+    TableAlias, TableInheritance, TableWithJoins, Visitor, VisitorMut,
 };
 
 mod indirect;
@@ -576,7 +576,7 @@ fn foreign_references(
         }
         ControlFlow::Continue(())
     });
-    let _ = expr.visit(&mut v);
+    let _ = crate::visit::walk(expr, &mut v);
     found
 }
 
@@ -608,11 +608,14 @@ fn replace_compound_identifier(expr: &mut Expr, from: (&str, &str), to: &Ident) 
     }
 
     let (qualifier, column) = from;
-    let _ = expr.visit(&mut Replacer {
-        qualifier,
-        column,
-        to,
-    });
+    let _ = crate::visit::walk_mut(
+        expr,
+        &mut Replacer {
+            qualifier,
+            column,
+            to,
+        },
+    );
 }
 
 /// The single `Select` a query's body is, if it is one.
@@ -970,7 +973,7 @@ fn names_no_column(expr: &Expr) -> bool {
         }
     }
 
-    expr.visit(&mut Columns).is_continue()
+    crate::visit::walk(expr, &mut Columns).is_continue()
 }
 
 /// The `(tested value, subquery)` of `x IN (SELECT ...)`, `x = ANY (SELECT ...)` or
@@ -1309,7 +1312,7 @@ fn unshadow_scope(select: &mut Select, outer: &str) -> Option<()> {
         outer,
         refused: false,
     };
-    let _ = select.visit(&mut renamer);
+    let _ = crate::visit::walk_mut(select, &mut renamer);
     if renamer.refused {
         return None;
     }
@@ -3094,7 +3097,7 @@ fn strip_qualifier(
         }
         ControlFlow::Continue(())
     });
-    let _ = expr.visit(&mut v);
+    let _ = crate::visit::walk_mut(expr, &mut v);
 }
 
 pub(super) fn predicate_references_other_table(
@@ -3116,7 +3119,7 @@ pub(super) fn predicate_references_other_table(
         }
         ControlFlow::Continue(())
     });
-    expr.visit(&mut v).is_break()
+    crate::visit::walk(expr, &mut v).is_break()
 }
 
 #[derive(Debug, Default)]
@@ -3192,7 +3195,7 @@ fn predicate_has_ambiguous_unqualified_column(
         }
         ControlFlow::Continue(())
     });
-    expr.visit(&mut v).is_break()
+    crate::visit::walk(expr, &mut v).is_break()
 }
 
 /// Whether a column qualifier names this scan.
