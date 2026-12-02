@@ -723,7 +723,8 @@ pub struct HelperValues {
     pub predicates: Vec<AttributePredicate>,
 }
 
-/// One call of a declared helper and the rows of `level` it returns, at the labels it is
+/// One call of a declared helper, or one item of the `WITH` of its body read for the
+/// arguments it is called with, and the rows of `level` it returns, at the labels it is
 /// read at where the helper returns labels beside its keys.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HelperCall {
@@ -731,6 +732,9 @@ pub struct HelperCall {
     pub function: String,
     /// Its arguments, each a literal as SQL spells it.
     pub arguments: Vec<String>,
+    /// The item of the helper's body the rows come from, named as `PostgreSQL` stores
+    /// it, `None` where they are the rows the helper returns.
+    pub item: Option<String>,
     /// The label each column of labels the helper returns beside its keys holds, each a
     /// literal as SQL spells it, in the order the helper returns those columns. Empty
     /// where the call returns its keys whatever labels they come with.
@@ -896,14 +900,18 @@ pub enum CapKeeps {
     Outside,
 }
 
-/// The rows one call of a declared helper returning `TABLE (...)` returns, each pair of
-/// values an object of its own holding whoever the rows returning it grant it to.
+/// The rows one call of a declared helper returning `TABLE (...)`, or one item of the
+/// `WITH` of its body, returns, each pair of values an object of its own holding whoever
+/// the rows returning it grant it to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HelperPairs {
     /// The helper returning the pairs, as declared.
     pub function: String,
     /// Its arguments, each a literal as SQL spells it.
     pub arguments: Vec<String>,
+    /// The item of the helper's body the pairs come from, named as `PostgreSQL` stores
+    /// it, `None` where they are the pairs the helper returns.
+    pub item: Option<String>,
     /// The label each column of labels the helper returns beside its pairs is read at,
     /// each a literal as SQL spells it, in the order the helper returns those columns,
     /// its pairs then the columns holding no labels. Empty where the helper returns no
