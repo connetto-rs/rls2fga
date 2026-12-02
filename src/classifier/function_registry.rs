@@ -447,6 +447,8 @@ pub struct FunctionRegistry {
     pub(crate) functions: BTreeMap<FunctionKey, FunctionSemantic>,
     function_names: BTreeMap<FunctionKey, String>,
     function_resolution: BTreeMap<FunctionKey, FunctionKey>,
+    /// The schema a declaration naming none was created in, the first of the search path.
+    creation_schema: Option<(String, bool)>,
     /// Columns confirmed as public flags. Only these reach confidence A, so an
     /// implicit wildcard grant always surfaces for review.
     pub(crate) public_flag_columns: BTreeSet<String>,
@@ -492,6 +494,7 @@ impl FunctionRegistry {
             functions: BTreeMap::new(),
             function_names: BTreeMap::new(),
             function_resolution: BTreeMap::new(),
+            creation_schema: None,
             public_flag_columns: BTreeSet::new(),
             attribute_columns: Vec::new(),
             owner_bound_accessors: BTreeMap::new(),
@@ -721,7 +724,7 @@ impl FunctionRegistry {
     }
 
     pub(crate) fn resolved_target_name(&self, target: &TargetName<'_>) -> String {
-        self.resolved_key_name(&FunctionKey::from_target(target))
+        self.resolved_key_name(&self.declared_key(target))
     }
 
     fn resolved_key_name(&self, key: &FunctionKey) -> String {
@@ -737,8 +740,19 @@ impl FunctionRegistry {
         self.functions.get(resolved.as_str())
     }
 
+    /// The key of the function declared as `target`, qualified by the schema it was created
+    /// in where the declaration names none.
+    fn declared_key(&self, target: &TargetName<'_>) -> FunctionKey {
+        match (target.schema(), &self.creation_schema) {
+            (None, Some((schema, quoted))) => {
+                FunctionKey::qualified(schema, *quoted, target.name(), target.name_is_quoted())
+            }
+            _ => FunctionKey::from_target(target),
+        }
+    }
+
     fn target_key(&self, target: &TargetName<'_>) -> FunctionKey {
-        let key = FunctionKey::from_target(target);
+        let key = self.declared_key(target);
         self.function_resolution.get(&key).cloned().unwrap_or(key)
     }
 
@@ -774,20 +788,13 @@ impl FunctionRegistry {
     /// unqualified call and reports an ambiguous one rather than picking.
     fn prepare_function_resolution<DB: DatabaseLike>(&mut self, db: &DB) {
         self.function_resolution.clear();
-        let canonical_key = |target: &TargetName<'_>| match target.schema() {
-            Some(_) => FunctionKey::from_target(target),
-            None => db.search_path().next().map_or_else(
-                || FunctionKey::from_target(target),
-                |(schema, quoted)| {
-                    FunctionKey::qualified(schema, quoted, target.name(), target.name_is_quoted())
-                },
-            ),
-        };
+        self.creation_schema = db
+            .search_path()
+            .next()
+            .map(|(schema, quoted)| (schema.to_string(), quoted));
         for function in db.functions() {
             let target = function.target_name();
-            let canonical = canonical_key(&target);
-            self.function_resolution
-                .insert(FunctionKey::from_target(&target), canonical.clone());
+            let canonical = self.declared_key(&target);
             self.function_resolution
                 .insert(canonical.clone(), canonical.clone());
 
@@ -796,7 +803,7 @@ impl FunctionRegistry {
                 .resolve_target_function(call, IdentifierCase::AsWritten)
                 .ok()
                 .flatten()
-                .is_some_and(|winner| canonical_key(&winner.target_name()) == canonical);
+                .is_some_and(|winner| self.declared_key(&winner.target_name()) == canonical);
             if wins {
                 self.function_resolution.insert(
                     FunctionKey::unqualified(target.name(), target.name_is_quoted()),

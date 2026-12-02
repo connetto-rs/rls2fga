@@ -6,23 +6,13 @@
 //! binds every key column.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use rls2fga::parser::sql_parser::ParserDB;
+use crate::support::catalog::Schema;
 use rls2fga::translator::Translation;
 use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::RecordDerivation;
 use rls2fga::types::TranslationNote;
 
 use crate::support::deployment::{db, translator_builder};
-
-/// The control: one join column, classifies today.
-const ONE_COLUMN: &str = "
-CREATE TABLE p1(id INT PRIMARY KEY, owner TEXT);
-ALTER TABLE p1 ENABLE ROW LEVEL SECURITY;
-CREATE TABLE s1(paper_id INT NOT NULL, viewer TEXT NOT NULL, PRIMARY KEY(paper_id, viewer));
-CREATE POLICY p1_p ON p1 FOR SELECT USING (
-  EXISTS (SELECT 1 FROM s1 s WHERE s.paper_id = p1.id
-            AND s.viewer = current_setting('app.user_id', true)));
-";
 
 /// The report: the same shape joined on the guarded table's two-column key.
 const TWO_COLUMNS: &str = "
@@ -35,7 +25,7 @@ CREATE POLICY p2_p ON p2 FOR SELECT USING (
             AND s.viewer = current_setting('app.user_id', true)));
 ";
 
-fn parse(sql: &str) -> ParserDB {
+fn parse(sql: &str) -> Schema {
     db(sql)
 }
 
@@ -45,8 +35,8 @@ fn translator() -> rls2fga::translator::Translator {
         .build()
 }
 
-fn translation(db: &ParserDB) -> Translation {
-    translator().translate(db).expect("translation plans")
+fn translation(db: &Schema) -> Translation {
+    db.translate(&translator()).expect("translation plans")
 }
 
 fn below_threshold_notes(translation: &Translation) -> Vec<String> {
@@ -68,7 +58,16 @@ fn below_threshold_notes(translation: &Translation) -> Vec<String> {
 /// worse than the one-column control, so neither fixture drops a clause.
 #[test]
 fn a_composite_key_membership_join_is_not_graded_below_its_one_column_shape() {
-    let control_db = parse(ONE_COLUMN);
+    let control_db = parse(
+        "
+CREATE TABLE p1(id INT PRIMARY KEY, owner TEXT);
+ALTER TABLE p1 ENABLE ROW LEVEL SECURITY;
+CREATE TABLE s1(paper_id INT NOT NULL, viewer TEXT NOT NULL, PRIMARY KEY(paper_id, viewer));
+CREATE POLICY p1_p ON p1 FOR SELECT USING (
+  EXISTS (SELECT 1 FROM s1 s WHERE s.paper_id = p1.id
+            AND s.viewer = current_setting('app.user_id', true)));
+",
+    );
     let control = translation(&control_db);
     assert_eq!(
         below_threshold_notes(&control),
@@ -84,19 +83,6 @@ fn a_composite_key_membership_join_is_not_graded_below_its_one_column_shape() {
         "one added equality between two key columns narrows the relationship"
     );
 }
-
-/// The same shape with a residual only SQL can evaluate, which forces the joined
-/// derivation whose bound query the report probed.
-const TWO_COLUMNS_SQL_RESIDUAL: &str = "
-CREATE TABLE p2(tenant_id INT NOT NULL, id INT NOT NULL, owner TEXT, PRIMARY KEY(tenant_id, id));
-ALTER TABLE p2 ENABLE ROW LEVEL SECURITY;
-CREATE TABLE s2(tenant_id INT NOT NULL, paper_id INT NOT NULL, viewer TEXT NOT NULL,
-                note TEXT, PRIMARY KEY(tenant_id, paper_id, viewer));
-CREATE POLICY p2_p ON p2 FOR SELECT USING (
-  EXISTS (SELECT 1 FROM s2 s WHERE s.tenant_id = p2.tenant_id AND s.paper_id = p2.id
-            AND s.viewer = current_setting('app.user_id', true)
-            AND lower(s.note) = 'ok'));
-";
 
 /// Expected behaviour 2 of the report, on the plain shape: one membership row
 /// decides its records, and the object it names is keyed on both join columns.
@@ -128,7 +114,16 @@ fn a_composite_key_membership_row_keys_its_object_on_every_join_column() {
 /// to a prefix of a compound key answers for every row sharing that prefix.
 #[test]
 fn a_composite_key_membership_bound_query_binds_every_join_column() {
-    let sql = TWO_COLUMNS_SQL_RESIDUAL;
+    let sql = "
+CREATE TABLE p2(tenant_id INT NOT NULL, id INT NOT NULL, owner TEXT, PRIMARY KEY(tenant_id, id));
+ALTER TABLE p2 ENABLE ROW LEVEL SECURITY;
+CREATE TABLE s2(tenant_id INT NOT NULL, paper_id INT NOT NULL, viewer TEXT NOT NULL,
+                note TEXT, PRIMARY KEY(tenant_id, paper_id, viewer));
+CREATE POLICY p2_p ON p2 FOR SELECT USING (
+  EXISTS (SELECT 1 FROM s2 s WHERE s.tenant_id = p2.tenant_id AND s.paper_id = p2.id
+            AND s.viewer = current_setting('app.user_id', true)
+            AND lower(s.note) = 'ok'));
+";
     let db = parse(sql);
     let translated = translation(&db);
 
@@ -157,24 +152,6 @@ fn a_composite_key_membership_bound_query_binds_every_join_column() {
     );
 }
 
-/// A composite-FK-backed membership: the pairs are the host columns of one declared
-/// foreign key onto the parent's full primary key, so the parent is that table.
-const COMPOSITE_FK_PARENT: &str = "
-CREATE TABLE projects(tenant_id INT NOT NULL, id INT NOT NULL, PRIMARY KEY(tenant_id, id));
-CREATE TABLE docs(doc_id INT PRIMARY KEY, tenant_id INT NOT NULL, project_id INT NOT NULL,
-                  FOREIGN KEY (tenant_id, project_id) REFERENCES projects(tenant_id, id));
-CREATE TABLE project_members(tenant_id INT NOT NULL, project_id INT NOT NULL,
-                             user_id TEXT NOT NULL,
-                             PRIMARY KEY(tenant_id, project_id, user_id),
-                             FOREIGN KEY (tenant_id, project_id)
-                               REFERENCES projects(tenant_id, id));
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY d ON docs FOR SELECT USING (EXISTS (
-  SELECT 1 FROM project_members m
-  WHERE m.tenant_id = docs.tenant_id AND m.project_id = docs.project_id
-    AND m.user_id = current_setting('app.user_id', true)));
-";
-
 fn tuple_sql(sql: &str) -> String {
     let db = parse(sql);
     let translated = translation(&db);
@@ -198,29 +175,25 @@ fn a_self_keyed_membership_names_the_guarded_row_by_its_whole_key() {
 /// Membership tuples preserve the referenced parent's compound key.
 #[test]
 fn a_composite_fk_membership_names_the_referenced_parent_by_its_whole_key() {
-    let sql = COMPOSITE_FK_PARENT;
+    let sql = "
+CREATE TABLE projects(tenant_id INT NOT NULL, id INT NOT NULL, PRIMARY KEY(tenant_id, id));
+CREATE TABLE docs(doc_id INT PRIMARY KEY, tenant_id INT NOT NULL, project_id INT NOT NULL,
+                  FOREIGN KEY (tenant_id, project_id) REFERENCES projects(tenant_id, id));
+CREATE TABLE project_members(tenant_id INT NOT NULL, project_id INT NOT NULL,
+                             user_id TEXT NOT NULL,
+                             PRIMARY KEY(tenant_id, project_id, user_id),
+                             FOREIGN KEY (tenant_id, project_id)
+                               REFERENCES projects(tenant_id, id));
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY d ON docs FOR SELECT USING (EXISTS (
+  SELECT 1 FROM project_members m
+  WHERE m.tenant_id = docs.tenant_id AND m.project_id = docs.project_id
+    AND m.user_id = current_setting('app.user_id', true)));
+";
     let tuples = tuple_sql(sql);
     assert!(
         tuples.contains(r#"'projects:' || CASE WHEN "tenant_id""#)
             && tuples.contains(r#"'|' || CASE WHEN "project_id""#),
         "the parent object carries both host columns in its key's order:\n{tuples}"
     );
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    [
-        ("one_column", ONE_COLUMN),
-        ("two_columns", TWO_COLUMNS),
-        ("sql_residual", TWO_COLUMNS_SQL_RESIDUAL),
-        ("foreign_key_parent", COMPOSITE_FK_PARENT),
-    ]
-    .into_iter()
-    .map(|(name, schema)| crate::support::catalog::CatalogCase {
-        name: format!("composite_key_membership/{name}"),
-        schema: format!("{}{schema}", crate::support::deployment::ROLES),
-        translator: translator(),
-        session_time_zone: None,
-    })
-    .collect()
 }

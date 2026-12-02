@@ -1,16 +1,8 @@
-use rls2fga::parser::sql_parser::{parse_schema, SchemaError};
+use rls2fga::parser::sql_parser::SchemaError;
 use sql_traits::prelude::*;
 
 use crate::support;
-use crate::support::catalog::CatalogCase;
-
-const OWNED_TABLE: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);";
-const OTHER_TABLE: &str = "CREATE TABLE notes(id UUID PRIMARY KEY);";
-const REACHABLE_POLICY: &str = "CREATE SCHEMA app;\
-         SET search_path TO app;\
-         CREATE TABLE app.docs(id INT, owner_id INT);\
-         ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;\
-         CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = 1);";
+use crate::support::catalog::{rejected, Schema};
 
 const ALTER_POLICY: &str = "ALTER POLICY docs_sel ON docs USING (FALSE);";
 const RENAME_POLICY: &str = "ALTER POLICY docs_sel ON docs RENAME TO docs_select;";
@@ -32,77 +24,6 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app
     )
 }
 
-fn grant_schema(grant: &str, declare_role: bool) -> String {
-    let declaration = if declare_role { "CREATE ROLE app;" } else { "" };
-    format!("{declaration}{}", owned_policy_schema("TEXT", grant))
-}
-
-fn dumped_constraint_case() -> CatalogCase {
-    let schema = r"
-CREATE TABLE docs (id UUID NOT NULL, owner TEXT);
-CREATE TABLE doc_members (id UUID NOT NULL, doc_id UUID, user_id TEXT);
-CREATE TABLE archived_docs (stale BOOLEAN) INHERITS (docs);
-ALTER TABLE ONLY docs ADD CONSTRAINT docs_pkey PRIMARY KEY (id);
-ALTER TABLE ONLY doc_members ADD CONSTRAINT doc_members_pkey PRIMARY KEY (id);
-ALTER TABLE ONLY doc_members ADD CONSTRAINT doc_members_doc_id_fkey FOREIGN KEY (doc_id) REFERENCES docs(id);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT
-  USING (EXISTS (
-    SELECT 1 FROM doc_members m
-    WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
-";
-    CatalogCase {
-        name: "parser/dumped_constraint".into(),
-        schema: format!("{}{schema}", support::deployment::ROLES),
-        translator: support::deployment::translator_builder()
-            .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
-            .build(),
-        session_time_zone: None,
-    }
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    let mut cases = vec![dumped_constraint_case()];
-    for (name, schema) in [
-        ("owned_table", OWNED_TABLE),
-        ("other_table", OTHER_TABLE),
-        ("reachable_policy", REACHABLE_POLICY),
-    ] {
-        cases.push(CatalogCase {
-            name: format!("parser/{name}"),
-            schema: schema.into(),
-            translator: support::deployment::translator_builder().build(),
-            session_time_zone: None,
-        });
-    }
-    for (name, schema) in [
-        (
-            "altered_policy".to_string(),
-            owned_policy_schema("TEXT", ALTER_POLICY),
-        ),
-        (
-            "renamed_policy".to_string(),
-            owned_policy_schema("TEXT", RENAME_POLICY),
-        ),
-    ]
-    .into_iter()
-    .chain(
-        GRANTS
-            .into_iter()
-            .enumerate()
-            .map(|(index, grant)| (format!("declared_grant_{index}"), grant_schema(grant, true))),
-    ) {
-        cases.push(CatalogCase {
-            name: format!("parser/{name}"),
-            schema,
-            translator: support::deployment::translator_builder().build(),
-            session_time_zone: None,
-        });
-    }
-    cases
-}
-
 fn table<'db, DB: DatabaseLike>(db: &'db DB, name: &str) -> Option<&'db DB::Table> {
     db.table_by_target(TargetName::new(name, false), IdentifierCase::AsWritten)
         .expect("table lookup does not error against a fixture's own database")
@@ -116,22 +37,24 @@ fn function<'db, DB: DatabaseLike>(db: &'db DB, name: &str) -> Option<&'db DB::F
 #[test]
 fn parse_emi_schema_tables() {
     let db = support::parse_fixture_db("earth_metabolome");
+    let db = db.db();
 
     assert_eq!(db.number_of_tables(), 5, "Expected 5 tables");
-    assert!(table(&db, "users").is_some());
-    assert!(table(&db, "teams").is_some());
-    assert!(table(&db, "team_members").is_some());
-    assert!(table(&db, "ownables").is_some());
-    assert!(table(&db, "owner_grants").is_some());
+    assert!(table(db, "users").is_some());
+    assert!(table(db, "teams").is_some());
+    assert!(table(db, "team_members").is_some());
+    assert!(table(db, "ownables").is_some());
+    assert!(table(db, "owner_grants").is_some());
 }
 
 #[test]
 fn parse_emi_schema_columns() {
     let db = support::parse_fixture_db("earth_metabolome");
+    let db = db.db();
 
-    let ownables = table(&db, "ownables").expect("ownables table");
+    let ownables = table(db, "ownables").expect("ownables table");
     let cols: Vec<String> = ownables
-        .columns(&db)
+        .columns(db)
         .expect("ownables columns")
         .map(|c| c.column_name().to_string())
         .collect();
@@ -139,9 +62,9 @@ fn parse_emi_schema_columns() {
     assert_eq!(cols[0], "id");
     assert_eq!(cols[1], "owner_id");
 
-    let team_members = table(&db, "team_members").expect("team_members table");
+    let team_members = table(db, "team_members").expect("team_members table");
     let tm_col_count = team_members
-        .columns(&db)
+        .columns(db)
         .expect("team_members columns")
         .count();
     assert_eq!(tm_col_count, 2);
@@ -150,10 +73,11 @@ fn parse_emi_schema_columns() {
 #[test]
 fn parse_emi_schema_foreign_keys() {
     let db = support::parse_fixture_db("earth_metabolome");
+    let db = db.db();
 
-    let team_members = table(&db, "team_members").expect("team_members table");
+    let team_members = table(db, "team_members").expect("team_members table");
     let fk_count = team_members
-        .foreign_keys(&db)
+        .foreign_keys(db)
         .expect("team_members foreign keys")
         .count();
     assert!(
@@ -165,16 +89,18 @@ fn parse_emi_schema_foreign_keys() {
 #[test]
 fn parse_emi_functions() {
     let db = support::parse_fixture_db("earth_metabolome");
+    let db = db.db();
 
     // sql-traits tracks all function references, not just CREATE FUNCTION statements.
     // Verify the two user-defined functions are present.
-    assert!(function(&db, "auth_current_user_id").is_some());
-    assert!(function(&db, "get_owner_role").is_some());
+    assert!(function(db, "auth_current_user_id").is_some());
+    assert!(function(db, "get_owner_role").is_some());
 }
 
 #[test]
 fn parse_emi_policies() {
     let db = support::parse_fixture_db("earth_metabolome");
+    let db = db.db();
 
     let policies: Vec<_> = db.policies().collect();
     assert_eq!(policies.len(), 4, "Expected 4 policies");
@@ -227,6 +153,7 @@ fn parse_emi_policies() {
 #[test]
 fn parse_emi_rls_enabled() {
     let db = support::parse_fixture_db("earth_metabolome");
+    let db = db.db();
 
     let rls_tables: Vec<_> = db.rls_tables().expect("rls tables").collect();
     assert_eq!(rls_tables.len(), 1);
@@ -236,12 +163,13 @@ fn parse_emi_rls_enabled() {
 /// An altered policy exposes its replacement expression.
 #[test]
 fn a_policy_expression_altered_after_creation_is_the_one_translated() {
-    let db = parse_schema(&owned_policy_schema("TEXT", ALTER_POLICY))
+    let db = Schema::parse(&owned_policy_schema("TEXT", ALTER_POLICY))
         .expect("the altered policy parses");
+    let db = db.db();
     let policy = db.policies().next().expect("the policy survives the alter");
     assert_eq!(
         policy
-            .using_expression(&db)
+            .using_expression(db)
             .expect("the policy's literals read")
             .map(ToString::to_string)
             .as_deref(),
@@ -254,7 +182,7 @@ fn a_policy_expression_altered_after_creation_is_the_one_translated() {
 /// what `PostgreSQL` enforces.
 #[test]
 fn renaming_a_policy_is_still_accepted() {
-    parse_schema(&owned_policy_schema("TEXT", RENAME_POLICY))
+    Schema::parse(&owned_policy_schema("TEXT", RENAME_POLICY))
         .expect("a rename does not change the expression");
 }
 
@@ -265,8 +193,11 @@ fn renaming_a_policy_is_still_accepted() {
 fn a_grant_naming_a_role_the_schema_does_not_create_is_accepted() {
     for grant in GRANTS {
         for declare_role in [false, true] {
-            parse_schema(&grant_schema(grant, declare_role))
-                .unwrap_or_else(|error| panic!("`{grant}` must not refuse the schema {error}"));
+            Schema::parse(&{
+                let declaration = if declare_role { "CREATE ROLE app;" } else { "" };
+                format!("{declaration}{}", owned_policy_schema("TEXT", grant))
+            })
+            .unwrap_or_else(|error| panic!("`{grant}` must not refuse the schema {error}"));
         }
     }
 }
@@ -276,10 +207,8 @@ fn an_invalid_policy_is_rejected_before_alter_rename_or_grant() {
     for operation in [ALTER_POLICY, RENAME_POLICY].into_iter().chain(GRANTS) {
         assert!(
             matches!(
-                parse_schema(&owned_policy_schema("UUID", operation)),
-                Err(SchemaError::Schema(
-                    sql_traits::errors::Error::UnresolvedOperator { .. }
-                ))
+                rejected(&owned_policy_schema("UUID", operation)),
+                SchemaError::Schema(sql_traits::errors::Error::UnresolvedOperator { .. })
             ),
             "{operation}"
         );
@@ -308,10 +237,11 @@ fn no_schema_lookup_fails_on_any_fixture() {
     for dir in dirs {
         let name = dir.file_name().expect("fixture name").to_string_lossy();
         let sql = std::fs::read_to_string(dir.join("input.sql")).expect("fixture SQL");
-        let Ok(db) = parse_schema(&sql) else {
+        let Ok(db) = Schema::parse(&sql) else {
             continue;
         };
 
+        let db = db.db();
         if db.rls_tables().map(Iterator::count).is_err() {
             failures.push(format!("{name}: rls_tables"));
         }
@@ -320,52 +250,52 @@ fn no_schema_lookup_fails_on_any_fixture() {
             visited += 1;
             let mut note = |what: &str| failures.push(format!("{name}: {table_name} {what}"));
 
-            if table.has_row_level_security(&db).is_err() {
+            if table.has_row_level_security(db).is_err() {
                 note("has_row_level_security");
             }
-            if table.has_composite_primary_key(&db).is_err() {
+            if table.has_composite_primary_key(db).is_err() {
                 note("has_composite_primary_key");
             }
-            if table.primary_key_column(&db).is_err() {
+            if table.primary_key_column(db).is_err() {
                 note("primary_key_column");
             }
-            if table.primary_key_columns(&db).map(Iterator::count).is_err() {
+            if table.primary_key_columns(db).map(Iterator::count).is_err() {
                 note("primary_key_columns");
             }
-            if table.policies(&db).map(Iterator::count).is_err() {
+            if table.policies(db).map(Iterator::count).is_err() {
                 note("policies");
             }
 
-            match table.columns(&db) {
+            match table.columns(db) {
                 Ok(columns) => {
                     for column in columns {
-                        if column.is_nullable(&db).is_err() {
+                        if column.is_nullable(db).is_err() {
                             note("column is_nullable");
                         }
                     }
                 }
                 Err(_) => note("columns"),
             }
-            match table.unique_indices(&db) {
+            match table.unique_indices(db) {
                 Ok(indices) => {
                     for index in indices {
-                        if index.columns(&db).map(Iterator::count).is_err() {
+                        if index.columns(db).map(Iterator::count).is_err() {
                             note("unique index columns");
                         }
                     }
                 }
                 Err(_) => note("unique_indices"),
             }
-            match table.foreign_keys(&db) {
+            match table.foreign_keys(db) {
                 Ok(foreign_keys) => {
                     for foreign_key in foreign_keys {
-                        if foreign_key.host_column(&db).is_err() {
+                        if foreign_key.host_column(db).is_err() {
                             note("fk host_column");
                         }
-                        if foreign_key.host_columns(&db).map(Iterator::count).is_err() {
+                        if foreign_key.host_columns(db).map(Iterator::count).is_err() {
                             note("fk host_columns");
                         }
-                        if foreign_key.referenced_table(&db).is_err() {
+                        if foreign_key.referenced_table(db).is_err() {
                             note("fk referenced_table");
                         }
                     }
@@ -393,16 +323,16 @@ fn no_schema_lookup_fails_on_any_fixture() {
 /// `db_lookup` and the generator are covering a condition that can genuinely arise.
 #[test]
 fn a_table_queried_against_another_database_is_reported() {
-    let owning = parse_schema(OWNED_TABLE).expect("schema should parse");
-    let other = parse_schema(OTHER_TABLE).expect("schema parses");
+    let owning = Schema::parse("CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);")
+        .expect("schema should parse");
+    let other = Schema::parse("CREATE TABLE notes(id UUID PRIMARY KEY);").expect("schema parses");
 
-    let docs = table(&owning, "docs").expect("docs table");
+    let owning = owning.db();
+    let other = other.db();
+    let docs = table(owning, "docs").expect("docs table");
+    assert!(docs.columns(owning).is_ok(), "its own database resolves it");
     assert!(
-        docs.columns(&owning).is_ok(),
-        "its own database resolves it"
-    );
-    assert!(
-        docs.columns(&other).is_err(),
+        docs.columns(other).is_err(),
         "a database without the table must report rather than answer"
     );
 }
@@ -415,13 +345,12 @@ fn a_table_queried_against_another_database_is_reported() {
 /// every model built from one bound the policy to rows RLS never guarded.
 #[test]
 fn a_policy_naming_a_table_the_search_path_cannot_reach_is_refused() {
-    let error = parse_schema(
+    let error = rejected(
         "CREATE SCHEMA app;\
          CREATE TABLE app.docs(id INT, owner_id INT);\
          ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;\
          CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = 1);",
-    )
-    .expect_err("an unreachable policy target must refuse the schema");
+    );
 
     let message = error.to_string();
     assert!(
@@ -430,14 +359,21 @@ fn a_policy_naming_a_table_the_search_path_cannot_reach_is_refused() {
     );
 
     // The same schema with the path that makes the reference legal.
-    parse_schema(REACHABLE_POLICY).expect("the path makes the reference resolve");
+    Schema::parse(
+        "CREATE SCHEMA app;\
+         SET search_path TO app;\
+         CREATE TABLE app.docs(id INT, owner_id INT);\
+         ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY;\
+         CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = 1);",
+    )
+    .expect("the path makes the reference resolve");
 }
 
 /// A foreign key the schema does not satisfy is refused. Downstream inference resolves
 /// referenced tables eagerly, so an orphan reference has to stop at the parse.
 #[test]
 fn a_foreign_key_the_schema_does_not_satisfy_is_refused() {
-    for (what, sql) in [
+    for (_, sql) in [
         (
             "absent table",
             "CREATE TABLE tasks(id INT, project_id INT REFERENCES projects(id));",
@@ -453,10 +389,7 @@ fn a_foreign_key_the_schema_does_not_satisfy_is_refused() {
              CREATE TABLE tasks(id INT, code INT REFERENCES projects(code));",
         ),
     ] {
-        assert!(
-            parse_schema(sql).is_err(),
-            "a foreign key naming a {what} must refuse the schema"
-        );
+        rejected(sql);
     }
 }
 
@@ -467,11 +400,26 @@ fn a_foreign_key_the_schema_does_not_satisfy_is_refused() {
 /// schema's keys resolve instead of refusing the whole input.
 #[test]
 fn the_dumped_constraint_spelling_parses_and_translates() {
-    let case = dumped_constraint_case();
-    let database = case.source().expect("schema should parse");
-    let translation = case
-        .translator
-        .translate(&database)
+    let schema = r"
+CREATE TABLE docs (id UUID NOT NULL, owner TEXT);
+CREATE TABLE doc_members (id UUID NOT NULL, doc_id UUID, user_id TEXT);
+CREATE TABLE archived_docs (stale BOOLEAN) INHERITS (docs);
+ALTER TABLE ONLY docs ADD CONSTRAINT docs_pkey PRIMARY KEY (id);
+ALTER TABLE ONLY doc_members ADD CONSTRAINT doc_members_pkey PRIMARY KEY (id);
+ALTER TABLE ONLY doc_members ADD CONSTRAINT doc_members_doc_id_fkey FOREIGN KEY (doc_id) REFERENCES docs(id);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT
+  USING (EXISTS (
+    SELECT 1 FROM doc_members m
+    WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
+";
+    let database = support::deployment::db(schema);
+    let translation = database
+        .translate(
+            &support::deployment::translator_builder()
+                .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
+                .build(),
+        )
         .expect("translation should plan");
     let dsl = translation.outputs_accepting_gaps().model();
     assert!(
@@ -485,7 +433,7 @@ fn the_dumped_constraint_spelling_parses_and_translates() {
 /// refuses rather than keying objects on a column that may be NULL below.
 #[test]
 fn an_only_primary_key_on_a_nullable_inherited_column_refuses() {
-    let refused = parse_schema(
+    let refused = rejected(
         r"
 CREATE TABLE docs (id UUID, owner TEXT);
 CREATE TABLE archived_docs (stale BOOLEAN) INHERITS (docs);
@@ -493,7 +441,7 @@ ALTER TABLE ONLY docs ADD CONSTRAINT docs_pkey PRIMARY KEY (id);
 ",
     );
     assert!(
-        refused.is_err_and(|error| error.to_string().contains("id")),
+        refused.to_string().contains("id"),
         "a nullable keyed column below the ONLY must refuse the schema"
     );
 }

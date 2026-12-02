@@ -575,7 +575,8 @@ impl<'db, DB: DatabaseLike> Columns<'_, '_, '_, 'db, DB> {
     }
 
     /// Records the columns each `USING` or `NATURAL` join of `from` compares on a guarded
-    /// table of either side. A `NATURAL` join may compare every column of it.
+    /// table of either side. A `NATURAL` join compares the columns its sides share, and
+    /// may compare every column where the context cannot enumerate a side.
     fn joins(&mut self, from: &TableWithJoins) {
         let mut left = Vec::new();
         self.factor(&from.relation, &mut left);
@@ -591,8 +592,15 @@ impl<'db, DB: DatabaseLike> Columns<'_, '_, '_, 'db, DB> {
                     }
                 }
                 Some(JoinConstraint::Natural) => {
-                    for &table in left.iter().chain(&right) {
-                        self.reads.every_column(table);
+                    if let Ok(Some(comparisons)) = self.context.join_comparisons(join) {
+                        for comparison in &comparisons {
+                            self.reads.definition(&comparison.left().definition());
+                            self.reads.definition(&comparison.right().definition());
+                        }
+                    } else {
+                        for &table in left.iter().chain(&right) {
+                            self.reads.every_column(table);
+                        }
                     }
                 }
                 _ => {}

@@ -91,7 +91,7 @@ const GRANT_REGISTRY: &str = r#"{
   }
 }"#;
 
-fn parsed(sql: &str, registry_json: &str) -> (ParserDB, FunctionRegistry) {
+fn parsed(sql: &str, registry_json: &str) -> (support::catalog::Schema, FunctionRegistry) {
     let db = support::deployment::db(sql);
     let mut registry = FunctionRegistry::new();
     registry
@@ -105,7 +105,7 @@ fn parsed(sql: &str, registry_json: &str) -> (ParserDB, FunctionRegistry) {
 fn parsed_with_settings(
     sql: &str,
     settings_json: &str,
-) -> (ParserDB, FunctionRegistry, Deployment) {
+) -> (support::catalog::Schema, FunctionRegistry, Deployment) {
     let (db, registry) = parsed(sql, "{}");
     let settings = support::deployment::settings_from_json(settings_json);
     (
@@ -116,14 +116,13 @@ fn parsed_with_settings(
 }
 
 fn translation(
-    db: &ParserDB,
+    db: &support::catalog::Schema,
     registry: &FunctionRegistry,
     level: ConfidenceLevel,
     settings: &GeneratorSettings,
     deployment: &Deployment,
 ) -> Translation {
-    translator(registry, level, settings, deployment)
-        .translate(db)
+    db.translate(&translator(registry, level, settings, deployment))
         .expect("translation should plan")
 }
 
@@ -337,27 +336,19 @@ fn a_direct_ownership_relation_carries_one_shape_from_its_own_row() {
     );
 }
 
-/// The same schema keyed on two columns. Phase 4 taught the whole crate to name such a
-/// row, so a relation over one is as decidable as one over a single-column key: the
-/// records still follow from that row and from nothing else.
-///
-/// The guard on the object's identity kept demanding a single column after the facts
-/// started flowing, so ownership on a compound key emitted correct tuples while every
-/// relation reported that no row decides them. That is a wrong deny at a consumer
-/// answering locally, and it disagreed with the request-gated path, which accepts a
-/// compound key because it settles earlier.
-const COMPOUND_OWNERSHIP: &str = "
+#[test]
+fn a_compound_key_ownership_relation_is_decided_by_its_own_row() {
+    let shapes = shapes_of(
+        "
 CREATE TABLE users (id TEXT PRIMARY KEY);
 CREATE TABLE shares (paper_id TEXT, viewer TEXT, PRIMARY KEY (paper_id, viewer));
 CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
     AS 'SELECT current_setting(''app.current_user_id'')';
 ALTER TABLE shares ENABLE ROW LEVEL SECURITY;
 CREATE POLICY shares_owner ON shares FOR SELECT USING (viewer = auth_current_user_id());
-";
-
-#[test]
-fn a_compound_key_ownership_relation_is_decided_by_its_own_row() {
-    let shapes = shapes_of(COMPOUND_OWNERSHIP, ACCESSOR_REGISTRY);
+",
+        ACCESSOR_REGISTRY,
+    );
 
     let owned = entry(&shapes, "shares", "viewer");
     assert!(
@@ -388,7 +379,19 @@ fn a_compound_key_ownership_relation_is_decided_by_its_own_row() {
 /// and a change to this row does not own it.
 #[test]
 fn a_record_keyed_on_a_foreign_column_is_still_not_decided_by_the_row() {
-    let shapes = shapes_of(FOREIGN_COLUMN_RECORD, ACCESSOR_REGISTRY);
+    let shapes = shapes_of(
+        "
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE TABLE links (id TEXT PRIMARY KEY, doc_id TEXT REFERENCES docs(id), user_id TEXT);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_shared ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM links l WHERE l.doc_id = docs.id AND l.user_id = auth_current_user_id()));
+",
+        ACCESSOR_REGISTRY,
+    );
 
     assert!(
         !entry(&shapes, "docs", "can_select").from_one_row,
@@ -561,20 +564,6 @@ fn no_relation_reports_the_same_shape_twice() {
     assert!(checked > 0, "no fixture produced a shape");
 }
 
-/// A role threshold over a table whose key spans two columns, which is the shape that
-/// separates binding the whole key from binding its first column.
-const COMPOSITE_KEY_GRANTS: &str = "
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE readings (tenant_id TEXT, reading_id TEXT, owner_id TEXT,
-    PRIMARY KEY (tenant_id, reading_id));
-CREATE TABLE owner_grants (granted_owner_id TEXT, grantee_owner_id TEXT, role_id INT);
-CREATE FUNCTION get_owner_role(a TEXT, b TEXT) RETURNS INT LANGUAGE sql STABLE
-    AS 'SELECT 1';
-ALTER TABLE readings ENABLE ROW LEVEL SECURITY;
-CREATE POLICY readings_sel ON readings FOR SELECT
-    USING (get_owner_role(current_setting('app.user_id', true), owner_id) >= 2);
-";
-
 /// A shape naming a row of the object's own table has to name the whole row.
 ///
 /// The two public surfaces have to agree: `row_naming` tells a consumer which columns key
@@ -590,15 +579,34 @@ fn a_shape_naming_the_guarded_table_names_its_whole_key() {
     let mut compound = 0usize;
     let mut checked = 0usize;
 
-    let mut cases: Vec<(String, ParserDB, FunctionRegistry, Deployment)> = support::fixture_names()
+    let mut cases: Vec<(
+        String,
+        support::catalog::Schema,
+        FunctionRegistry,
+        Deployment,
+    )> = support::fixture_names()
         .into_iter()
         .map(|fixture| {
-            let (_, db, registry) = support::try_load_fixture_classified(&fixture);
+            let db = support::parse_fixture_db(&fixture);
+            let registry = support::try_load_fixture_registry(&fixture);
             let deployment = support::deployment::fixture_deployment(&fixture);
             (fixture, db, registry, deployment)
         })
         .collect();
-    let (db, registry) = parsed(COMPOSITE_KEY_GRANTS, GRANT_REGISTRY);
+    let (db, registry) = parsed(
+        "
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE readings (tenant_id TEXT, reading_id TEXT, owner_id TEXT,
+    PRIMARY KEY (tenant_id, reading_id));
+CREATE TABLE owner_grants (granted_owner_id TEXT, grantee_owner_id TEXT, role_id INT);
+CREATE FUNCTION get_owner_role(a TEXT, b TEXT) RETURNS INT LANGUAGE sql STABLE
+    AS 'SELECT 1';
+ALTER TABLE readings ENABLE ROW LEVEL SECURITY;
+CREATE POLICY readings_sel ON readings FOR SELECT
+    USING (get_owner_role(current_setting('app.user_id', true), owner_id) >= 2);
+",
+        GRANT_REGISTRY,
+    );
     cases.push((
         "composite_key_grants".to_string(),
         db,
@@ -955,9 +963,17 @@ fn a_bound_condition_quotes_its_column_the_way_the_query_does() {
 /// row's column, and the suffix the plan chose shows in the record's own context key.
 #[test]
 fn the_shapes_read_the_plan_the_caller_configured() {
-    let schema = CONFIGURED_CLOCK;
+    let schema = "
+CREATE TABLE jobs (id TEXT PRIMARY KEY, as_of TIMESTAMPTZ);
+ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY jobs_sel ON jobs FOR SELECT USING (as_of > now());
+";
     let (db, registry) = parsed(schema, "{}");
-    let settings = configured_clock_settings();
+    let settings = GeneratorSettings {
+        request_time_parameter: ConditionParameterName::try_from("as_of")
+            .expect("as_of is a valid parameter"),
+        ..GeneratorSettings::default()
+    };
 
     let context_keys: Vec<String> = translation(
         &db,
@@ -1156,7 +1172,15 @@ fn a_holder_member_list_with_a_clock_conditions_its_member_tuple() {
 /// could.
 #[test]
 fn a_holder_member_list_with_a_row_decidable_residual_settles() {
-    let schema = ROW_RESIDUAL_HOLDER;
+    let schema = "
+CREATE TABLE reviewers (user_id TEXT, active BOOLEAN);
+CREATE TABLE memos (id TEXT PRIMARY KEY);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
+CREATE POLICY memos_reviewers ON memos FOR SELECT USING (EXISTS (SELECT 1 FROM reviewers
+    WHERE reviewers.user_id = auth_current_user_id() AND reviewers.active));
+";
     let shapes = shapes_of(schema, ACCESSOR_REGISTRY);
     let holder = shapes
         .iter()
@@ -1184,7 +1208,11 @@ fn a_holder_member_list_with_a_row_decidable_residual_settles() {
 
 #[test]
 fn a_text_ordering_attribute_gate_stays_joined() {
-    let schema = TEXT_ORDERING;
+    let schema = "
+CREATE TABLE public.docs (id TEXT PRIMARY KEY, status TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_status ON docs FOR SELECT USING (status > 'draft');
+";
     let shapes = shapes_of(schema, "{}");
     let gate = shapes
         .iter()
@@ -1208,7 +1236,18 @@ fn a_text_ordering_attribute_gate_stays_joined() {
 
 #[test]
 fn a_unique_holder_clock_settles_from_its_member_row() {
-    let schema = UNIQUE_HOLDER_CLOCK;
+    let schema = "
+CREATE TABLE reviewers (user_id TEXT PRIMARY KEY, active BOOLEAN, vetted_at TIMESTAMPTZ);
+CREATE TABLE memos (id TEXT PRIMARY KEY);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
+CREATE POLICY memos_reviewers ON memos FOR SELECT USING (EXISTS (SELECT 1 FROM reviewers
+    WHERE reviewers.user_id = auth_current_user_id()
+      AND reviewers.active
+      AND reviewers.active IS NOT NULL
+      AND reviewers.vetted_at > now()));
+";
     let shapes = shapes_of(schema, ACCESSOR_REGISTRY);
     let holder = shapes
         .iter()
@@ -1279,9 +1318,15 @@ fn a_holder_relation_is_never_decidable_from_one_row() {
 #[test]
 fn every_query_the_loader_runs_has_a_shape() {
     let mut checked = 0usize;
-    let mut cases: Vec<(String, ParserDB, FunctionRegistry, Deployment)> = Vec::new();
+    let mut cases: Vec<(
+        String,
+        support::catalog::Schema,
+        FunctionRegistry,
+        Deployment,
+    )> = Vec::new();
     for fixture in support::fixture_names() {
-        let (_, db, registry) = support::try_load_fixture_classified(&fixture);
+        let db = support::parse_fixture_db(&fixture);
+        let registry = support::try_load_fixture_registry(&fixture);
         let deployment = support::deployment::fixture_deployment(&fixture);
         cases.push((fixture, db, registry, deployment));
     }
@@ -1350,17 +1395,6 @@ fn a_grant_with_no_principal_describes_nothing() {
     }
 }
 
-/// A role threshold called on the row's own key, beside an unrelated `owner_id` column.
-const GRANTS_ON_THE_RESOURCE_KEY: &str = "
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
-CREATE TABLE owner_grants (granted_owner_id TEXT, grantee_owner_id TEXT, role_id INT);
-CREATE FUNCTION get_owner_role(a TEXT, b TEXT) RETURNS INT LANGUAGE sql STABLE
-    AS 'SELECT 1';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (get_owner_role(current_setting('app.user_id', true), id) >= 2);
-";
-
 /// The row points at the owner the policy named, never at a column found by its name.
 ///
 /// The ladder answers `get_owner_role(caller, X)` for the X the call passes, so pointing at
@@ -1368,7 +1402,15 @@ CREATE POLICY docs_sel ON docs FOR SELECT USING (get_owner_role(current_setting(
 /// against `id`, and the row would be readable by the wrong person.
 #[test]
 fn the_owner_pointer_names_the_column_the_policy_passed() {
-    let shapes = shapes_of(GRANTS_ON_THE_RESOURCE_KEY, GRANT_REGISTRY);
+    let shapes = shapes_of("
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE TABLE owner_grants (granted_owner_id TEXT, grantee_owner_id TEXT, role_id INT);
+CREATE FUNCTION get_owner_role(a TEXT, b TEXT) RETURNS INT LANGUAGE sql STABLE
+    AS 'SELECT 1';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (get_owner_role(current_setting('app.user_id', true), id) >= 2);
+", GRANT_REGISTRY);
     let pointers: Vec<&RecordDescription> = shapes
         .iter()
         .flat_map(|entry| &entry.shapes)
@@ -2005,43 +2047,6 @@ CREATE POLICY docs_owner ON docs FOR ALL USING (owner_id = auth_current_user_id(
 CREATE POLICY docs_opaque ON docs FOR ALL USING (opaque_gate(id));
 ";
 
-/// [`FOR_ALL_DROP`] without the opaque arm, the scar's control.
-const FOR_ALL_KEEP: &str = "
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR ALL USING (owner_id = auth_current_user_id());
-";
-
-/// One UPDATE policy whose USING survives and whose WITH CHECK does not.
-const WITH_CHECK_DROP: &str = "
-
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
-CREATE FUNCTION opaque_gate(TEXT) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = auth_current_user_id());
-CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = auth_current_user_id())
-    WITH CHECK (opaque_gate(id));
-";
-
-/// A permissive policy `PostgreSQL` resolved to the DDL runner, so a dump cannot say
-/// who it binds and the whole policy is dropped beside a surviving arm.
-const DDL_ROLE_DROP: &str = "
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT, team_id TEXT);
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = auth_current_user_id());
-CREATE POLICY docs_cu ON docs FOR SELECT TO CURRENT_USER
-    USING (team_id = auth_current_user_id());
-";
-
 /// The attribute half of a permissive conjunction is handed to the application, so
 /// the emitted relation is WIDER than the database rather than narrower.
 const GUARD_DISCARD: &str = "
@@ -2110,7 +2115,18 @@ fn a_dropped_for_all_arm_undecides_every_action_relation_it_fed() {
 /// scar does not spread further than the loss.
 #[test]
 fn a_dropped_with_check_costs_the_update_and_not_the_select_beside_it() {
-    let (db, registry) = parsed(WITH_CHECK_DROP, ACCESSOR_REGISTRY);
+    let (db, registry) = parsed("
+
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE FUNCTION opaque_gate(TEXT) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = auth_current_user_id());
+CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = auth_current_user_id())
+    WITH CHECK (opaque_gate(id));
+", ACCESSOR_REGISTRY);
     let planned = translation(
         &db,
         &registry,
@@ -2177,7 +2193,18 @@ fn a_scar_on_a_relation_the_plan_never_defines_is_inert() {
     );
     assert_eq!(
         model_at(FOR_ALL_DROP, ACCESSOR_REGISTRY, ConfidenceLevel::B),
-        model_at(FOR_ALL_KEEP, ACCESSOR_REGISTRY, ConfidenceLevel::B),
+        model_at(
+            "
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR ALL USING (owner_id = auth_current_user_id());
+",
+            ACCESSOR_REGISTRY,
+            ConfidenceLevel::B
+        ),
         "the scar changes no DSL byte"
     );
 }
@@ -2187,7 +2214,19 @@ fn a_scar_on_a_relation_the_plan_never_defines_is_inert() {
 /// named beside the denied read.
 #[test]
 fn a_policy_bound_to_a_ddl_time_role_undecides_what_it_would_have_widened() {
-    let (db, registry) = parsed(DDL_ROLE_DROP, ACCESSOR_REGISTRY);
+    let (db, registry) = parsed(
+        "
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT, team_id TEXT);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = auth_current_user_id());
+CREATE POLICY docs_cu ON docs FOR SELECT TO CURRENT_USER
+    USING (team_id = auth_current_user_id());
+",
+        ACCESSOR_REGISTRY,
+    );
     let planned = translation(
         &db,
         &registry,
@@ -2226,25 +2265,40 @@ fn a_policy_bound_to_a_ddl_time_role_undecides_what_it_would_have_widened() {
 /// outright with `TableNotFoundForPolicy`.
 #[test]
 fn a_policy_whose_table_does_not_resolve_undecides_every_table_that_bears_the_name() {
-    let sql = AMBIGUOUS_TABLES;
+    let sql = "
+CREATE SCHEMA a;
+CREATE SCHEMA b;
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE a.docs (id TEXT PRIMARY KEY, owner_id TEXT, team_id TEXT);
+CREATE TABLE b.docs (id TEXT PRIMARY KEY, owner_id TEXT, team_id TEXT);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE a.docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY a_owner ON a.docs FOR SELECT USING (owner_id = auth_current_user_id());
+CREATE POLICY b_owner ON b.docs FOR SELECT USING (owner_id = auth_current_user_id());
+CREATE POLICY a_team ON a.docs FOR SELECT USING (team_id = auth_current_user_id());
+";
     let (db, registry) = parsed(sql, ACCESSOR_REGISTRY);
-    let classified: Vec<_> = translator(
+    let translator = translator(
         &registry,
         ConfidenceLevel::B,
         &GeneratorSettings::default(),
         &support::deployment::caller_deployment(),
-    )
-    .classify(&db)
-    .into_iter()
-    .map(|cp| {
-        if cp.name() == "a_team" {
-            // Both schemas bear `docs`, so the catalog cannot place this spelling.
-            cp.guarding_unresolvable_table("docs")
-        } else {
-            cp
-        }
-    })
-    .collect();
+    );
+    let db = db.checked(&translator);
+    let classified: Vec<_> = translator
+        .classify(&db)
+        .into_iter()
+        .map(|cp| {
+            if cp.name() == "a_team" {
+                // Both schemas bear `docs`, so the catalog cannot place this spelling.
+                cp.guarding_unresolvable_table("docs")
+            } else {
+                cp
+            }
+        })
+        .collect();
     let planned = support::plan_at(classified, &db, &registry, ConfidenceLevel::B);
     let shapes = planned.translation().relations();
 
@@ -2370,25 +2424,6 @@ fn every_declared_clause_reaches_the_summary_or_a_note_that_names_it() {
     );
 }
 
-/// A barrier the threshold dropped, beside a surviving ownership grant.
-const RESTRICTIVE_DROP: &str = "
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR SELECT USING (is_public);
-";
-
-/// Nothing survives, so the command falls closed outright.
-const TOTAL_DROP: &str = "
-
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
-CREATE FUNCTION opaque_gate(TEXT) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_opaque ON docs FOR SELECT USING (opaque_gate(id));
-";
-
 /// Phase 1, test 9. Shapes already non decidable before any scar existed, pinned so
 /// the scar is not the only thing holding them up. Three different mechanisms: a
 /// barrier that fell closed, a command left with nothing to grant it, and an arm kept
@@ -2396,8 +2431,21 @@ CREATE POLICY docs_opaque ON docs FOR SELECT USING (opaque_gate(id));
 #[test]
 fn the_shapes_that_were_already_undecidable_stay_undecidable() {
     for (label, sql, level) in [
-        ("a dropped barrier", RESTRICTIVE_DROP, ConfidenceLevel::A),
-        ("every arm dropped", TOTAL_DROP, ConfidenceLevel::B),
+        ("a dropped barrier", "
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR SELECT USING (is_public);
+", ConfidenceLevel::A),
+        ("every arm dropped", "
+
+CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE FUNCTION opaque_gate(TEXT) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_opaque ON docs FOR SELECT USING (opaque_gate(id));
+", ConfidenceLevel::B),
         (
             "an unrecognized arm kept",
             PARTIAL_SELECT_DROP,
@@ -2672,11 +2720,13 @@ fn a_caller_set_share_gets_its_own_object_reached_by_userset() {
     );
 }
 
-/// A clock guard is settled by the request rather than the row, so the record carries
-/// the condition and the row's own timestamp in its context, while the row alone
-/// decides which record exists. Keyed on a whole compound key, which is the shape a
-/// consumer holding one row has no other way to identify.
-const CLOCK_GATE_COMPOUND_KEY: &str = "
+/// A consumer holds the record and not the whole-table query it came from, so the
+/// record has to name the condition its context is judged by. Reading a conditional
+/// record as unconditional takes the wildcard subject at face value.
+#[test]
+fn a_clock_gated_record_names_the_condition_its_context_carries() {
+    let (db, registry) = parsed(
+        "
 CREATE TABLE readings (
     tenant_id INT,
     reading_id INT,
@@ -2685,14 +2735,9 @@ CREATE TABLE readings (
 );
 ALTER TABLE readings ENABLE ROW LEVEL SECURITY;
 CREATE POLICY readings_visible ON readings FOR SELECT TO PUBLIC USING (starts_at <= now());
-";
-
-/// A consumer holds the record and not the whole-table query it came from, so the
-/// record has to name the condition its context is judged by. Reading a conditional
-/// record as unconditional takes the wildcard subject at face value.
-#[test]
-fn a_clock_gated_record_names_the_condition_its_context_carries() {
-    let (db, registry) = parsed(CLOCK_GATE_COMPOUND_KEY, "{}");
+",
+        "{}",
+    );
     let planned = translation(
         &db,
         &registry,
@@ -2822,7 +2867,12 @@ CREATE POLICY papers_p ON papers FOR SELECT USING (
 );
 ";
 
-fn tuple_contract_cases() -> Vec<(String, ParserDB, FunctionRegistry, Deployment)> {
+fn tuple_contract_cases() -> Vec<(
+    String,
+    support::catalog::Schema,
+    FunctionRegistry,
+    Deployment,
+)> {
     let residual = parsed_with_settings(SQL_RESIDUAL_SHARE, EXPIRING_SHARE_SETTINGS);
     let plain = parsed(QUOTED_MEMBERSHIP, ACCESSOR_REGISTRY);
     let mut cases = vec![
@@ -2840,7 +2890,8 @@ fn tuple_contract_cases() -> Vec<(String, ParserDB, FunctionRegistry, Deployment
         ),
     ];
     for fixture in support::fixture_names() {
-        let (_, db, registry) = support::try_load_fixture_classified(&fixture);
+        let db = support::parse_fixture_db(&fixture);
+        let registry = support::try_load_fixture_registry(&fixture);
         let deployment = support::deployment::fixture_deployment(&fixture);
         cases.push((fixture, db, registry, deployment));
     }
@@ -3129,7 +3180,7 @@ fn a_membership_grace_window_rides_the_clock_as_a_duration() {
 /// session `TimeZone`.
 #[test]
 fn a_membership_grace_window_in_days_reads_its_threshold_parameter() {
-    let schema = calendar_grace_schema();
+    let schema = GRACE_SHARE.replace("'36 hours'", "'30 days'");
     let (db, registry, deployment) = parsed_with_settings(&schema, EXPIRING_SHARE_SETTINGS);
     let outputs = translation(
         &db,
@@ -3160,9 +3211,9 @@ fn a_membership_grace_window_in_days_reads_its_threshold_parameter() {
     );
 }
 
-/// An EXISTS membership with an expiry: the member tuple names a real user, so the clock
-/// rides that tuple as a condition and the member relation admits a conditioned user.
-const EXPIRING_EXISTS: &str = "
+#[test]
+fn an_expiring_exists_membership_conditions_its_member_tuple() {
+    let (db, registry) = parsed("
 CREATE TABLE public.docs (id UUID PRIMARY KEY);
 CREATE TABLE public.doc_shares (
     doc_id UUID,
@@ -3177,11 +3228,7 @@ CREATE POLICY docs_p ON docs FOR SELECT USING (
         WHERE s.doc_id = docs.id AND s.user_id = current_setting('app.user_id', true) AND s.expires_at > now()
     )
 );
-";
-
-#[test]
-fn an_expiring_exists_membership_conditions_its_member_tuple() {
-    let (db, registry) = parsed(EXPIRING_EXISTS, "{}");
+", "{}");
     let planned = translation(
         &db,
         &registry,
@@ -3368,7 +3415,9 @@ fn every_replay_declares_the_slice_its_result_determines() {
     }
 }
 
-const RESOLVED_MEMBERSHIP: &str = "
+fn resolved_membership_query() -> TupleQuery {
+    let (db, registry) = parsed(
+        "
 CREATE SCHEMA app;
 CREATE TABLE public.docs (id TEXT PRIMARY KEY);
 CREATE TABLE app.memberships (doc_id TEXT, user_id TEXT, role TEXT);
@@ -3381,10 +3430,9 @@ CREATE POLICY docs_member ON public.docs FOR SELECT USING (
         WHERE m.doc_id = docs.id
           AND m.user_id = public.auth_current_user_id()
           AND lower(m.role) = 'editor'));
-";
-
-fn resolved_membership_query() -> TupleQuery {
-    let (db, registry) = parsed(RESOLVED_MEMBERSHIP, ACCESSOR_REGISTRY);
+",
+        ACCESSOR_REGISTRY,
+    );
     translation(
         &db,
         &registry,
@@ -3624,7 +3672,11 @@ fn every_request_scoped_gate_states_its_contract_with_the_caller() {
 /// The clock has carried the same contract since it was built and never announced it.
 #[test]
 fn the_clock_parameter_states_its_contract_too() {
-    let sql = CLOCK_CONTRACT;
+    let sql = "
+CREATE TABLE docs (id TEXT PRIMARY KEY, expires_at TIMESTAMPTZ);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_unexpired ON docs FOR SELECT USING (expires_at > now());
+";
     let (db, registry) = parsed(sql, "{}");
     let outputs = translation(
         &db,
@@ -3652,7 +3704,16 @@ fn the_clock_parameter_states_its_contract_too() {
 /// (deny whatever has no readable recipe) turns the second into a wrong refusal.
 #[test]
 fn a_relation_that_grants_nobody_is_not_one_no_row_can_decide() {
-    let reads_only = shapes_of(READS_ONLY, ACCESSOR_REGISTRY);
+    let reads_only = shapes_of(
+        "CREATE TABLE users (id TEXT PRIMARY KEY);
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
+CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = auth_current_user_id());
+",
+        ACCESSOR_REGISTRY,
+    );
     let refused = entry(&reads_only, "docs", "can_insert");
     assert!(
         refused.grants_nobody,
@@ -3718,7 +3779,10 @@ fn every_relation_reported_as_granting_nobody_denies_in_the_emitted_model() {
     }
 }
 
-const UNQUALIFIED_MEMBERSHIPS: &str = "
+#[test]
+fn unqualified_table_declaration_does_not_produce_search_path_dependent_sql() {
+    let (db, registry) = parsed(
+        "
 CREATE TABLE docs (id TEXT PRIMARY KEY);
 CREATE TABLE memberships (doc_id TEXT, user_id TEXT);
 CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
@@ -3728,11 +3792,9 @@ CREATE POLICY docs_member ON docs FOR SELECT USING (
     EXISTS (SELECT 1 FROM memberships m
         WHERE m.doc_id = docs.id
           AND m.user_id = auth_current_user_id()));
-";
-
-#[test]
-fn unqualified_table_declaration_does_not_produce_search_path_dependent_sql() {
-    let (db, registry) = parsed(UNQUALIFIED_MEMBERSHIPS, ACCESSOR_REGISTRY);
+",
+        ACCESSOR_REGISTRY,
+    );
     let outputs = translation(
         &db,
         &registry,
@@ -3853,8 +3915,10 @@ fn a_cross_row_residual_discloses_the_relations_its_proof_rests_on() {
     );
 }
 
-/// The same residual reached through the caller's declared set.
-const CALLER_SET_CROSS_ROW: &str = "
+#[test]
+fn a_caller_set_membership_discloses_the_relations_its_proof_rests_on() {
+    let (db, registry, deployment) = parsed_with_settings(
+        "
 CREATE TABLE papers (id INT PRIMARY KEY);
 CREATE TABLE paper_shares (
   paper_id INT REFERENCES papers(id),
@@ -3869,12 +3933,9 @@ CREATE POLICY papers_p ON papers FOR SELECT USING (EXISTS (
   WHERE s.paper_id = papers.id
     AND s.viewer = ANY(string_to_array(current_setting('app.subjects', true), ','))
     AND s.weight > (SELECT max(cutoff) FROM tiers)));
-";
-
-#[test]
-fn a_caller_set_membership_discloses_the_relations_its_proof_rests_on() {
-    let (db, registry, deployment) =
-        parsed_with_settings(CALLER_SET_CROSS_ROW, CALLER_SET_SETTINGS);
+",
+        r#"[{ "setting": "app.subjects", "set": "text", "delimiter": "," }]"#,
+    );
     let notes = translation(
         &db,
         &registry,
@@ -3901,9 +3962,10 @@ fn a_caller_set_membership_discloses_the_relations_its_proof_rests_on() {
     );
 }
 
-/// A temporal conjunct beside a cross-row one still yields the unnarrowed derivation, since
-/// no clock gate forms while a conjunct neither the row nor the request decides remains.
-const MIXED_CROSS_ROW: &str = "
+#[test]
+fn a_temporal_conjunct_beside_a_cross_row_one_keeps_the_unnarrowed_derivation() {
+    let shapes = shapes_of(
+        "
 CREATE TABLE papers (id INT PRIMARY KEY);
 CREATE TABLE paper_shares (
   paper_id INT REFERENCES papers(id),
@@ -3920,11 +3982,9 @@ CREATE POLICY papers_p ON papers FOR SELECT USING (EXISTS (
     AND s.viewer = current_setting('app.user_id', true)
     AND s.expires_at > now()
     AND s.weight > (SELECT max(cutoff) FROM tiers)));
-";
-
-#[test]
-fn a_temporal_conjunct_beside_a_cross_row_one_keeps_the_unnarrowed_derivation() {
-    let shapes = shapes_of(MIXED_CROSS_ROW, "{}");
+",
+        "{}",
+    );
     let member = shapes
         .iter()
         .find(|entry| entry.type_name.as_str() == "papers" && !entry.shapes.is_empty())
@@ -3944,19 +4004,6 @@ fn a_temporal_conjunct_beside_a_cross_row_one_keeps_the_unnarrowed_derivation() 
     assert!(!member.shapes.is_empty(), "the membership reports a shape");
 }
 
-/// A table open to everybody, capped by a request-only gate on the caller's declared list.
-const OPEN_UNDER_GATE: &str = "
-CREATE TABLE orders (id INT PRIMARY KEY, quantity BIGINT NOT NULL);
-ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-CREATE POLICY orders_open ON orders FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY orders_cap_read ON orders AS RESTRICTIVE FOR SELECT USING (
-  'orders:read' = ANY(string_to_array(current_setting('app.bot_list', true), ','))
-  OR '*' = ANY(string_to_array(current_setting('app.bot_list', true), ',')));
-";
-
-const BOT_LIST_SETTINGS: &str =
-    r#"[{ "setting": "app.bot_list", "set": "text", "delimiter": "," }]"#;
-
 fn shapes_with_settings(sql: &str, settings_json: &str) -> Vec<RelationShapes> {
     let (db, registry, deployment) = parsed_with_settings(sql, settings_json);
     translation(
@@ -3974,7 +4021,17 @@ fn shapes_with_settings(sql: &str, settings_json: &str) -> Vec<RelationShapes> {
 /// the request, so the pair needs no stored fact and the recipe says so.
 #[test]
 fn an_open_table_under_a_request_gate_settles_its_open_arm_from_the_row() {
-    let shapes = shapes_with_settings(OPEN_UNDER_GATE, BOT_LIST_SETTINGS);
+    let shapes = shapes_with_settings(
+        "
+CREATE TABLE orders (id INT PRIMARY KEY, quantity BIGINT NOT NULL);
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY orders_open ON orders FOR ALL USING (true) WITH CHECK (true);
+CREATE POLICY orders_cap_read ON orders AS RESTRICTIVE FOR SELECT USING (
+  'orders:read' = ANY(string_to_array(current_setting('app.bot_list', true), ','))
+  OR '*' = ANY(string_to_array(current_setting('app.bot_list', true), ',')));
+",
+        r#"[{ "setting": "app.bot_list", "set": "text", "delimiter": "," }]"#,
+    );
     let open = entry(&shapes, "orders", "public_viewer");
     let everyone = RowDecision::Everyone {
         relation: open.relation.clone(),
@@ -4015,7 +4072,14 @@ fn an_open_table_under_a_request_gate_settles_its_open_arm_from_the_row() {
 /// guard says, so the row decides it.
 #[test]
 fn a_public_flag_is_decided_from_its_own_row() {
-    let shapes = shapes_of(PUBLIC_FLAG, "{}");
+    let shapes = shapes_of(
+        "
+CREATE TABLE docs (id TEXT PRIMARY KEY, is_public BOOLEAN NOT NULL);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_public ON docs FOR SELECT USING (is_public = true);
+",
+        "{}",
+    );
     let flag = shapes
         .iter()
         .find(|reported| {
@@ -4046,7 +4110,13 @@ fn a_public_flag_is_decided_from_its_own_row() {
 /// command it covered falls closed as it does in the database, and the report names it.
 #[test]
 fn a_policy_the_acting_role_does_not_hold_leaves_its_command_closed() {
-    let (db, registry) = parsed(OTHER_ROLE, "{}");
+    let (db, registry) = parsed(
+        "CREATE ROLE analyst;
+         CREATE TABLE docs (id TEXT PRIMARY KEY, title TEXT);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY docs_select ON docs FOR SELECT TO analyst USING (true);",
+        "{}",
+    );
     let outputs = translation(
         &db,
         &registry,
@@ -4085,357 +4155,6 @@ fn translator(
         .expect("the configured parameter is valid")
         .with_well_known_types(settings.well_known.clone())
         .build()
-}
-
-const FOREIGN_COLUMN_RECORD: &str = "
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
-CREATE TABLE links (id TEXT PRIMARY KEY, doc_id TEXT REFERENCES docs(id), user_id TEXT);
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_shared ON docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM links l WHERE l.doc_id = docs.id AND l.user_id = auth_current_user_id()));
-";
-
-const CONFIGURED_CLOCK: &str = "
-CREATE TABLE jobs (id TEXT PRIMARY KEY, as_of TIMESTAMPTZ);
-ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY jobs_sel ON jobs FOR SELECT USING (as_of > now());
-";
-
-const ROW_RESIDUAL_HOLDER: &str = "
-CREATE TABLE reviewers (user_id TEXT, active BOOLEAN);
-CREATE TABLE memos (id TEXT PRIMARY KEY);
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
-CREATE POLICY memos_reviewers ON memos FOR SELECT USING (EXISTS (SELECT 1 FROM reviewers
-    WHERE reviewers.user_id = auth_current_user_id() AND reviewers.active));
-";
-
-const TEXT_ORDERING: &str = "
-CREATE TABLE public.docs (id TEXT PRIMARY KEY, status TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_status ON docs FOR SELECT USING (status > 'draft');
-";
-
-const UNIQUE_HOLDER_CLOCK: &str = "
-CREATE TABLE reviewers (user_id TEXT PRIMARY KEY, active BOOLEAN, vetted_at TIMESTAMPTZ);
-CREATE TABLE memos (id TEXT PRIMARY KEY);
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
-CREATE POLICY memos_reviewers ON memos FOR SELECT USING (EXISTS (SELECT 1 FROM reviewers
-    WHERE reviewers.user_id = auth_current_user_id()
-      AND reviewers.active
-      AND reviewers.active IS NOT NULL
-      AND reviewers.vetted_at > now()));
-";
-
-const AMBIGUOUS_TABLES: &str = "
-CREATE SCHEMA a;
-CREATE SCHEMA b;
-CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE a.docs (id TEXT PRIMARY KEY, owner_id TEXT, team_id TEXT);
-CREATE TABLE b.docs (id TEXT PRIMARY KEY, owner_id TEXT, team_id TEXT);
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE a.docs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE b.docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY a_owner ON a.docs FOR SELECT USING (owner_id = auth_current_user_id());
-CREATE POLICY b_owner ON b.docs FOR SELECT USING (owner_id = auth_current_user_id());
-CREATE POLICY a_team ON a.docs FOR SELECT USING (team_id = auth_current_user_id());
-";
-
-const CLOCK_CONTRACT: &str = "
-CREATE TABLE docs (id TEXT PRIMARY KEY, expires_at TIMESTAMPTZ);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_unexpired ON docs FOR SELECT USING (expires_at > now());
-";
-
-const READS_ONLY: &str = "CREATE TABLE users (id TEXT PRIMARY KEY);
-CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
-CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = auth_current_user_id());
-";
-
-const PUBLIC_FLAG: &str = "
-CREATE TABLE docs (id TEXT PRIMARY KEY, is_public BOOLEAN NOT NULL);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_public ON docs FOR SELECT USING (is_public = true);
-";
-
-const OTHER_ROLE: &str = "CREATE ROLE analyst;
-         CREATE TABLE docs (id TEXT PRIMARY KEY, title TEXT);
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY docs_select ON docs FOR SELECT TO analyst USING (true);";
-
-fn configured_clock_settings() -> GeneratorSettings {
-    GeneratorSettings {
-        request_time_parameter: ConditionParameterName::try_from("as_of")
-            .expect("as_of is a valid parameter"),
-        ..GeneratorSettings::default()
-    }
-}
-
-fn calendar_grace_schema() -> String {
-    GRACE_SHARE.replace("'36 hours'", "'30 days'")
-}
-
-const CALLER_SET_SETTINGS: &str =
-    r#"[{ "setting": "app.subjects", "set": "text", "delimiter": "," }]"#;
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
-    let mut cases = Vec::new();
-    let mut add = |name: &str,
-                   sql: &str,
-                   registry_json: &str,
-                   level,
-                   settings: &GeneratorSettings,
-                   deployment: &Deployment| {
-        let mut registry = FunctionRegistry::new();
-        registry
-            .load_from_json(registry_json)
-            .expect("the registry parses");
-        cases.push(support::catalog::CatalogCase {
-            name: format!("relation_shapes/{name}"),
-            schema: format!("{}{sql}", support::deployment::ROLES),
-            translator: translator(&registry, level, settings, deployment),
-            session_time_zone: None,
-        });
-    };
-    for (name, sql, registry, level) in [
-        (
-            "partial_drop_b",
-            PARTIAL_SELECT_DROP,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "partial_drop_d",
-            PARTIAL_SELECT_DROP,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::D,
-        ),
-        (
-            "all_drop_b",
-            FOR_ALL_DROP,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "check_drop_b",
-            WITH_CHECK_DROP,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "total_drop_b",
-            TOTAL_DROP,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        ("expiring_exists", EXPIRING_EXISTS, "{}", ConfidenceLevel::B),
-        (
-            "ownership",
-            OWNERSHIP,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        ("holder", HOLDER, ACCESSOR_REGISTRY, ConfidenceLevel::B),
-        (
-            "grants_without_principals",
-            GRANTS_WITHOUT_PRINCIPALS,
-            GRANT_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "compound_ownership",
-            COMPOUND_OWNERSHIP,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "foreign_column_record",
-            FOREIGN_COLUMN_RECORD,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "composite_key_grants",
-            COMPOSITE_KEY_GRANTS,
-            GRANT_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "quoted_membership",
-            QUOTED_MEMBERSHIP,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "row_residual_holder",
-            ROW_RESIDUAL_HOLDER,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        ("text_ordering", TEXT_ORDERING, "{}", ConfidenceLevel::B),
-        (
-            "unique_holder_clock",
-            UNIQUE_HOLDER_CLOCK,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "grants_on_the_resource_key",
-            GRANTS_ON_THE_RESOURCE_KEY,
-            GRANT_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "or_columns",
-            OR_COLUMNS,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "two_select_policies",
-            TWO_SELECT_POLICIES,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "restrictive_barrier",
-            RESTRICTIVE_BARRIER,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "delete_gated_on_read",
-            DELETE_GATED_ON_READ,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "for_all_keep",
-            FOR_ALL_KEEP,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "ddl_role_drop",
-            DDL_ROLE_DROP,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "guard_discard",
-            GUARD_DISCARD,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::C,
-        ),
-        (
-            "restrictive_drop",
-            RESTRICTIVE_DROP,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::A,
-        ),
-        (
-            "ambiguous_tables",
-            AMBIGUOUS_TABLES,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "clock_gate_compound_key",
-            CLOCK_GATE_COMPOUND_KEY,
-            "{}",
-            ConfidenceLevel::B,
-        ),
-        (
-            "resolved_membership",
-            RESOLVED_MEMBERSHIP,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        ("clock_contract", CLOCK_CONTRACT, "{}", ConfidenceLevel::B),
-        (
-            "reads_only",
-            READS_ONLY,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "unqualified_memberships",
-            UNQUALIFIED_MEMBERSHIPS,
-            ACCESSOR_REGISTRY,
-            ConfidenceLevel::B,
-        ),
-        (
-            "cross_row_residual",
-            CROSS_ROW_RESIDUAL,
-            "{}",
-            ConfidenceLevel::B,
-        ),
-        ("mixed_cross_row", MIXED_CROSS_ROW, "{}", ConfidenceLevel::B),
-        ("public_flag", PUBLIC_FLAG, "{}", ConfidenceLevel::B),
-        ("other_role", OTHER_ROLE, "{}", ConfidenceLevel::B),
-    ] {
-        add(
-            name,
-            sql,
-            registry,
-            level,
-            &GeneratorSettings::default(),
-            &support::deployment::caller_deployment(),
-        );
-    }
-    add(
-        "configured_clock",
-        CONFIGURED_CLOCK,
-        "{}",
-        ConfidenceLevel::B,
-        &configured_clock_settings(),
-        &support::deployment::caller_deployment(),
-    );
-    let calendar_grace = calendar_grace_schema();
-    for (name, sql, settings_json) in [
-        ("expiring_share", EXPIRING_SHARE, EXPIRING_SHARE_SETTINGS),
-        (
-            "sql_residual_share",
-            SQL_RESIDUAL_SHARE,
-            EXPIRING_SHARE_SETTINGS,
-        ),
-        ("grace_share", GRACE_SHARE, EXPIRING_SHARE_SETTINGS),
-        (
-            "calendar_grace",
-            calendar_grace.as_str(),
-            EXPIRING_SHARE_SETTINGS,
-        ),
-        (
-            "caller_set_cross_row",
-            CALLER_SET_CROSS_ROW,
-            CALLER_SET_SETTINGS,
-        ),
-        ("open_under_gate", OPEN_UNDER_GATE, BOT_LIST_SETTINGS),
-    ] {
-        let deployment = support::deployment::caller_deployment_with(
-            support::deployment::settings_from_json(settings_json),
-        );
-        add(
-            name,
-            sql,
-            "{}",
-            ConfidenceLevel::B,
-            &GeneratorSettings::default(),
-            &deployment,
-        );
-    }
-    cases
 }
 
 const INVALID_PARTIAL_SELECT_DROP: &str = "
@@ -4502,11 +4221,7 @@ fn invalid_policy_schemas_are_rejected() {
         INVALID_TOTAL_DROP,
         INVALID_EXPIRING_EXISTS,
     ] {
-        let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-            "{}{schema}",
-            support::deployment::ROLES
-        ))
-        .expect_err("invalid policy schema was accepted");
+        let error = support::catalog::rejected(&format!("{}{schema}", support::deployment::ROLES));
         if schema == INVALID_EXPIRING_EXISTS {
             assert!(matches!(
                 error,

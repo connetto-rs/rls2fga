@@ -19,7 +19,7 @@ use crate::support::footgun::{db_of, relation_definition, translator};
 /// The classification of the only policy's `USING` clause.
 fn using_pattern(sql: &str) -> PatternClass {
     let db = db_of(sql);
-    let classified = translator(ConfidenceLevel::B).classify(&db);
+    let classified = db.classify(&translator(ConfidenceLevel::B));
     let [policy] = classified.as_slice() else {
         panic!(
             "expected exactly one classified policy, got {}",
@@ -36,8 +36,8 @@ fn using_pattern(sql: &str) -> PatternClass {
 /// The model and the tuple SQL at the default bar.
 fn outputs_of(sql: &str) -> (String, String) {
     let db = db_of(sql);
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     (outputs.model(), format_tuples(outputs.tuple_queries()))
@@ -53,19 +53,19 @@ fn queries_feeding(tuples: &str, relation: &str) -> Vec<String> {
 }
 
 fn confidence_for_public_flag(registered: &str) -> ConfidenceLevel {
-    let db = db_of(PUBLIC_FLAG);
-    let classified = public_flag_translator(registered).classify(&db);
+    let db = db_of(
+        r#"
+CREATE TABLE public.docs (id TEXT PRIMARY KEY, "Public" BOOLEAN NOT NULL);
+ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON public.docs FOR SELECT USING ("Public" = TRUE);
+"#,
+    );
+    let classified = db.classify(&public_flag_translator(registered));
     classified[0]
         .using_classification()
         .expect("USING should classify")
         .confidence
 }
-
-const PUBLIC_FLAG: &str = r#"
-CREATE TABLE public.docs (id TEXT PRIMARY KEY, "Public" BOOLEAN NOT NULL);
-ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON public.docs FOR SELECT USING ("Public" = TRUE);
-"#;
 
 fn public_flag_translator(registered: &str) -> rls2fga::translator::Translator {
     let mut registry = FunctionRegistry::new();
@@ -136,7 +136,14 @@ fn a_quoted_guard_qualifier_emits_no_membership_subject() {
 /// plan. Two different tables are not that case.
 #[test]
 fn a_differently_quoted_table_is_not_a_self_scan() {
-    let dsl = outputs_of(DIFFERENT_QUOTED_TABLE).0;
+    let dsl = outputs_of(r#"
+CREATE TABLE public."M" (id TEXT PRIMARY KEY);
+CREATE TABLE public.m (doc_id TEXT NOT NULL REFERENCES public."M"(id), user_id NAME NOT NULL);
+ALTER TABLE public."M" ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON public."M" FOR SELECT USING (
+    EXISTS (SELECT 1 FROM public.m WHERE public.m.doc_id = "M".id AND public.m.user_id = current_setting('app.user_id', true))
+);
+"#).0;
     let can_select = relation_definition(&dsl, "m", "can_select")
         .unwrap_or_else(|| panic!("the guarded type should define can_select:\n{dsl}"));
     assert_ne!(
@@ -149,7 +156,15 @@ fn a_differently_quoted_table_is_not_a_self_scan() {
 /// self scan, and must keep refusing.
 #[test]
 fn an_unquoted_spelling_of_the_guarded_table_still_refuses() {
-    let pattern = using_pattern(UNQUOTED_SELF_SCAN);
+    let pattern = using_pattern(
+        r"
+CREATE TABLE public.docs (id TEXT PRIMARY KEY, owner_id NAME NOT NULL);
+ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON public.docs FOR SELECT USING (
+    EXISTS (SELECT 1 FROM public.DOCS d WHERE d.id = docs.id AND d.owner_id = current_setting('app.user_id', true))
+);
+",
+    );
     assert!(
         matches!(&pattern, PatternClass::Unknown(UnclassifiedExpr { reason, .. })
             if reason.contains("'public.docs'") && !reason.contains("'public.DOCS'")),
@@ -164,7 +179,24 @@ fn an_unquoted_spelling_of_the_guarded_table_still_refuses() {
 /// rows the third table never joined.
 #[test]
 fn a_differently_quoted_second_source_is_a_foreign_table() {
-    let (dsl, tuples) = outputs_of(QUOTED_SECOND_SOURCE);
+    let (dsl, tuples) = outputs_of(
+        r#"
+CREATE TABLE public.docs (id TEXT PRIMARY KEY);
+CREATE TABLE public.m (doc_id TEXT NOT NULL REFERENCES public.docs(id), user_id NAME NOT NULL);
+CREATE TABLE public."M" (user_id NAME NOT NULL, allowed BOOLEAN NOT NULL);
+ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON public.docs FOR SELECT USING (
+    EXISTS (
+        SELECT 1
+        FROM public.m, public."M" AS gate
+        WHERE public.m.doc_id = docs.id
+          AND public.m.user_id = current_setting('app.user_id', true)
+          AND gate.user_id = public.m.user_id
+          AND gate.allowed
+    )
+);
+"#,
+    );
     let member_queries = queries_feeding(&tuples, "member");
     assert!(
         member_queries.is_empty(),
@@ -181,7 +213,17 @@ fn a_differently_quoted_second_source_is_a_foreign_table() {
 /// row of the guarded table at once.
 #[test]
 fn a_body_alias_matching_the_guarded_table_refuses_the_capture() {
-    let pattern = using_pattern(CAPTURED_BODY_ALIAS);
+    let pattern = using_pattern(
+        r#"
+CREATE TABLE public."M" (id TEXT PRIMARY KEY);
+CREATE TABLE public.doc_members (id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, user_id NAME NOT NULL);
+CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
+SET search_path TO public, pg_catalog, pg_temp AS
+'SELECT EXISTS (SELECT 1 FROM doc_members AS "M" WHERE "M".doc_id = d AND "M".user_id = current_setting(''app.user_id'', true))';
+ALTER TABLE public."M" ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON public."M" FOR SELECT USING (public.is_member(id));
+"#,
+    );
     let captured = matches!(
         &pattern,
         PatternClass::Unknown(UnclassifiedExpr { reason, .. }) if reason.contains("captured")
@@ -205,7 +247,17 @@ fn a_body_alias_matching_the_guarded_table_refuses_the_capture() {
 /// capture guard cannot become a blanket refusal.
 #[test]
 fn a_body_alias_unlike_the_guarded_table_still_expands() {
-    let pattern = using_pattern(UNCAPTURED_BODY_ALIAS);
+    let pattern = using_pattern(
+        r#"
+CREATE TABLE public."M" (id TEXT PRIMARY KEY);
+CREATE TABLE public.doc_members (id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, user_id NAME NOT NULL);
+CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
+SET search_path TO public, pg_catalog, pg_temp AS
+'SELECT EXISTS (SELECT 1 FROM doc_members AS dm WHERE dm.doc_id = d AND dm.user_id = current_setting(''app.user_id'', true))';
+ALTER TABLE public."M" ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON public."M" FOR SELECT USING (public.is_member(id));
+"#,
+    );
     assert!(
         matches!(
             &pattern,
@@ -256,68 +308,8 @@ fn a_public_flag_confirmation_still_matches_its_own_spelling() {
 /// occupy the other's place on the expansion stack.
 #[test]
 fn two_functions_differing_only_by_quoting_both_expand() {
-    let pattern = using_pattern(DISTINCT_FUNCTIONS);
-    assert!(
-        matches!(&pattern, PatternClass::ExpandedFunction(_)),
-        "a call to a distinct function is not a cycle: {pattern:?}"
-    );
-}
-
-const DIFFERENT_QUOTED_TABLE: &str = r#"
-CREATE TABLE public."M" (id TEXT PRIMARY KEY);
-CREATE TABLE public.m (doc_id TEXT NOT NULL REFERENCES public."M"(id), user_id NAME NOT NULL);
-ALTER TABLE public."M" ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON public."M" FOR SELECT USING (
-    EXISTS (SELECT 1 FROM public.m WHERE public.m.doc_id = "M".id AND public.m.user_id = current_setting('app.user_id', true))
-);
-"#;
-
-const UNQUOTED_SELF_SCAN: &str = r"
-CREATE TABLE public.docs (id TEXT PRIMARY KEY, owner_id NAME NOT NULL);
-ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON public.docs FOR SELECT USING (
-    EXISTS (SELECT 1 FROM public.DOCS d WHERE d.id = docs.id AND d.owner_id = current_setting('app.user_id', true))
-);
-";
-
-const QUOTED_SECOND_SOURCE: &str = r#"
-CREATE TABLE public.docs (id TEXT PRIMARY KEY);
-CREATE TABLE public.m (doc_id TEXT NOT NULL REFERENCES public.docs(id), user_id NAME NOT NULL);
-CREATE TABLE public."M" (user_id NAME NOT NULL, allowed BOOLEAN NOT NULL);
-ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON public.docs FOR SELECT USING (
-    EXISTS (
-        SELECT 1
-        FROM public.m, public."M" AS gate
-        WHERE public.m.doc_id = docs.id
-          AND public.m.user_id = current_setting('app.user_id', true)
-          AND gate.user_id = public.m.user_id
-          AND gate.allowed
-    )
-);
-"#;
-
-const CAPTURED_BODY_ALIAS: &str = r#"
-CREATE TABLE public."M" (id TEXT PRIMARY KEY);
-CREATE TABLE public.doc_members (id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, user_id NAME NOT NULL);
-CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members AS "M" WHERE "M".doc_id = d AND "M".user_id = current_setting(''app.user_id'', true))';
-ALTER TABLE public."M" ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON public."M" FOR SELECT USING (public.is_member(id));
-"#;
-
-const UNCAPTURED_BODY_ALIAS: &str = r#"
-CREATE TABLE public."M" (id TEXT PRIMARY KEY);
-CREATE TABLE public.doc_members (id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, user_id NAME NOT NULL);
-CREATE FUNCTION public.is_member(d TEXT) RETURNS BOOLEAN LANGUAGE sql
-SET search_path TO public, pg_catalog, pg_temp AS
-'SELECT EXISTS (SELECT 1 FROM doc_members AS dm WHERE dm.doc_id = d AND dm.user_id = current_setting(''app.user_id'', true))';
-ALTER TABLE public."M" ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON public."M" FOR SELECT USING (public.is_member(id));
-"#;
-
-const DISTINCT_FUNCTIONS: &str = r#"
+    let pattern = using_pattern(
+        r#"
 CREATE TABLE public.docs (id TEXT PRIMARY KEY);
 CREATE TABLE public.doc_members (doc_id TEXT NOT NULL, user_id NAME NOT NULL);
 CREATE FUNCTION public."IS_MEMBER"(d TEXT) RETURNS BOOLEAN LANGUAGE sql
@@ -328,37 +320,10 @@ SET search_path TO public, pg_catalog, pg_temp AS
 'SELECT public."IS_MEMBER"(d)';
 ALTER TABLE public.docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON public.docs FOR SELECT USING (public.is_member(id));
-"#;
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    use crate::support::catalog::CatalogCase;
-    use crate::support::deployment::ROLES;
-
-    let mut cases: Vec<_> = [
-        ("quoted-guard", QUOTED_GUARD_WITH_ALIAS),
-        ("different-quoted-table", DIFFERENT_QUOTED_TABLE),
-        ("unquoted-self-scan", UNQUOTED_SELF_SCAN),
-        ("quoted-second-source", QUOTED_SECOND_SOURCE),
-        ("captured-body-alias", CAPTURED_BODY_ALIAS),
-        ("uncaptured-body-alias", UNCAPTURED_BODY_ALIAS),
-        ("distinct-functions", DISTINCT_FUNCTIONS),
-    ]
-    .into_iter()
-    .map(|(name, schema)| CatalogCase {
-        name: format!("quoted-identity/{name}"),
-        schema: format!("{ROLES}{schema}"),
-        translator: translator(ConfidenceLevel::B),
-        session_time_zone: None,
-    })
-    .collect();
-    for registered in ["public", "\"Public\""] {
-        cases.push(CatalogCase {
-            name: format!("quoted-identity/public-flag/{registered}"),
-            schema: format!("{ROLES}{PUBLIC_FLAG}"),
-            translator: public_flag_translator(registered),
-            session_time_zone: None,
-        });
-    }
-    cases
+"#,
+    );
+    assert!(
+        matches!(&pattern, PatternClass::ExpandedFunction(_)),
+        "a call to a distinct function is not a cycle: {pattern:?}"
+    );
 }

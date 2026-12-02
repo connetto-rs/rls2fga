@@ -1,47 +1,21 @@
 use rls2fga::generator::tuple_generator;
-use rls2fga::parser::sql_parser::{parse_schema, SchemaError};
+use rls2fga::parser::sql_parser::SchemaError;
 use rls2fga::types::ConfidenceLevel;
 
 use crate::support;
 
-const INVALID_REPORT_SCHEMA: &str = r"
+#[test]
+fn an_invalid_report_schema_is_rejected() {
+    assert!(matches!(
+        support::catalog::rejected(
+            r"
 CREATE TABLE docs(id uuid primary key, owner_id uuid);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
 CREATE POLICY p_unknown ON docs FOR SELECT USING (mystery_auth(owner_id));
-";
-
-fn report_case() -> support::catalog::CatalogCase {
-    support::catalog::CatalogCase {
-        name: "output_formatter/report_threshold".to_string(),
-        schema: format!(
-            "{}CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-CREATE FUNCTION mystery_auth(owner_id TEXT) RETURNS BOOLEAN
-    LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY p_unknown ON docs FOR SELECT USING (mystery_auth(owner_id));",
-            support::deployment::ROLES
+"
         ),
-        translator: support::deployment::translator_builder()
-            .with_min_confidence(ConfidenceLevel::B)
-            .build(),
-        session_time_zone: None,
-    }
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> [support::catalog::CatalogCase; 1] {
-    [report_case()]
-}
-
-#[test]
-fn an_invalid_report_schema_is_rejected() {
-    assert!(matches!(
-        parse_schema(INVALID_REPORT_SCHEMA),
-        Err(SchemaError::Schema(
-            sql_traits::errors::Error::UnresolvedOperator { .. }
-        ))
+        SchemaError::Schema(sql_traits::errors::Error::UnresolvedOperator { .. })
     ));
 }
 
@@ -65,11 +39,19 @@ fn formatter_uses_same_tuple_format_as_tuple_generator_helper() {
 /// tell the operator it was lost.
 #[test]
 fn formatter_report_discloses_policies_below_min_confidence() {
-    let case = report_case();
-    let database = case.source().expect("the report schema parses");
-    let outputs = case
-        .translator
-        .translate(&database)
+    let database = support::deployment::db(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+CREATE FUNCTION mystery_auth(owner_id TEXT) RETURNS BOOLEAN
+    LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN NULL; END $$;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY p_unknown ON docs FOR SELECT USING (mystery_auth(owner_id));",
+    );
+    let translator = support::deployment::translator_builder()
+        .with_min_confidence(ConfidenceLevel::B)
+        .build();
+    let outputs = database
+        .translate(&translator)
         .expect("the report schema plans")
         .outputs_accepting_gaps();
 

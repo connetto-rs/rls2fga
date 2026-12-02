@@ -11,11 +11,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use rls2fga::parser::sql_parser::{parse_schema, SessionSetting};
+use rls2fga::parser::sql_parser::SessionSetting;
 use rls2fga::translator::{Translation, TranslatorBuilder};
 use rls2fga::types::{ActionAnswer, ActionStatement};
 
 use crate::support;
+use crate::support::catalog::Schema;
 use crate::support::deployment::{caller, delimited_set};
 
 use crate::support::footgun::{
@@ -1175,14 +1176,12 @@ fn translated(case: &ParityCase) -> Translation {
         source.push_str(sql.trim().trim_end_matches(';'));
         source.push_str(";\n");
     }
-    let db = parse_schema(&source).expect("the case schema parses");
+    let db = Schema::parse(&source).expect("the case schema parses");
     let deployment = support::deployment::caller_deployment_acting_as(
         &case.acting_roles(),
         case.settings.iter().cloned(),
     );
-    TranslatorBuilder::new(deployment)
-        .build()
-        .translate(&db)
+    db.translate(&TranslatorBuilder::new(deployment).build())
         .expect("the case translation plans")
 }
 

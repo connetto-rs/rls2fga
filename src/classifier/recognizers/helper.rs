@@ -896,6 +896,17 @@ fn row_in_pairs<'o, DB: DatabaseLike + 'o>(
                 .ok_or_else(|| arms.operand(operand.to_string()))?;
             arms.pairs_alike(guarded, column, position, db)?;
             columns.push((position, name));
+        } else if let Some(name) = cast_column(operand, table) {
+            // A column under a cast, which `PostgreSQL` stores when the column's type
+            // differs from the one the rows return at its position, is refused, naming
+            // that difference when there is one.
+            if let Some(column) = guarded
+                .columns(db)?
+                .find(|column| column.stored_column_name() == name.as_str())
+            {
+                arms.pairs_alike(guarded, column, position, db)?;
+            }
+            return Err(arms.operand(operand.to_string()));
         } else {
             let value = paired_literal(operand, &declared.normalized_name(db))
                 .ok_or_else(|| arms.operand(operand.to_string()))?;
@@ -1643,6 +1654,13 @@ pub(super) fn compared_column(expr: &Expr, table: &str) -> Option<ColumnName> {
         _ => return None,
     };
     Some(ColumnName::from_stored(stored_ident_name(column)))
+}
+
+/// The column of `table` under one or more casts of `expr`, under any parentheses.
+fn cast_column(expr: &Expr, table: &str) -> Option<ColumnName> {
+    let mut cast = false;
+    let peeled = peel_noting_casts(expr, |_| cast = true);
+    cast.then(|| compared_column(peeled, table)).flatten()
 }
 
 /// The value an argument passes, a literal under any parentheses and casts that render

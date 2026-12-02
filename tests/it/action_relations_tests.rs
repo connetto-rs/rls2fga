@@ -5,13 +5,9 @@
 
 use std::collections::BTreeSet;
 
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-use crate::support::catalog::CatalogCase;
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-use crate::support::deployment::ROLES;
+use crate::support::catalog::Schema;
 use crate::support::deployment::{caller, db, delimited_set, deployment};
 use crate::support::footgun::{relation_definition, relation_denies};
-use rls2fga::parser::sql_parser::ParserDB;
 use rls2fga::translator::{Translation, Translator, TranslatorBuilder};
 use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::{ActionAnswer, ActionRelations, ActionStatement, RowVersion};
@@ -121,10 +117,6 @@ ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
 CREATE POLICY notes_r ON notes AS RESTRICTIVE USING (owner = current_setting('app.user_id', true));
 ";
 
-const KEYLESS_DENIAL: &str = "CREATE TABLE audit(message TEXT);
-ALTER TABLE audit ENABLE ROW LEVEL SECURITY;
-";
-
 const EVERY_SCHEMA: [(&str, &str); 10] = [
     ("one condition", ONE_CONDITION),
     ("two conditions", TWO_CONDITIONS),
@@ -218,21 +210,9 @@ fn translator() -> Translator {
     .build()
 }
 
-fn translate(db: &ParserDB) -> Translation {
-    translator().translate(db).expect("translation should plan")
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> impl Iterator<Item = CatalogCase> {
-    EVERY_SCHEMA
-        .into_iter()
-        .chain([("keyless denial", KEYLESS_DENIAL)])
-        .map(|(name, schema)| CatalogCase {
-            name: format!("actions-{name}"),
-            schema: format!("{ROLES}{schema}"),
-            translator: translator(),
-            session_time_zone: None,
-        })
+fn translate(db: &Schema) -> Translation {
+    db.translate(&translator())
+        .expect("translation should plan")
 }
 
 fn report(sql: &str) -> Vec<ActionRelations> {
@@ -659,7 +639,9 @@ fn a_refusal_says_what_the_emitted_model_says() {
 /// table, so a judgement naming a relation could never be asked.
 #[test]
 fn a_refusal_is_answered_for_a_table_whose_rows_cannot_be_named() {
-    let db = db(KEYLESS_DENIAL);
+    let db = db("CREATE TABLE audit(message TEXT);
+ALTER TABLE audit ENABLE ROW LEVEL SECURITY;
+");
     let planned = translate(&db);
     assert!(
         planned.row_naming().is_empty(),

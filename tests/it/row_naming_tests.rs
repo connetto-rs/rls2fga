@@ -3,7 +3,7 @@
 //! The assertions come from the request recorded in `plans/row-naming.md`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use rls2fga::parser::sql_parser::ParserDB;
+use crate::support::catalog::Schema;
 use rls2fga::translator::Translation;
 use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::RowNaming;
@@ -20,12 +20,13 @@ fn translator() -> rls2fga::translator::Translator {
         .build()
 }
 
-fn translate(db: &ParserDB) -> Translation {
-    translator().translate(db).expect("translation should plan")
+fn translate(db: &Schema) -> Translation {
+    db.translate(&translator())
+        .expect("translation should plan")
 }
 
 fn naming(sql: &str) -> Vec<RowNaming> {
-    let db: ParserDB = support::deployment::db(sql);
+    let db: Schema = support::deployment::db(sql);
     let mut entries = translate(&db).row_naming().to_vec();
     entries.sort_by_key(|entry| entry.table.clone());
     entries
@@ -51,7 +52,7 @@ fn entry<'a>(entries: &'a [RowNaming], table: &str) -> &'a RowNaming {
 #[test]
 fn a_named_table_reports_the_type_its_relations_live_on() {
     let sql = OWNERSHIP;
-    let db: ParserDB = support::deployment::db(sql);
+    let db: Schema = support::deployment::db(sql);
     let planned = translate(&db);
     let entries = planned.row_naming();
     assert_eq!(
@@ -78,7 +79,7 @@ fn a_named_table_reports_the_type_its_relations_live_on() {
 #[test]
 fn the_rendered_name_is_the_one_the_records_carry() {
     let sql = OWNERSHIP;
-    let db: ParserDB = support::deployment::db(sql);
+    let db: Schema = support::deployment::db(sql);
     let planned = translate(&db);
     let entries = planned.row_naming();
     let docs = entry(entries, "public.docs");
@@ -110,8 +111,11 @@ fn the_rendered_name_is_the_one_the_records_carry() {
 
 #[test]
 fn an_array_key_is_not_treated_as_element_text() {
-    let sql = ARRAY_KEY;
-    let db: ParserDB = support::deployment::db(sql);
+    let sql = "CREATE TABLE docs(id TEXT[] PRIMARY KEY, owner TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner = current_setting('app.user_id', true));
+";
+    let db: Schema = support::deployment::db(sql);
     let planned = translate(&db);
     let entries = planned.row_naming();
     let docs = entry(entries, "public.docs");
@@ -130,7 +134,17 @@ fn an_array_key_is_not_treated_as_element_text() {
 /// names its own.
 #[test]
 fn two_tables_that_canonicalise_alike_report_different_types() {
-    let entries = naming(COLLIDING_TABLES);
+    let entries = naming(
+        "CREATE SCHEMA a;
+CREATE SCHEMA b;
+CREATE TABLE a.users(id INTEGER PRIMARY KEY, owner TEXT);
+CREATE TABLE b.users(id INTEGER PRIMARY KEY, owner TEXT);
+ALTER TABLE a.users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b.users ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON a.users FOR SELECT USING (owner = current_setting('app.user_id', true));
+CREATE POLICY q ON b.users FOR SELECT USING (owner = current_setting('app.user_id', true));
+",
+    );
     let first = entry(&entries, "a.users");
     let second = entry(&entries, "b.users");
     assert_ne!(
@@ -145,7 +159,18 @@ fn two_tables_that_canonicalise_alike_report_different_types() {
 /// the parent a shape describes from its rows.
 #[test]
 fn a_table_keyed_by_its_foreign_key_names_itself() {
-    let entries = naming(FOREIGN_KEY);
+    let entries = naming(
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, owner TEXT);
+CREATE TABLE doc_acl(doc_id INTEGER PRIMARY KEY REFERENCES docs(id), grantee TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE doc_acl ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (
+  owner = current_setting('app.user_id', true)
+  OR EXISTS (SELECT 1 FROM doc_acl a WHERE a.doc_id = docs.id
+             AND a.grantee = current_setting('app.user_id', true)));
+CREATE POLICY q ON doc_acl FOR SELECT USING (grantee = current_setting('app.user_id', true));
+",
+    );
     assert_eq!(entry(&entries, "public.doc_acl").type_name, "doc_acl");
     assert_eq!(entry(&entries, "public.docs").type_name, "docs");
 }
@@ -154,7 +179,12 @@ fn a_table_keyed_by_its_foreign_key_names_itself() {
 /// the row is how a consumer is told no.
 #[test]
 fn a_table_that_grants_nobody_is_still_named() {
-    let entries = naming(UNHANDLED);
+    let entries = naming(
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, owner TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner LIKE '%x%');
+",
+    );
     assert_eq!(entry(&entries, "public.docs").type_name, "docs");
 }
 
@@ -162,8 +192,11 @@ fn a_table_that_grants_nobody_is_still_named() {
 /// loss is not silent: the translation already reports it as unhandled.
 #[test]
 fn a_table_whose_rows_cannot_be_named_has_no_entry() {
-    let sql = KEYLESS;
-    let db: ParserDB = support::deployment::db(sql);
+    let sql = "CREATE TABLE docs(id INTEGER, owner TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner = current_setting('app.user_id', true));
+";
+    let db: Schema = support::deployment::db(sql);
     let planned = translate(&db);
     assert!(
         planned.row_naming().is_empty(),
@@ -180,7 +213,16 @@ fn a_table_whose_rows_cannot_be_named_has_no_entry() {
 /// name them, and the model already carries a type for it.
 #[test]
 fn a_table_reached_only_as_a_parent_is_named() {
-    let entries = naming(&parent_only_schema());
+    let entries = naming(&{
+        format!(
+            "CREATE TABLE projects(id INTEGER PRIMARY KEY, owner TEXT);
+CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id));
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM projects p WHERE p.id = docs.project_id AND p.owner = {CALLER}));
+"
+        )
+    });
     assert_eq!(entry(&entries, "public.projects").type_name, "projects");
     assert_eq!(entry(&entries, "public.docs").type_name, "docs");
 }
@@ -189,7 +231,17 @@ fn a_table_reached_only_as_a_parent_is_named() {
 /// references, not after the membership table the rows were read from.
 #[test]
 fn a_parent_reached_through_a_membership_table_names_the_parent() {
-    let entries = naming(&membership_parent_schema());
+    let entries = naming(&{
+        format!(
+        "CREATE TABLE projects(id TEXT PRIMARY KEY);
+CREATE TABLE docs(id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id));
+CREATE TABLE project_members(id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id), user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (
+  project_id IN (SELECT project_id FROM project_members WHERE user_id = {CALLER}));
+"
+    )
+    });
     assert_eq!(entry(&entries, "public.projects").type_name, "projects");
     assert!(
         entries
@@ -206,7 +258,16 @@ fn a_parent_reached_through_a_membership_table_names_the_parent() {
 /// name, and no table's rows are named by it. The child is still named.
 #[test]
 fn a_parent_named_from_a_column_rather_than_a_table_has_no_entry() {
-    let entries = naming(&undeclared_parent_schema());
+    let entries = naming(&{
+        format!(
+            "CREATE TABLE docs(id TEXT PRIMARY KEY);
+CREATE TABLE doc_members(id TEXT PRIMARY KEY, doc_id TEXT, user_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = docs.id AND m.user_id = {CALLER}));
+"
+        )
+    });
     assert_eq!(entry(&entries, "public.docs").type_name, "docs");
     assert!(
         entries
@@ -221,7 +282,16 @@ fn a_parent_named_from_a_column_rather_than_a_table_has_no_entry() {
 /// here.
 #[test]
 fn a_partition_is_named_after_its_own_type() {
-    let entries = naming(&partition_schema());
+    let entries = naming(&{
+        format!(
+            "CREATE TABLE events(id TEXT, tenant TEXT, at DATE, PRIMARY KEY (id, at))
+  PARTITION BY RANGE (at);
+CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON events FOR SELECT USING (tenant = {CALLER});
+"
+        )
+    });
     let partition = entry(&entries, "public.events_2026");
     assert_eq!(partition.type_name, "events_2026");
     assert_eq!(
@@ -239,7 +309,19 @@ fn a_partition_is_named_after_its_own_type() {
 /// Two levels down, with nothing guarding the middle one.
 #[test]
 fn a_subpartition_is_named_after_its_own_type() {
-    let entries = naming(&subpartition_schema());
+    let entries = naming(&{
+        format!(
+            "CREATE TABLE events(id TEXT, tenant TEXT, at DATE, PRIMARY KEY (id, at))
+  PARTITION BY RANGE (at);
+CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')
+  PARTITION BY RANGE (at);
+CREATE TABLE events_2026_h1 PARTITION OF events_2026
+  FOR VALUES FROM ('2026-01-01') TO ('2026-07-01');
+ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON events FOR SELECT USING (tenant = {CALLER});
+"
+        )
+    });
     assert_eq!(
         entry(&entries, "public.events_2026_h1").type_name,
         "events_2026_h1"
@@ -254,7 +336,18 @@ fn a_subpartition_is_named_after_its_own_type() {
 /// consumer keying on the table, and which of the two survived would be arbitrary.
 #[test]
 fn a_partition_carrying_its_own_policy_is_named_once() {
-    let entries = naming(&partition_policy_schema());
+    let entries = naming(&{
+        format!(
+            "CREATE TABLE events(id TEXT, tenant TEXT, region TEXT, PRIMARY KEY (id, region))
+  PARTITION BY LIST (region);
+CREATE TABLE events_eu PARTITION OF events FOR VALUES IN ('eu');
+ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE events_eu ENABLE ROW LEVEL SECURITY;
+CREATE POLICY r ON events FOR SELECT USING (tenant = {CALLER});
+CREATE POLICY p ON events_eu FOR SELECT USING (tenant = {CALLER});
+"
+        )
+    });
     let named: Vec<&str> = entries
         .iter()
         .filter(|entry| entry.table.to_string() == "public.events_eu")
@@ -268,7 +361,15 @@ fn a_partition_carrying_its_own_policy_is_named_once() {
 /// own route names them after its own type.
 #[test]
 fn an_inheritance_child_is_not_named_after_its_parent() {
-    let entries = naming(&inheritance_schema());
+    let entries = naming(&{
+        format!(
+            "CREATE TABLE docs(id TEXT PRIMARY KEY, owner TEXT);
+CREATE TABLE secret_docs(extra TEXT) INHERITS (docs);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (owner = {CALLER});
+"
+        )
+    });
     assert_eq!(entry(&entries, "public.docs").type_name, "docs");
     assert_eq!(
         entry(&entries, "public.secret_docs").type_name,
@@ -281,148 +382,3 @@ const OWNERSHIP: &str = "CREATE TABLE docs(id INTEGER PRIMARY KEY, owner TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (owner = current_setting('app.user_id', true));
 ";
-
-const ARRAY_KEY: &str = "CREATE TABLE docs(id TEXT[] PRIMARY KEY, owner TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner = current_setting('app.user_id', true));
-";
-
-const COLLIDING_TABLES: &str = "CREATE SCHEMA a;
-CREATE SCHEMA b;
-CREATE TABLE a.users(id INTEGER PRIMARY KEY, owner TEXT);
-CREATE TABLE b.users(id INTEGER PRIMARY KEY, owner TEXT);
-ALTER TABLE a.users ENABLE ROW LEVEL SECURITY;
-ALTER TABLE b.users ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON a.users FOR SELECT USING (owner = current_setting('app.user_id', true));
-CREATE POLICY q ON b.users FOR SELECT USING (owner = current_setting('app.user_id', true));
-";
-
-const FOREIGN_KEY: &str = "CREATE TABLE docs(id INTEGER PRIMARY KEY, owner TEXT);
-CREATE TABLE doc_acl(doc_id INTEGER PRIMARY KEY REFERENCES docs(id), grantee TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE doc_acl ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (
-  owner = current_setting('app.user_id', true)
-  OR EXISTS (SELECT 1 FROM doc_acl a WHERE a.doc_id = docs.id
-             AND a.grantee = current_setting('app.user_id', true)));
-CREATE POLICY q ON doc_acl FOR SELECT USING (grantee = current_setting('app.user_id', true));
-";
-
-const UNHANDLED: &str = "CREATE TABLE docs(id INTEGER PRIMARY KEY, owner TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner LIKE '%x%');
-";
-
-const KEYLESS: &str = "CREATE TABLE docs(id INTEGER, owner TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner = current_setting('app.user_id', true));
-";
-
-fn parent_only_schema() -> String {
-    format!(
-        "CREATE TABLE projects(id INTEGER PRIMARY KEY, owner TEXT);
-CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id));
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM projects p WHERE p.id = docs.project_id AND p.owner = {CALLER}));
-"
-    )
-}
-
-fn membership_parent_schema() -> String {
-    format!(
-        "CREATE TABLE projects(id TEXT PRIMARY KEY);
-CREATE TABLE docs(id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id));
-CREATE TABLE project_members(id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id), user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (
-  project_id IN (SELECT project_id FROM project_members WHERE user_id = {CALLER}));
-"
-    )
-}
-
-fn undeclared_parent_schema() -> String {
-    format!(
-        "CREATE TABLE docs(id TEXT PRIMARY KEY);
-CREATE TABLE doc_members(id TEXT PRIMARY KEY, doc_id TEXT, user_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = docs.id AND m.user_id = {CALLER}));
-"
-    )
-}
-
-fn partition_schema() -> String {
-    format!(
-        "CREATE TABLE events(id TEXT, tenant TEXT, at DATE, PRIMARY KEY (id, at))
-  PARTITION BY RANGE (at);
-CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
-ALTER TABLE events ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON events FOR SELECT USING (tenant = {CALLER});
-"
-    )
-}
-
-fn subpartition_schema() -> String {
-    format!(
-        "CREATE TABLE events(id TEXT, tenant TEXT, at DATE, PRIMARY KEY (id, at))
-  PARTITION BY RANGE (at);
-CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')
-  PARTITION BY RANGE (at);
-CREATE TABLE events_2026_h1 PARTITION OF events_2026
-  FOR VALUES FROM ('2026-01-01') TO ('2026-07-01');
-ALTER TABLE events ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON events FOR SELECT USING (tenant = {CALLER});
-"
-    )
-}
-
-fn partition_policy_schema() -> String {
-    format!(
-        "CREATE TABLE events(id TEXT, tenant TEXT, region TEXT, PRIMARY KEY (id, region))
-  PARTITION BY LIST (region);
-CREATE TABLE events_eu PARTITION OF events FOR VALUES IN ('eu');
-ALTER TABLE events ENABLE ROW LEVEL SECURITY;
-ALTER TABLE events_eu ENABLE ROW LEVEL SECURITY;
-CREATE POLICY r ON events FOR SELECT USING (tenant = {CALLER});
-CREATE POLICY p ON events_eu FOR SELECT USING (tenant = {CALLER});
-"
-    )
-}
-
-fn inheritance_schema() -> String {
-    format!(
-        "CREATE TABLE docs(id TEXT PRIMARY KEY, owner TEXT);
-CREATE TABLE secret_docs(extra TEXT) INHERITS (docs);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (owner = {CALLER});
-"
-    )
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
-    [
-        ("ownership", OWNERSHIP.to_owned()),
-        ("array_key", ARRAY_KEY.to_owned()),
-        ("colliding_tables", COLLIDING_TABLES.to_owned()),
-        ("foreign_key", FOREIGN_KEY.to_owned()),
-        ("unhandled", UNHANDLED.to_owned()),
-        ("keyless", KEYLESS.to_owned()),
-        ("parent_only_schema", parent_only_schema()),
-        ("membership_parent_schema", membership_parent_schema()),
-        ("undeclared_parent_schema", undeclared_parent_schema()),
-        ("partition_schema", partition_schema()),
-        ("subpartition_schema", subpartition_schema()),
-        ("partition_policy_schema", partition_policy_schema()),
-        ("inheritance_schema", inheritance_schema()),
-    ]
-    .into_iter()
-    .map(|(name, sql)| support::catalog::CatalogCase {
-        name: format!("row_naming/{name}"),
-        schema: format!("{}{sql}", support::deployment::ROLES),
-        translator: translator(),
-        session_time_zone: None,
-    })
-    .collect()
-}

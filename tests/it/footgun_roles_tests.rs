@@ -4,7 +4,7 @@
 //! The acting roles a `TO` list reaches, the barriers that bind them, and the
 //! exemptions the notes report.
 
-use rls2fga::parser::sql_parser::ParserDB;
+use crate::support::catalog::Schema;
 use rls2fga::translator::{Outputs, TranslatorBuilder};
 use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::{ActionAnswer, ActionStatement, NoteSeverity, TranslationNote};
@@ -19,9 +19,17 @@ use crate::support::footgun::{
 /// RESTRICTIVE policy grants access it forbids.
 #[test]
 fn untranslatable_restrictive_policy_denies_instead_of_widening_access() {
-    let db = db_of(UNTRANSLATABLE_BARRIER);
-    let model = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, tenant TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_tenant ON docs AS RESTRICTIVE FOR SELECT
+  USING (tenant = current_setting('app.tenant'));
+",
+    );
+    let model = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
 
@@ -43,9 +51,8 @@ fn untranslatable_restrictive_policy_denies_instead_of_widening_access() {
 }
 
 /// `sql` translated for a deployment acting as `acting_roles`.
-fn translate_for(acting_roles: &[&str], db: &ParserDB) -> Outputs {
-    role_translator(acting_roles)
-        .translate(db)
+fn translate_for(acting_roles: &[&str], db: &Schema) -> Outputs {
+    db.translate(&role_translator(acting_roles))
         .expect("translation should plan")
         .outputs_accepting_gaps()
 }
@@ -109,7 +116,20 @@ fn a_role_scoped_barrier_emits_a_consistent_json_model() {
 /// neither crosses into the other's branch.
 #[test]
 fn two_role_scoped_barriers_each_bind_their_own_role() {
-    let db = db_of(TWO_SCOPED_BARRIERS);
+    let db = db_of(
+        r"
+CREATE ROLE contractor NOLOGIN;
+CREATE ROLE auditor NOLOGIN;
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, reviewer_id TEXT, approver_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR SELECT TO contractor
+  USING (reviewer_id = current_setting('app.user_id', true));
+CREATE POLICY docs_approve ON docs AS RESTRICTIVE FOR SELECT TO auditor
+  USING (approver_id = current_setting('app.user_id', true));
+GRANT SELECT ON docs TO contractor, auditor;
+",
+    );
     let model = translate_for(&["contractor", "auditor"], &db).model();
     let can_select =
         relation_definition(&model, "docs", "can_select").expect("docs should define can_select");
@@ -125,7 +145,18 @@ fn two_role_scoped_barriers_each_bind_their_own_role() {
 /// the read gate stays even when the rule sits behind one.
 #[test]
 fn a_write_behind_a_barrier_keeps_its_read_gate() {
-    let db = db_of(WRITE_BARRIER);
+    let db = db_of(
+        r"
+CREATE ROLE contractor NOLOGIN;
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, editor_id TEXT, reviewer_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_edit ON docs FOR UPDATE USING (editor_id = current_setting('app.user_id', true));
+CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR ALL TO contractor
+  USING (reviewer_id = current_setting('app.user_id', true));
+GRANT SELECT, UPDATE ON docs TO contractor;
+",
+    );
     let dsl = translate_for(&["contractor"], &db).model();
 
     assert_eq!(
@@ -145,7 +176,21 @@ fn a_write_behind_a_barrier_keeps_its_read_gate() {
 /// pass that skips one side leaves the model dangling.
 #[test]
 fn a_barrier_over_an_inherited_rule_keeps_its_references() {
-    let db = db_of(INHERITED_BARRIER);
+    let db = db_of(
+        r"
+CREATE ROLE contractor NOLOGIN;
+CREATE TABLE parents(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE parents ENABLE ROW LEVEL SECURITY;
+CREATE POLICY parents_own ON parents FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES parents(id), reviewer_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_inherit ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM parents p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
+CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR SELECT TO contractor
+  USING (reviewer_id = current_setting('app.user_id', true));
+GRANT SELECT ON parents, docs TO contractor;
+",
+    );
     let outputs = translate_for(&["app_user", "contractor"], &db);
     assert_eq!(
         relation_definition(&outputs.model(), "docs", "reviewer").as_deref(),
@@ -159,9 +204,17 @@ fn a_barrier_over_an_inherited_rule_keeps_its_references() {
 /// An unscoped RESTRICTIVE policy binds everyone, so nothing is subtracted.
 #[test]
 fn an_unscoped_restrictive_policy_binds_every_role() {
-    let db = db_of(UNSCOPED_BARRIER);
-    let model = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, reviewer_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR SELECT
+  USING (reviewer_id = current_setting('app.user_id', true));
+",
+    );
+    let model = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     assert!(
@@ -183,7 +236,19 @@ fn an_unscoped_restrictive_policy_binds_every_role() {
 /// every branch.
 #[test]
 fn membership_readable_by_two_roles_admits_either_role() {
-    let sql = TWO_ROLE_MEMBERSHIP;
+    let sql = r"
+CREATE ROLE auditor NOLOGIN;
+CREATE ROLE support NOLOGIN;
+CREATE TABLE docs(id UUID PRIMARY KEY, title TEXT);
+CREATE TABLE doc_members(id UUID PRIMARY KEY, doc_id UUID REFERENCES docs(id), user_id TEXT);
+ALTER TABLE doc_members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY dm_audit ON doc_members FOR SELECT TO auditor USING (true);
+CREATE POLICY dm_support ON doc_members FOR SELECT TO support USING (true);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_member ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
+GRANT SELECT ON docs, doc_members TO auditor, support;
+";
     let model = translate_for(&["auditor", "support"], &db_of(sql)).model();
     let can_select =
         relation_definition(&model, "docs", "can_select").expect("docs should define can_select");
@@ -219,8 +284,8 @@ GRANT SELECT ON docs, members TO anon, authenticated;
 
 /// Translate the membership cap for the deployment's acting roles.
 fn translate_capped(acting_roles: &[&str], sql: &str) -> Outputs {
-    capped_translator(acting_roles)
-        .translate(&db_of(sql))
+    db_of(sql)
+        .translate(&capped_translator(acting_roles))
         .expect("translation should plan")
         .outputs_accepting_gaps()
 }
@@ -232,10 +297,6 @@ fn capped_translator(acting_roles: &[&str]) -> rls2fga::translator::Translator {
     ))
     .with_min_confidence(ConfidenceLevel::B)
     .build()
-}
-
-fn unguarded_membership_schema() -> String {
-    CAPPED_FOR_ANON.replace("ALTER TABLE members ENABLE ROW LEVEL SECURITY;", "")
 }
 
 /// A membership cap outside every acting role leaves the table open.
@@ -250,7 +311,9 @@ fn a_membership_read_cap_no_caller_role_runs_under_leaves_the_table_open() {
         "the cap reaches no acting role, so nothing may be refused or guarded: {:#?}",
         outputs.notes()
     );
-    let unguarded = translate_capped(&["authenticated"], &unguarded_membership_schema());
+    let unguarded = translate_capped(&["authenticated"], &{
+        CAPPED_FOR_ANON.replace("ALTER TABLE members ENABLE ROW LEVEL SECURITY;", "")
+    });
     assert_eq!(
         relation_definition(&outputs.model(), "docs", "can_select"),
         relation_definition(&unguarded.model(), "docs", "can_select"),
@@ -316,9 +379,17 @@ async fn a_membership_read_cap_some_caller_roles_run_under_keeps_the_table_guard
 /// relation nothing can read, or a tuple loading a role fact nothing consults.
 #[test]
 fn a_clauseless_policy_mints_no_role_scope() {
-    let db = db_of(CLAUSELESS_BARRIER);
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE ROLE auditor NOLOGIN;
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR ALL TO auditor;
+",
+    );
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let model = outputs.model();
@@ -356,9 +427,18 @@ fn a_clauseless_policy_mints_no_role_scope() {
 /// update carry it and a locking read is narrowed too.
 #[test]
 fn a_restrictive_update_barrier_binds_both_halves_of_the_update() {
-    let db = db_of(UPDATE_BARRIER);
-    let dsl = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, reviewer_id TEXT, editor_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id', true))
+  WITH CHECK (editor_id = current_setting('app.user_id', true));
+CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR UPDATE USING (reviewer_id = current_setting('app.user_id', true));
+",
+    );
+    let dsl = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -383,7 +463,13 @@ fn a_restrictive_update_barrier_binds_both_halves_of_the_update() {
 /// silent is what makes an exempt service account look constrained.
 #[test]
 fn a_role_that_bypasses_row_level_security_is_reported() {
-    let schema = BYPASS_ROLE;
+    let schema = "CREATE ROLE reporting BYPASSRLS;\n\
+                  CREATE ROLE plain_user NOLOGIN;\n\
+                  CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);\n\
+                  ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+                  ALTER TABLE docs FORCE ROW LEVEL SECURITY;\n\
+                  CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));\n\
+                  GRANT SELECT ON docs TO reporting, plain_user;\n";
     let outputs = translate_for(&["reporting", "plain_user"], &db_of(schema));
 
     let exempt: Vec<&TranslationNote> = outputs
@@ -418,8 +504,8 @@ fn a_role_that_bypasses_row_level_security_is_reported() {
 
 /// The messages of the exemption notes translating `sql` produces.
 fn exempt_notes(sql: &str) -> Vec<String> {
-    translator(ConfidenceLevel::B)
-        .translate(&db_of(sql))
+    db_of(sql)
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .notes()
@@ -458,7 +544,11 @@ fn a_table_that_does_not_force_row_level_security_is_reported() {
 /// application connects as, when the schema says who owns the table.
 #[test]
 fn the_exempt_table_owner_is_named_when_the_schema_says_who_it_is() {
-    let owned = NAMED_OWNER;
+    let owned = "CREATE ROLE app_owner NOLOGIN;\n\
+                 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);\n\
+                 ALTER TABLE docs OWNER TO app_owner;\n\
+                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+                 CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));\n";
     let outputs = translate_for(&["app_owner"], &db_of(owned));
     let named: Vec<&TranslationNote> = outputs
         .notes()
@@ -480,7 +570,9 @@ fn the_exempt_table_owner_is_named_when_the_schema_says_who_it_is() {
 
     // A schema that never says who owns the table exempts no acting role, so there is
     // nothing to report.
-    let unowned = UNOWNED;
+    let unowned = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);\n\
+                   ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+                   CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));\n";
     let anonymous = exempt_notes(unowned);
     assert!(
         anonymous.is_empty(),
@@ -493,9 +585,18 @@ fn the_exempt_table_owner_is_named_when_the_schema_says_who_it_is() {
 /// RLS is safe, granting more is not.
 #[test]
 fn a_barrier_role_the_schema_never_creates_binds_everyone() {
-    let db = db_of(UNCREATED_BARRIER_ROLE);
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT, secret BOOLEAN);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR SELECT TO contractor
+    USING (secret = false);
+",
+    )
+    .parser_only("Restrictive policy names undeclared contractor role");
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let dsl = outputs.model();
@@ -533,7 +634,17 @@ fn a_barrier_role_the_schema_never_creates_binds_everyone() {
 /// reaches, and leaves the other branches alone, which is what `PostgreSQL` does.
 #[test]
 fn a_created_barrier_role_binds_only_its_own_branch() {
-    let db = db_of(CREATED_BARRIER_ROLE);
+    let db = db_of(
+        r"
+CREATE ROLE contractor NOLOGIN;
+CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT, secret BOOLEAN);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR SELECT TO contractor
+    USING (secret = false);
+GRANT SELECT ON docs TO contractor;
+",
+    );
     let model = translate_for(&["app_user", "contractor"], &db).model();
     let can_select =
         relation_definition(&model, "docs", "can_select").expect("docs should define can_select");
@@ -563,7 +674,19 @@ fn a_created_barrier_role_binds_only_its_own_branch() {
 /// exactly the acting roles that inherit the role, and never the plain members.
 #[test]
 fn a_to_scoped_policy_walks_usage_not_member() {
-    let db = db_of(USAGE_POLICY);
+    let db = db_of(
+        r"
+CREATE ROLE editors NOLOGIN;
+CREATE ROLE member NOLOGIN;
+CREATE ROLE nomember NOLOGIN;
+GRANT editors TO member;
+GRANT editors TO nomember WITH INHERIT FALSE;
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT TO editors USING (owner_id = current_setting('app.user_id', true));
+GRANT SELECT ON docs TO member;
+",
+    );
     let dsl = translate_for(&["member", "nomember"], &db).model();
 
     assert_eq!(
@@ -585,7 +708,20 @@ fn a_to_scoped_policy_walks_usage_not_member() {
 /// inherit its `TO` roles.
 #[test]
 fn a_to_scoped_barrier_excuses_by_usage_not_membership() {
-    let db = db_of(USAGE_BARRIER);
+    let db = db_of(
+        r"
+CREATE ROLE editors NOLOGIN;
+CREATE ROLE member NOLOGIN;
+CREATE ROLE nomember NOLOGIN;
+GRANT editors TO member;
+GRANT editors TO nomember WITH INHERIT FALSE;
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (true);
+CREATE POLICY r ON docs AS RESTRICTIVE FOR SELECT TO editors USING (owner_id = current_setting('app.user_id', true));
+GRANT SELECT ON docs TO member, nomember;
+",
+    );
     let dsl = translate_for(&["member", "nomember"], &db).model();
 
     assert_eq!(
@@ -604,7 +740,27 @@ fn a_to_scoped_barrier_excuses_by_usage_not_membership() {
 /// grant at all, the way `PostgreSQL` leaves the subquery empty for it.
 #[test]
 fn a_membership_read_scope_walks_usage() {
-    let db = db_of(MEMBERSHIP_USAGE);
+    let db = db_of(
+        r"
+CREATE ROLE auditor NOLOGIN;
+CREATE ROLE plain NOLOGIN;
+CREATE TABLE users(id TEXT PRIMARY KEY);
+CREATE TABLE docs(id TEXT PRIMARY KEY);
+CREATE TABLE doc_members(
+    id TEXT PRIMARY KEY,
+    doc_id TEXT NOT NULL REFERENCES docs(id),
+    user_id TEXT NOT NULL REFERENCES users(id)
+);
+ALTER TABLE doc_members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY m ON doc_members FOR SELECT TO auditor USING (true);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM doc_members WHERE doc_id = docs.id AND user_id = current_setting('app.user_id', true))
+);
+GRANT SELECT ON docs TO auditor, plain;
+GRANT SELECT ON doc_members TO auditor;
+",
+    );
     let outputs = translate_for(&["auditor", "plain"], &db);
     let dsl = outputs.model();
 
@@ -633,11 +789,17 @@ fn a_membership_read_scope_walks_usage() {
 #[test]
 fn the_creation_role_limits_only_its_policy_members() {
     for member in [false, true] {
-        let schema = format!(
-            "{}{}",
-            crate::support::deployment::ROLES,
-            creator_barrier_schema(member)
-        );
+        let schema = format!("{}{}", crate::support::deployment::ROLES, {
+            use core::fmt::Write as _;
+            let creator = crate::support::containers::PG_USER;
+            let mut schema = pseudo_barrier_schema(&format!("\"{creator}\""));
+            schema.push_str("ALTER TABLE docs FORCE ROW LEVEL SECURITY;\n");
+            if member {
+                writeln!(schema, "GRANT \"{creator}\" TO app_user;")
+                    .expect("a String takes any write");
+            }
+            schema
+        });
         let database = crate::support::catalog::parse_in_creation_context(&schema, "UTC")
             .expect("the container creation context parses");
         let outputs = translator(ConfidenceLevel::B)
@@ -665,10 +827,18 @@ fn the_creation_role_limits_only_its_policy_members() {
 /// exist, so the spelling is refused instead: a permissive policy falls closed.
 #[test]
 fn a_pseudo_role_scope_is_refused_not_minted() {
-    for spelling in PSEUDO_ROLES {
-        let db = db_of(&pseudo_role_schema(spelling));
-        let outputs = translator(ConfidenceLevel::B)
-            .translate(&db)
+    for spelling in ["CURRENT_USER", "CURRENT_ROLE", "SESSION_USER"] {
+        let db = db_of(&{
+            format!(
+                r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT TO {spelling} USING (owner_id = current_setting('app.user_id', true));
+"
+            )
+        });
+        let outputs = db
+            .translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps();
         let dsl = outputs.model();
@@ -720,8 +890,13 @@ fn a_pseudo_role_scope_is_refused_not_minted() {
 fn a_pseudo_role_barrier_binds_everyone() {
     for to_clause in ["CURRENT_USER", "editors, CURRENT_USER"] {
         let db = db_of(&pseudo_barrier_schema(to_clause));
-        let outputs = translator(ConfidenceLevel::B)
-            .translate(&db)
+        let db = if to_clause == "editors, CURRENT_USER" {
+            db.parser_only("Restrictive policy names undeclared editors beside CURRENT_USER")
+        } else {
+            db
+        };
+        let outputs = db
+            .translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps();
         let dsl = outputs.model();
@@ -780,9 +955,18 @@ fn a_pseudo_role_barrier_binds_everyone() {
 /// expression would otherwise still ask for `pg_role` facts that nothing consults.
 #[test]
 fn a_policy_the_threshold_emptied_mints_no_scope_relation() {
-    let db = db_of(FILTERED_SCOPED_POLICY);
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(concat!(
+        r#"CREATE FUNCTION opaque_gate(value UUID) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN value IS NOT NULL; END $$;
+"#,
+        "CREATE ROLE auditor;
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_scoped ON docs FOR SELECT TO auditor USING (opaque_gate(id));
+"
+    ));
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let dsl = outputs.model();
@@ -820,7 +1004,20 @@ fn a_policy_the_threshold_emptied_mints_no_scope_relation() {
 /// reaches exactly the branch of its own role and no other.
 #[test]
 fn two_tables_with_a_same_named_policy_do_not_pool_their_role_scopes() {
-    let db = db_of(SAME_NAMED_POLICIES);
+    let db = db_of(
+        r"
+CREATE ROLE auditor;
+CREATE ROLE support;
+CREATE TABLE public.docs(id TEXT PRIMARY KEY);
+CREATE TABLE public.memos(id TEXT PRIMARY KEY);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT TO auditor USING (TRUE);
+CREATE POLICY p ON memos FOR SELECT TO support USING (TRUE);
+GRANT SELECT ON docs TO auditor;
+GRANT SELECT ON memos TO support;
+",
+    );
     let model = translate_for(&["auditor", "support"], &db).model();
 
     assert_eq!(
@@ -838,7 +1035,20 @@ fn two_tables_with_a_same_named_policy_do_not_pool_their_role_scopes() {
 
 #[test]
 fn quoted_and_unquoted_roles_keep_distinct_scope_identities() {
-    let db = db_of(QUOTED_ROLES);
+    let db = db_of(
+        r#"
+CREATE ROLE admin;
+CREATE ROLE "Admin";
+CREATE TABLE public.docs(id TEXT PRIMARY KEY);
+CREATE TABLE public.memos(id TEXT PRIMARY KEY);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT TO admin USING (TRUE);
+CREATE POLICY p ON memos FOR SELECT TO "Admin" USING (TRUE);
+GRANT SELECT ON docs TO admin;
+GRANT SELECT ON memos TO "Admin";
+"#,
+    );
     let outputs = translate_for(&["admin", "Admin"], &db);
     let dsl = outputs.model();
 
@@ -878,9 +1088,17 @@ fn quoted_and_unquoted_roles_keep_distinct_scope_identities() {
 /// reaches.
 #[test]
 fn a_role_gate_the_schema_answers_yes_keeps_only_the_to_scope() {
-    let db = db_of(ADMITTED_ROLE_GATE);
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE ROLE editor;
+GRANT editor TO app_user;
+CREATE TABLE public.docs(id TEXT PRIMARY KEY);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT TO editor USING (pg_has_role('editor', 'MEMBER'));
+",
+    );
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     assert_eq!(
@@ -902,9 +1120,18 @@ fn a_role_gate_the_schema_answers_yes_keeps_only_the_to_scope() {
     );
 
     // The same gate answered no keeps the no.
-    let denied = db_of(DENIED_ROLE_GATE);
-    let denied_dsl = translator(ConfidenceLevel::B)
-        .translate(&denied)
+    let denied = db_of(
+        r"
+CREATE ROLE editor;
+GRANT editor TO app_user;
+CREATE ROLE outsider;
+CREATE TABLE public.docs(id TEXT PRIMARY KEY);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT TO editor USING (pg_has_role('outsider', 'MEMBER'));
+",
+    );
+    let denied_dsl = denied
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -919,20 +1146,20 @@ fn a_role_gate_the_schema_answers_yes_keeps_only_the_to_scope() {
 /// on either side is a no the conjunction has to keep.
 #[test]
 fn two_role_gates_joined_by_and_answer_as_their_conjunction() {
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db_of(&conjoined_role_schema(
-            "GRANT alpha TO app_user;\nGRANT beta TO app_user;\n",
-        )))
-        .expect("translation should plan")
-        .outputs_accepting_gaps();
+    let outputs = db_of(&conjoined_role_schema(
+        "GRANT alpha TO app_user;\nGRANT beta TO app_user;\n",
+    ))
+    .translate(&translator(ConfidenceLevel::B))
+    .expect("translation should plan")
+    .outputs_accepting_gaps();
     let dsl = outputs.model();
     assert!(
         !relation_denies(&dsl, "docs", "can_select"),
         "the schema grants both roles to the acting one, so the conjunction admits:\n{dsl}"
     );
 
-    let one = translator(ConfidenceLevel::B)
-        .translate(&db_of(&conjoined_role_schema("GRANT alpha TO app_user;\n")))
+    let one = db_of(&conjoined_role_schema("GRANT alpha TO app_user;\n"))
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let dsl = one.model();
@@ -942,14 +1169,6 @@ fn two_role_gates_joined_by_and_answer_as_their_conjunction() {
     );
 }
 
-const BYPASS_ROLE: &str = "CREATE ROLE reporting BYPASSRLS;\n\
-                  CREATE ROLE plain_user NOLOGIN;\n\
-                  CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);\n\
-                  ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-                  ALTER TABLE docs FORCE ROW LEVEL SECURITY;\n\
-                  CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));\n\
-                  GRANT SELECT ON docs TO reporting, plain_user;\n";
-
 fn owner_schema(force: &str) -> String {
     format!(
         "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);\n\
@@ -957,73 +1176,6 @@ fn owner_schema(force: &str) -> String {
              ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
              {force}\
              CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));\n"
-    )
-}
-
-const NAMED_OWNER: &str = "CREATE ROLE app_owner NOLOGIN;\n\
-                 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);\n\
-                 ALTER TABLE docs OWNER TO app_owner;\n\
-                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-                 CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));\n";
-
-const UNOWNED: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);\n\
-                   ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-                   CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));\n";
-
-const USAGE_POLICY: &str = r"
-CREATE ROLE editors NOLOGIN;
-CREATE ROLE member NOLOGIN;
-CREATE ROLE nomember NOLOGIN;
-GRANT editors TO member;
-GRANT editors TO nomember WITH INHERIT FALSE;
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT TO editors USING (owner_id = current_setting('app.user_id', true));
-GRANT SELECT ON docs TO member;
-";
-
-const USAGE_BARRIER: &str = r"
-CREATE ROLE editors NOLOGIN;
-CREATE ROLE member NOLOGIN;
-CREATE ROLE nomember NOLOGIN;
-GRANT editors TO member;
-GRANT editors TO nomember WITH INHERIT FALSE;
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (true);
-CREATE POLICY r ON docs AS RESTRICTIVE FOR SELECT TO editors USING (owner_id = current_setting('app.user_id', true));
-GRANT SELECT ON docs TO member, nomember;
-";
-
-const MEMBERSHIP_USAGE: &str = r"
-CREATE ROLE auditor NOLOGIN;
-CREATE ROLE plain NOLOGIN;
-CREATE TABLE users(id TEXT PRIMARY KEY);
-CREATE TABLE docs(id TEXT PRIMARY KEY);
-CREATE TABLE doc_members(
-    id TEXT PRIMARY KEY,
-    doc_id TEXT NOT NULL REFERENCES docs(id),
-    user_id TEXT NOT NULL REFERENCES users(id)
-);
-ALTER TABLE doc_members ENABLE ROW LEVEL SECURITY;
-CREATE POLICY m ON doc_members FOR SELECT TO auditor USING (true);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM doc_members WHERE doc_id = docs.id AND user_id = current_setting('app.user_id', true))
-);
-GRANT SELECT ON docs TO auditor, plain;
-GRANT SELECT ON doc_members TO auditor;
-";
-
-const PSEUDO_ROLES: [&str; 3] = ["CURRENT_USER", "CURRENT_ROLE", "SESSION_USER"];
-
-fn pseudo_role_schema(spelling: &str) -> String {
-    format!(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT TO {spelling} USING (owner_id = current_setting('app.user_id', true));
-"
     )
 }
 
@@ -1037,61 +1189,6 @@ CREATE POLICY r ON docs AS RESTRICTIVE FOR SELECT TO {to_clause} USING (owner_id
 "
     )
 }
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-fn creator_barrier_schema(member: bool) -> String {
-    use core::fmt::Write as _;
-    let creator = crate::support::containers::PG_USER;
-    let mut schema = pseudo_barrier_schema(&format!("\"{creator}\""));
-    schema.push_str("ALTER TABLE docs FORCE ROW LEVEL SECURITY;\n");
-    if member {
-        writeln!(schema, "GRANT \"{creator}\" TO app_user;").expect("a String takes any write");
-    }
-    schema
-}
-
-const SAME_NAMED_POLICIES: &str = r"
-CREATE ROLE auditor;
-CREATE ROLE support;
-CREATE TABLE public.docs(id TEXT PRIMARY KEY);
-CREATE TABLE public.memos(id TEXT PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT TO auditor USING (TRUE);
-CREATE POLICY p ON memos FOR SELECT TO support USING (TRUE);
-GRANT SELECT ON docs TO auditor;
-GRANT SELECT ON memos TO support;
-";
-
-const QUOTED_ROLES: &str = r#"
-CREATE ROLE admin;
-CREATE ROLE "Admin";
-CREATE TABLE public.docs(id TEXT PRIMARY KEY);
-CREATE TABLE public.memos(id TEXT PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT TO admin USING (TRUE);
-CREATE POLICY p ON memos FOR SELECT TO "Admin" USING (TRUE);
-GRANT SELECT ON docs TO admin;
-GRANT SELECT ON memos TO "Admin";
-"#;
-
-const ADMITTED_ROLE_GATE: &str = r"
-CREATE ROLE editor;
-GRANT editor TO app_user;
-CREATE TABLE public.docs(id TEXT PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT TO editor USING (pg_has_role('editor', 'MEMBER'));
-";
-
-const DENIED_ROLE_GATE: &str = r"
-CREATE ROLE editor;
-GRANT editor TO app_user;
-CREATE ROLE outsider;
-CREATE TABLE public.docs(id TEXT PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT TO editor USING (pg_has_role('outsider', 'MEMBER'));
-";
 
 fn conjoined_role_schema(grants: &str) -> String {
     format!(
@@ -1107,155 +1204,19 @@ CREATE POLICY p ON docs FOR SELECT
     )
 }
 
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    let mut cases = Vec::new();
-    let mut push = |name: String, schema: String, translator| {
-        cases.push(crate::support::catalog::CatalogCase {
-            name: format!("roles/{name}"),
-            schema: format!("{}{schema}", crate::support::deployment::ROLES),
-            translator,
-            session_time_zone: None,
-        });
-    };
-    for (name, schema) in [
-        ("membership-cap", CAPPED_FOR_ANON.to_string()),
-        ("membership-unguarded", unguarded_membership_schema()),
-    ] {
-        push(name.into(), schema, capped_translator(&["authenticated"]));
-    }
-    for (name, schema, acting_roles) in [
-        ("bypass", BYPASS_ROLE, &["reporting", "plain_user"][..]),
-        ("named-owner", NAMED_OWNER, &["app_owner"][..]),
-        ("usage-policy", USAGE_POLICY, &["member", "nomember"][..]),
-        ("usage-barrier", USAGE_BARRIER, &["member", "nomember"][..]),
-        (
-            "membership-usage",
-            MEMBERSHIP_USAGE,
-            &["auditor", "plain"][..],
-        ),
-        (
-            "same-policy-name",
-            SAME_NAMED_POLICIES,
-            &["auditor", "support"][..],
-        ),
-        ("quoted-roles", QUOTED_ROLES, &["admin", "Admin"][..]),
-    ] {
-        push(name.into(), schema.into(), role_translator(acting_roles));
-    }
-    for (name, schema) in [
-        ("unowned", UNOWNED.to_string()),
-        ("owner-unforced", owner_schema("")),
-        (
-            "owner-forced",
-            owner_schema("ALTER TABLE docs FORCE ROW LEVEL SECURITY;\n"),
-        ),
-        ("pseudo-barrier", pseudo_barrier_schema("CURRENT_USER")),
-        ("creator-barrier/unrelated", creator_barrier_schema(false)),
-        ("creator-barrier/member", creator_barrier_schema(true)),
-        ("admitted-role-gate", ADMITTED_ROLE_GATE.to_string()),
-        ("denied-role-gate", DENIED_ROLE_GATE.to_string()),
-        (
-            "conjoined-both",
-            conjoined_role_schema("GRANT alpha TO app_user;\nGRANT beta TO app_user;\n"),
-        ),
-        (
-            "conjoined-one",
-            conjoined_role_schema("GRANT alpha TO app_user;\n"),
-        ),
-    ] {
-        push(name.into(), schema, translator(ConfidenceLevel::B));
-    }
-    for spelling in PSEUDO_ROLES {
-        push(
-            format!("pseudo-role/{spelling}"),
-            pseudo_role_schema(spelling),
-            translator(ConfidenceLevel::B),
-        );
-    }
-
-    push(
-        "untranslatable_barrier".into(),
-        UNTRANSLATABLE_BARRIER.into(),
-        translator(ConfidenceLevel::B),
-    );
-    push(
-        "two_scoped_barriers".into(),
-        TWO_SCOPED_BARRIERS.into(),
-        role_translator(&["contractor", "auditor"]),
-    );
-    push(
-        "write_barrier".into(),
-        WRITE_BARRIER.into(),
-        role_translator(&["contractor"]),
-    );
-    push(
-        "inherited_barrier".into(),
-        INHERITED_BARRIER.into(),
-        role_translator(&["app_user", "contractor"]),
-    );
-    push(
-        "unscoped_barrier".into(),
-        UNSCOPED_BARRIER.into(),
-        translator(ConfidenceLevel::B),
-    );
-    push(
-        "clauseless_barrier".into(),
-        CLAUSELESS_BARRIER.into(),
-        translator(ConfidenceLevel::B),
-    );
-    push(
-        "update_barrier".into(),
-        UPDATE_BARRIER.into(),
-        translator(ConfidenceLevel::B),
-    );
-    push(
-        "created_barrier_role".into(),
-        CREATED_BARRIER_ROLE.into(),
-        role_translator(&["app_user", "contractor"]),
-    );
-    push(
-        "role_scoped_barrier".into(),
-        ROLE_SCOPED_BARRIER.into(),
-        role_translator(&["app_user", "contractor"]),
-    );
-    push(
-        "two_role_membership_0".into(),
-        TWO_ROLE_MEMBERSHIP.into(),
-        role_translator(&["auditor", "support"]),
-    );
-    push(
-        "filtered_scoped_policy".into(),
-        FILTERED_SCOPED_POLICY.into(),
-        translator(ConfidenceLevel::B),
-    );
-    cases
-}
-
-const UNTRANSLATABLE_BARRIER_INVALID: &str = r"
+#[test]
+fn untranslatable_barrier_invalid_is_rejected() {
+    let error = crate::support::catalog::rejected(&format!(
+        "{}{}",
+        crate::support::deployment::ROLES,
+        r"
 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, tenant TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
 CREATE POLICY docs_tenant ON docs AS RESTRICTIVE FOR SELECT
   USING (tenant = current_setting('app.tenant'));
-";
-
-const UNTRANSLATABLE_BARRIER: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, tenant TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_tenant ON docs AS RESTRICTIVE FOR SELECT
-  USING (tenant = current_setting('app.tenant'));
-";
-
-#[test]
-fn untranslatable_barrier_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        UNTRANSLATABLE_BARRIER_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
+"
+    ));
     assert!(
         matches!(
             error,
@@ -1267,7 +1228,12 @@ fn untranslatable_barrier_invalid_is_rejected() {
     );
 }
 
-const TWO_SCOPED_BARRIERS_INVALID: &str = r"
+#[test]
+fn two_scoped_barriers_invalid_is_rejected() {
+    let error = crate::support::catalog::rejected(&format!(
+        "{}{}",
+        crate::support::deployment::ROLES,
+        r"
 CREATE ROLE contractor NOLOGIN;
 CREATE ROLE auditor NOLOGIN;
 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, reviewer_id UUID, approver_id UUID);
@@ -1278,29 +1244,8 @@ CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR SELECT TO contractor
 CREATE POLICY docs_approve ON docs AS RESTRICTIVE FOR SELECT TO auditor
   USING (approver_id = current_setting('app.user_id', true));
 GRANT SELECT ON docs TO contractor, auditor;
-";
-
-const TWO_SCOPED_BARRIERS: &str = r"
-CREATE ROLE contractor NOLOGIN;
-CREATE ROLE auditor NOLOGIN;
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, reviewer_id TEXT, approver_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR SELECT TO contractor
-  USING (reviewer_id = current_setting('app.user_id', true));
-CREATE POLICY docs_approve ON docs AS RESTRICTIVE FOR SELECT TO auditor
-  USING (approver_id = current_setting('app.user_id', true));
-GRANT SELECT ON docs TO contractor, auditor;
-";
-
-#[test]
-fn two_scoped_barriers_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        TWO_SCOPED_BARRIERS_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
+"
+    ));
     assert!(
         matches!(
             error,
@@ -1312,7 +1257,12 @@ fn two_scoped_barriers_invalid_is_rejected() {
     );
 }
 
-const WRITE_BARRIER_INVALID: &str = r"
+#[test]
+fn write_barrier_invalid_is_rejected() {
+    let error = crate::support::catalog::rejected(&format!(
+        "{}{}",
+        crate::support::deployment::ROLES,
+        r"
 CREATE ROLE contractor NOLOGIN;
 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, editor_id UUID, reviewer_id UUID);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
@@ -1321,27 +1271,8 @@ CREATE POLICY docs_edit ON docs FOR UPDATE USING (editor_id = current_setting('a
 CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR ALL TO contractor
   USING (reviewer_id = current_setting('app.user_id', true));
 GRANT SELECT, UPDATE ON docs TO contractor;
-";
-
-const WRITE_BARRIER: &str = r"
-CREATE ROLE contractor NOLOGIN;
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, editor_id TEXT, reviewer_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_edit ON docs FOR UPDATE USING (editor_id = current_setting('app.user_id', true));
-CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR ALL TO contractor
-  USING (reviewer_id = current_setting('app.user_id', true));
-GRANT SELECT, UPDATE ON docs TO contractor;
-";
-
-#[test]
-fn write_barrier_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        WRITE_BARRIER_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
+"
+    ));
     assert!(
         matches!(
             error,
@@ -1353,7 +1284,12 @@ fn write_barrier_invalid_is_rejected() {
     );
 }
 
-const INHERITED_BARRIER_INVALID: &str = r"
+#[test]
+fn inherited_barrier_invalid_is_rejected() {
+    let error = crate::support::catalog::rejected(&format!(
+        "{}{}",
+        crate::support::deployment::ROLES,
+        r"
 CREATE ROLE contractor NOLOGIN;
 CREATE TABLE parents(id UUID PRIMARY KEY, owner_id UUID);
 ALTER TABLE parents ENABLE ROW LEVEL SECURITY;
@@ -1365,30 +1301,8 @@ CREATE POLICY docs_inherit ON docs FOR SELECT USING (
 CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR SELECT TO contractor
   USING (reviewer_id = current_setting('app.user_id', true));
 GRANT SELECT ON parents, docs TO contractor;
-";
-
-const INHERITED_BARRIER: &str = r"
-CREATE ROLE contractor NOLOGIN;
-CREATE TABLE parents(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE parents ENABLE ROW LEVEL SECURITY;
-CREATE POLICY parents_own ON parents FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE TABLE docs(id UUID PRIMARY KEY, parent_id UUID REFERENCES parents(id), reviewer_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_inherit ON docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM parents p WHERE p.id = docs.parent_id AND p.owner_id = current_setting('app.user_id', true)));
-CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR SELECT TO contractor
-  USING (reviewer_id = current_setting('app.user_id', true));
-GRANT SELECT ON parents, docs TO contractor;
-";
-
-#[test]
-fn inherited_barrier_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        INHERITED_BARRIER_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
+"
+    ));
     assert!(
         matches!(
             error,
@@ -1400,30 +1314,19 @@ fn inherited_barrier_invalid_is_rejected() {
     );
 }
 
-const UNSCOPED_BARRIER_INVALID: &str = r"
+#[test]
+fn unscoped_barrier_invalid_is_rejected() {
+    let error = crate::support::catalog::rejected(&format!(
+        "{}{}",
+        crate::support::deployment::ROLES,
+        r"
 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, reviewer_id UUID);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
 CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR SELECT
   USING (reviewer_id = current_setting('app.user_id', true));
-";
-
-const UNSCOPED_BARRIER: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, reviewer_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR SELECT
-  USING (reviewer_id = current_setting('app.user_id', true));
-";
-
-#[test]
-fn unscoped_barrier_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        UNSCOPED_BARRIER_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
+"
+    ));
     assert!(
         matches!(
             error,
@@ -1435,30 +1338,19 @@ fn unscoped_barrier_invalid_is_rejected() {
     );
 }
 
-const CLAUSELESS_BARRIER_INVALID: &str = r"
+#[test]
+fn clauseless_barrier_invalid_is_rejected() {
+    let error = crate::support::catalog::rejected(&format!(
+        "{}{}",
+        crate::support::deployment::ROLES,
+        r"
 CREATE ROLE auditor NOLOGIN;
 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
 CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR ALL TO auditor;
-";
-
-const CLAUSELESS_BARRIER: &str = r"
-CREATE ROLE auditor NOLOGIN;
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR ALL TO auditor;
-";
-
-#[test]
-fn clauseless_barrier_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        CLAUSELESS_BARRIER_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
+"
+    ));
     assert!(
         matches!(
             error,
@@ -1470,32 +1362,20 @@ fn clauseless_barrier_invalid_is_rejected() {
     );
 }
 
-const UPDATE_BARRIER_INVALID: &str = r"
+#[test]
+fn update_barrier_invalid_is_rejected() {
+    let error = crate::support::catalog::rejected(&format!(
+        "{}{}",
+        crate::support::deployment::ROLES,
+        r"
 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, reviewer_id UUID, editor_id UUID);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
 CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id', true))
   WITH CHECK (editor_id = current_setting('app.user_id', true));
 CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR UPDATE USING (reviewer_id = current_setting('app.user_id', true));
-";
-
-const UPDATE_BARRIER: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, reviewer_id TEXT, editor_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = current_setting('app.user_id', true))
-  WITH CHECK (editor_id = current_setting('app.user_id', true));
-CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR UPDATE USING (reviewer_id = current_setting('app.user_id', true));
-";
-
-#[test]
-fn update_barrier_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        UPDATE_BARRIER_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
+"
+    ));
     assert!(
         matches!(
             error,
@@ -1506,31 +1386,20 @@ fn update_barrier_invalid_is_rejected() {
         "{error:?}"
     );
 }
-
-const UNCREATED_BARRIER_ROLE_INVALID: &str = r"
-CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id UUID, secret BOOLEAN);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR SELECT TO contractor
-    USING (secret = false);
-";
-
-const UNCREATED_BARRIER_ROLE: &str = r"
-CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT, secret BOOLEAN);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR SELECT TO contractor
-    USING (secret = false);
-";
 
 #[test]
 fn uncreated_barrier_role_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+    let error = crate::support::catalog::rejected(&format!(
         "{}{}",
         crate::support::deployment::ROLES,
-        UNCREATED_BARRIER_ROLE_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
+        r"
+CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id UUID, secret BOOLEAN);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
+CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR SELECT TO contractor
+    USING (secret = false);
+"
+    ));
     assert!(
         matches!(
             error,
@@ -1542,7 +1411,12 @@ fn uncreated_barrier_role_invalid_is_rejected() {
     );
 }
 
-const CREATED_BARRIER_ROLE_INVALID: &str = r"
+#[test]
+fn created_barrier_role_invalid_is_rejected() {
+    let error = crate::support::catalog::rejected(&format!(
+        "{}{}",
+        crate::support::deployment::ROLES,
+        r"
 CREATE ROLE contractor NOLOGIN;
 CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id UUID, secret BOOLEAN);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
@@ -1550,26 +1424,8 @@ CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app
 CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR SELECT TO contractor
     USING (secret = false);
 GRANT SELECT ON docs TO contractor;
-";
-
-const CREATED_BARRIER_ROLE: &str = r"
-CREATE ROLE contractor NOLOGIN;
-CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT, secret BOOLEAN);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR SELECT TO contractor
-    USING (secret = false);
-GRANT SELECT ON docs TO contractor;
-";
-
-#[test]
-fn created_barrier_role_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        CREATED_BARRIER_ROLE_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
+"
+    ));
     assert!(
         matches!(
             error,
@@ -1581,7 +1437,12 @@ fn created_barrier_role_invalid_is_rejected() {
     );
 }
 
-const ROLE_SCOPED_BARRIER_INVALID: &str = r"
+#[test]
+fn role_scoped_barrier_invalid_is_rejected() {
+    let error = crate::support::catalog::rejected(&format!(
+        "{}{}",
+        crate::support::deployment::ROLES,
+        r"
 CREATE ROLE contractor NOLOGIN;
 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, reviewer_id UUID);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
@@ -1589,16 +1450,8 @@ CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = current_setting('a
 CREATE POLICY docs_review ON docs AS RESTRICTIVE FOR SELECT TO contractor
   USING (reviewer_id = current_setting('app.user_id', true));
 GRANT SELECT ON docs TO contractor;
-";
-
-#[test]
-fn role_scoped_barrier_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        ROLE_SCOPED_BARRIER_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
+"
+    ));
     assert!(
         matches!(
             error,
@@ -1610,7 +1463,12 @@ fn role_scoped_barrier_invalid_is_rejected() {
     );
 }
 
-const TWO_ROLE_MEMBERSHIP_INVALID: &str = r"
+#[test]
+fn two_role_membership_invalid_is_rejected() {
+    let error = crate::support::catalog::rejected(&format!(
+        "{}{}",
+        crate::support::deployment::ROLES,
+        r"
 CREATE ROLE auditor NOLOGIN;
 CREATE ROLE support NOLOGIN;
 CREATE TABLE docs(id UUID PRIMARY KEY, title TEXT);
@@ -1622,30 +1480,8 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_member ON docs FOR SELECT USING (
   EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
 GRANT SELECT ON docs, doc_members TO auditor, support;
-";
-
-const TWO_ROLE_MEMBERSHIP: &str = r"
-CREATE ROLE auditor NOLOGIN;
-CREATE ROLE support NOLOGIN;
-CREATE TABLE docs(id UUID PRIMARY KEY, title TEXT);
-CREATE TABLE doc_members(id UUID PRIMARY KEY, doc_id UUID REFERENCES docs(id), user_id TEXT);
-ALTER TABLE doc_members ENABLE ROW LEVEL SECURITY;
-CREATE POLICY dm_audit ON doc_members FOR SELECT TO auditor USING (true);
-CREATE POLICY dm_support ON doc_members FOR SELECT TO support USING (true);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_member ON docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)));
-GRANT SELECT ON docs, doc_members TO auditor, support;
-";
-
-#[test]
-fn two_role_membership_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        TWO_ROLE_MEMBERSHIP_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
+"
+    ));
     assert!(
         matches!(
             error,
@@ -1657,32 +1493,18 @@ fn two_role_membership_invalid_is_rejected() {
     );
 }
 
-const FILTERED_SCOPED_POLICY_INVALID: &str = "CREATE ROLE auditor;
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
-CREATE POLICY docs_scoped ON docs FOR SELECT TO auditor USING (opaque_gate(id));
-";
-
-const FILTERED_SCOPED_POLICY: &str = concat!(
-    r#"CREATE FUNCTION opaque_gate(value UUID) RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN value IS NOT NULL; END $$;
-"#,
-    "CREATE ROLE auditor;
+#[test]
+fn filtered_scoped_policy_invalid_is_rejected() {
+    let error = crate::support::catalog::rejected(&format!(
+        "{}{}",
+        crate::support::deployment::ROLES,
+        "CREATE ROLE auditor;
 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id', true));
 CREATE POLICY docs_scoped ON docs FOR SELECT TO auditor USING (opaque_gate(id));
 "
-);
-
-#[test]
-fn filtered_scoped_policy_invalid_is_rejected() {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
-        "{}{}",
-        crate::support::deployment::ROLES,
-        FILTERED_SCOPED_POLICY_INVALID
-    ))
-    .expect_err("invalid policy must be rejected");
+    ));
     assert!(
         matches!(
             error,

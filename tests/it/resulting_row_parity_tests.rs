@@ -268,10 +268,12 @@ async fn an_unreadable_written_fact_denies_updates_on_postgres() {
     use crate::resulting_type_tests::UNREADABLE_METADATA;
     use crate::support::parity::{assert_disclosed_where_noted, Direction, Licence};
 
-    let translation = support::deployment::translator_builder()
-        .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
-        .build()
-        .translate(&support::deployment::db(UNREADABLE_METADATA))
+    let translation = support::deployment::db(UNREADABLE_METADATA)
+        .translate(
+            &support::deployment::translator_builder()
+                .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
+                .build(),
+        )
         .unwrap();
     let resulting = translation.resulting_rows().first().unwrap();
     assert!(translation.notes().iter().any(|note| matches!(

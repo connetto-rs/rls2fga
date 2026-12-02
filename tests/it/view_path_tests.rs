@@ -10,8 +10,7 @@ use rls2fga::types::{
     ConfidenceLevel, Holding, RowVersion, TableId, TranslationNote, TypeName, ViewPath,
 };
 
-use crate::support::catalog::CatalogCase;
-use crate::support::deployment::{caller_deployment_acting_as, db, deployment, ROLES};
+use crate::support::deployment::{caller_deployment_acting_as, db, deployment};
 
 /// Resources whose own `UPDATE` policy refuses every row, moved through a view its owner
 /// writes for the acting role. `VIEW` stands for the view's options and `WHERE` for its
@@ -59,8 +58,8 @@ fn translator(deployment: Deployment) -> Translator {
 }
 
 fn translate_for(sql: &str, deployment: Deployment) -> Translation {
-    translator(deployment)
-        .translate(&db(sql))
+    db(sql)
+        .translate(&translator(deployment))
         .expect("translation should plan")
 }
 
@@ -140,49 +139,6 @@ GRANT UPDATE (parent_id) ON nested_moves TO app_user;",
         "below_threshold" => moves("WITH (check_option = cascaded)", "CAST(parent_id AS TEXT) ~ '^1'"),
         _ => panic!("unknown view variant {variant}"),
     }
-}
-
-fn variant_deployment(variant: &str) -> Deployment {
-    if variant == "auditor" {
-        caller_deployment_acting_as(&["app_user", "app_auditor"], [])
-    } else {
-        deployment([])
-    }
-}
-
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    [
-        "checked",
-        "empty",
-        "unchecked",
-        "invoker",
-        "rls_owner",
-        "nested",
-        "qualified",
-        "delete",
-        "no_view_grant",
-        "no_owner_grant",
-        "all_columns",
-        "auditor",
-        "no_policies",
-        "both_paths",
-        "materialized",
-        "aggregate",
-        "trigger",
-        "rule",
-        "inherited",
-        "keyless",
-        "below_threshold",
-        "foreign",
-    ]
-    .into_iter()
-    .map(|variant| CatalogCase {
-        name: format!("view_path/{variant}"),
-        schema: format!("{ROLES}{}", variant_schema(variant)),
-        translator: translator(variant_deployment(variant)),
-        session_time_zone: None,
-    })
-    .collect()
 }
 
 fn answer(translation: &Translation, statement: ActionStatement) -> ActionAnswer {
@@ -405,7 +361,15 @@ fn a_view_reading_every_column_carries_the_whole_table_grant() {
 
 #[test]
 fn a_second_acting_role_without_the_view_holds_nothing_through_it() {
-    let translation = translate_for(&variant_schema("auditor"), variant_deployment("auditor"));
+    let translation = translate_for(&variant_schema("auditor"), {
+        let variant = "auditor";
+
+        if variant == "auditor" {
+            caller_deployment_acting_as(&["app_user", "app_auditor"], [])
+        } else {
+            deployment([])
+        }
+    });
     let held: Vec<&str> = translation
         .acting_privileges()
         .iter()
@@ -490,7 +454,10 @@ fn a_view_postgres_cannot_write_through_is_refused() {
 fn a_view_over_a_foreign_table_is_refused() {
     // The original input leaves `postgres_fdw` undeclared and remains parser-only.
     for schema in [checked_moves_with(FOREIGN_VIEW), variant_schema("foreign")] {
-        let translation = translate(&schema);
+        let translation = db(&schema)
+            .parser_only("The input leaves `postgres_fdw` undeclared")
+            .translate(&translator(deployment([])))
+            .expect("translation should plan");
         assert_eq!(refusals(&translation), ["public.remote_moves app_user"]);
         assert!(
             refusal_messages(&translation)[0].contains("it reads a foreign table"),
@@ -606,11 +573,13 @@ fn doc_edits(condition: &str) -> String {
 #[test]
 fn a_view_condition_passing_a_helper_a_cast_literal_reads_as_the_bare_literal() {
     let translate = |condition: &str| {
-        TranslatorBuilder::new(caller_deployment_acting_as(&["app_user"], []))
-            .with_min_confidence(ConfidenceLevel::A)
-            .with_declared_helpers(["authz.docs_with"])
-            .build()
-            .translate(&db(&doc_edits(condition)))
+        db(&doc_edits(condition))
+            .translate(
+                &TranslatorBuilder::new(caller_deployment_acting_as(&["app_user"], []))
+                    .with_min_confidence(ConfidenceLevel::A)
+                    .with_declared_helpers(["authz.docs_with"])
+                    .build(),
+            )
             .expect("translation should plan")
     };
     for (bare, cast) in [

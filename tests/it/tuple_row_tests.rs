@@ -14,49 +14,36 @@ use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::{records_from_row, Record, RecordDerivation};
 
 use crate::support;
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-use crate::support::catalog::CatalogCase;
+use crate::support::catalog::Schema;
 use crate::support::row;
 
-const OWNERSHIP: &str = "
+fn ownership_db() -> Schema {
+    support::deployment::db(
+        "
 CREATE TABLE users (id TEXT PRIMARY KEY);
 CREATE TABLE docs (id TEXT PRIMARY KEY, owner_id TEXT);
 CREATE FUNCTION auth_current_user_id() RETURNS TEXT LANGUAGE sql STABLE
     AS 'SELECT current_setting(''app.current_user_id'')';
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_owner ON docs FOR SELECT USING (owner_id = auth_current_user_id());
-";
-
-const ACCESSOR_REGISTRY: &str =
-    r#"{"auth_current_user_id": {"kind": "current_user_accessor", "returns": "text"}}"#;
-
-fn ownership_db() -> ParserDB {
-    support::deployment::db(OWNERSHIP)
+",
+    )
 }
 
 fn ownership_translator() -> Translator {
     support::deployment::translator_builder()
         .with_min_confidence(ConfidenceLevel::B)
-        .with_registry_json(ACCESSOR_REGISTRY)
+        .with_registry_json(
+            r#"{"auth_current_user_id": {"kind": "current_user_accessor", "returns": "text"}}"#,
+        )
         .expect("the registry should parse")
         .build()
 }
 
-fn ownership_outputs(db: &ParserDB) -> Outputs {
-    ownership_translator()
-        .translate(db)
+fn ownership_outputs(db: &Schema) -> Outputs {
+    db.translate(&ownership_translator())
         .expect("translation should plan")
         .outputs_accepting_gaps()
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    vec![CatalogCase {
-        name: "tuple_row/ownership".into(),
-        schema: format!("{}{OWNERSHIP}", support::deployment::ROLES),
-        translator: ownership_translator(),
-        session_time_zone: None,
-    }]
 }
 
 fn qualified_tenant_setting() -> (Vec<ClassifiedPolicy>, ParserDB, FunctionRegistry) {

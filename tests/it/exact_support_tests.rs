@@ -5,7 +5,6 @@
 //! These tests are what keeps the grammar honest before any container starts.
 
 use crate::support;
-use crate::support::catalog::CatalogCase;
 
 use crate::support::exact_support::{
     declared_key, every_case, Accessor, KeyLength, KeyType, Shape, CALLERS, PRECONDITIONS,
@@ -17,46 +16,12 @@ use rls2fga::types::{
     ActionAnswer, ActionStatement, ConfidenceLevel, NoteSeverity, TranslationNote,
 };
 
-const RESERVED_NAMES: [&str; 2] = ["user", "pg_role"];
-
-fn grammar_case(name: &str, schema: &str) -> CatalogCase {
-    CatalogCase {
-        name: format!("exact_support/{name}"),
-        schema: format!("{}{schema}", support::deployment::ROLES),
-        translator: rls2fga::translator::TranslatorBuilder::new(
-            support::deployment::caller_deployment_with([declared_key()]),
-        )
-        .with_min_confidence(ConfidenceLevel::B)
-        .build(),
-        session_time_zone: None,
-    }
-}
-
-fn undeclared_case() -> CatalogCase {
-    let case = every_case()
-        .into_iter()
-        .next()
-        .expect("the grammar has cases");
-    CatalogCase {
-        name: "exact_support/undeclared".into(),
-        schema: format!("{}{}", support::deployment::ROLES, case.schema),
-        translator: support::deployment::translator_builder()
-            .with_min_confidence(ConfidenceLevel::B)
-            .build(),
-        session_time_zone: None,
-    }
-}
-
-fn reserved_case(name: &str) -> CatalogCase {
-    grammar_case(
-        &format!("reserved/{name}"),
-        &format!(
-            "CREATE TABLE \"{name}\" (id TEXT PRIMARY KEY, who TEXT NOT NULL);
-ALTER TABLE \"{name}\" ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON \"{name}\" FOR SELECT USING (who = current_setting('app.who', true));
-"
-        ),
-    )
+fn grammar_translator() -> rls2fga::translator::Translator {
+    rls2fga::translator::TranslatorBuilder::new(support::deployment::caller_deployment_with([
+        declared_key(),
+    ]))
+    .with_min_confidence(ConfidenceLevel::B)
+    .build()
 }
 
 fn acting_owner_schema(schema: &str, forced: bool) -> String {
@@ -70,44 +35,16 @@ fn acting_owner_schema(schema: &str, forced: bool) -> String {
     schema
 }
 
-fn unbarred_schema(schema: &str) -> String {
-    schema
-        .split_inclusive(";\n")
-        .filter(|statement| !statement.contains("AS RESTRICTIVE"))
-        .collect()
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    let mut cases = vec![undeclared_case()];
-    cases.extend(RESERVED_NAMES.into_iter().map(reserved_case));
-    for case in every_case() {
-        if case.name.contains("forced-owner") {
-            for forced in [false, true] {
-                cases.push(grammar_case(
-                    &format!("{}/acting_owner/{forced}", case.name),
-                    &acting_owner_schema(&case.schema, forced),
-                ));
-            }
-        } else {
-            cases.push(grammar_case(&case.name, &case.schema));
-        }
-        if case.name.contains("barrier-on") {
-            cases.push(grammar_case(
-                &format!("{}/without_barrier", case.name),
-                &unbarred_schema(&case.schema),
-            ));
-        }
-    }
-    cases
-}
-
 /// Plan one generated schema at the threshold the parity runner uses.
 fn plan(schema: &str) -> Translation {
-    let case = grammar_case("schema", schema);
-    let database = case.source().expect("schema parses");
-    case.translator
-        .translate(&database)
+    let database = support::deployment::db(schema);
+    let database = if schema.contains("ALTER TABLE \"guarded\" OWNER TO alice;") {
+        database.parser_only("Raw forced-owner schema names undeclared alice")
+    } else {
+        database
+    };
+    database
+        .translate(&grammar_translator())
         .expect("a case the grammar admits has to plan")
 }
 
@@ -261,11 +198,17 @@ fn an_undeclared_request_key_falls_outside_the_class() {
     // Precondition 6 is a real boundary, not paperwork: without the declaration the same
     // schema refuses, and refusing is right, since nothing says which key carries the
     // caller. A grammar that admitted it would be measuring the refusal path.
-    let case = undeclared_case();
-    let database = case.source().expect("schema parses");
-    let planned = case
-        .translator
-        .translate(&database)
+    let case = every_case()
+        .into_iter()
+        .next()
+        .expect("the grammar has cases");
+    let database = support::deployment::db(&case.schema);
+    let planned = database
+        .translate(
+            &support::deployment::translator_builder()
+                .with_min_confidence(ConfidenceLevel::B)
+                .build(),
+        )
         .expect("it still plans");
     let answer = planned
         .action_relations()
@@ -294,12 +237,15 @@ fn an_undeclared_request_key_falls_outside_the_class() {
 /// disambiguated without deciding which of the two the operator meant.
 #[test]
 fn a_table_named_as_a_reserved_type_is_refused() {
-    for name in RESERVED_NAMES {
-        let case = reserved_case(name);
-        let database = case.source().expect("schema parses");
-        let refusal = case
-            .translator
-            .translate(&database)
+    for name in ["user", "pg_role"] {
+        let database = support::deployment::db(&format!(
+            "CREATE TABLE \"{name}\" (id TEXT PRIMARY KEY, who TEXT NOT NULL);
+ALTER TABLE \"{name}\" ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON \"{name}\" FOR SELECT USING (who = current_setting('app.who', true));
+"
+        ));
+        let refusal = database
+            .translate(&grammar_translator())
             .expect_err("a table named as a well-known type has to be refused");
         assert!(
             format!("{refusal:?}").contains("ReservedTypeName"),
@@ -672,7 +618,13 @@ fn a_barrier_reaches_the_model() {
         .collect();
     assert!(!barred.is_empty(), "no barrier case to check");
     for case in barred {
-        let without = unbarred_schema(&case.schema);
+        let without = {
+            let schema: &str = &case.schema;
+            schema
+                .split_inclusive(";\n")
+                .filter(|statement| !statement.contains("AS RESTRICTIVE"))
+                .collect::<String>()
+        };
         assert_ne!(
             without, case.schema,
             "{}: no restrictive policy to remove",

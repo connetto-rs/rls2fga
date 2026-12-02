@@ -119,8 +119,8 @@ fn using_of(
     helpers: &[&str],
     policy: &str,
 ) -> rls2fga::classifier::patterns::ClassifiedExpr {
-    installation_translator(helpers)
-        .classify(&db_of(schema))
+    db_of(schema)
+        .classify(&installation_translator(helpers))
         .into_iter()
         .find(|classified| classified.name() == policy)
         .unwrap_or_else(|| panic!("{policy} should classify"))
@@ -145,8 +145,8 @@ fn caps_by_a_literal_kind_or_by_the_row_kind_translate() {
             using.pattern
         );
     }
-    installation_translator(CAP_HELPERS)
-        .translate(&db_of(INSTALLATION_CAPS))
+    db_of(INSTALLATION_CAPS)
+        .translate(&installation_translator(CAP_HELPERS))
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates");
@@ -168,8 +168,8 @@ fn a_cap_lifted_while_the_caller_is_unset_translates() {
             using.pattern
         );
     }
-    let model = installation_translator(CAP_HELPERS)
-        .translate(&db_of(&schema))
+    let model = db_of(&schema)
+        .translate(&installation_translator(CAP_HELPERS))
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -306,8 +306,8 @@ fn caps_by_joined_rows_and_by_columns_beside_literals_translate() {
                 using.pattern
             );
         }
-        installation_translator(JOINED_CAP_HELPERS)
-            .translate(&db_of(&schema))
+        db_of(&schema)
+            .translate(&installation_translator(JOINED_CAP_HELPERS))
             .expect("the schema plans")
             .outputs()
             .expect("the schema translates");
@@ -320,8 +320,8 @@ fn caps_by_joined_rows_and_by_columns_beside_literals_translate() {
 fn a_pair_type_named_like_a_table_takes_a_name_of_its_own() {
     let schema =
         format!("{INSTALLATION_CAPS}CREATE TABLE capped_kinds_reader_pair (id UUID PRIMARY KEY);");
-    let dsl = installation_translator(CAP_HELPERS)
-        .translate(&db_of(&schema))
+    let dsl = db_of(&schema)
+        .translate(&installation_translator(CAP_HELPERS))
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -354,8 +354,8 @@ fn a_pair_type_named_like_a_table_takes_a_name_of_its_own() {
 /// [`INSTALLATION_CAPS`] with `authz.member_organizations` capped by `authz.reader_kinds`,
 /// which returns the installation's permissions meeting `condition`.
 fn reader_kinds(condition: &str) -> String {
-    format!(
-        "{INSTALLATION_CAPS}CREATE FUNCTION authz.reader_kinds()
+    let reader = format!(
+        "CREATE FUNCTION authz.reader_kinds()
 RETURNS TABLE (organization_id UUID, kind authz.resource_kind)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
   SELECT permission.organization_id, permission.kind FROM public.installation_permissions permission
@@ -363,11 +363,16 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
 $$;
 ALTER FUNCTION authz.reader_kinds() OWNER TO authz_owner;
 "
-    )
-    .replace(
-        "(SELECT * FROM authz.capped_kinds('reader'))",
-        "(SELECT * FROM authz.reader_kinds())",
-    )
+    );
+    INSTALLATION_CAPS
+        .replace(
+            "CREATE FUNCTION authz.member_organizations()",
+            &format!("{reader}\nCREATE FUNCTION authz.member_organizations()"),
+        )
+        .replace(
+            "(SELECT * FROM authz.capped_kinds('reader'))",
+            "(SELECT * FROM authz.reader_kinds())",
+        )
 }
 
 /// [`INSTALLATION_CAPS`] with teams read through `authz.caller_grantees`, capped by
@@ -449,8 +454,8 @@ fn a_cap_whose_own_rows_another_cap_keeps_translates() {
             "blocked {blocked}: {:?}",
             using.pattern
         );
-        let model = installation_translator(NESTED_CAP_HELPERS)
-            .translate(&db_of(&schema))
+        let model = db_of(&schema)
+            .translate(&installation_translator(NESTED_CAP_HELPERS))
             .expect("the schema plans")
             .outputs()
             .expect("the schema translates")
@@ -509,8 +514,8 @@ fn a_nested_cap_reading_more_than_its_pair_holds_the_pair_through_each_row() {
     let schema = scoped_nested_caps();
     let using = using_of(&schema, NESTED_CAP_HELPERS, "teams_visible");
     assert_eq!(using.confidence, ConfidenceLevel::A, "{:?}", using.pattern);
-    let model = installation_translator(NESTED_CAP_HELPERS)
-        .translate(&db_of(&schema))
+    let model = db_of(&schema)
+        .translate(&installation_translator(NESTED_CAP_HELPERS))
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -545,8 +550,8 @@ fn a_cap_of_several_columns_whose_rows_another_cap_keeps_translates() {
     let helpers = [CAP_HELPERS, &["authz.reader_kinds"]].concat();
     let using = using_of(&schema, &helpers, "organizations_select");
     assert_eq!(using.confidence, ConfidenceLevel::A, "{:?}", using.pattern);
-    installation_translator(&helpers)
-        .translate(&db_of(&schema))
+    db_of(&schema)
+        .translate(&installation_translator(&helpers))
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates");
@@ -720,7 +725,24 @@ ALTER FUNCTION authz.granted_kinds() OWNER TO authz_owner;
             ],
         ]
         .concat();
-        let using = using_of(&rewritten, &helpers, policy);
+        let database = db_of(&rewritten);
+        let database = if reason.contains("not of one type") {
+            database.parser_only("Cap compares TEXT with authz.resource_kind")
+        } else if reason.contains("which returns pairs through a parent") {
+            database.parser_only("Cap references authz.installation_resources() before its declaration")
+        } else if reason.starts_with("declared helper 'authz.granted_kinds'") {
+            database.parser_only("Cap references authz.granted_kinds() before its declaration")
+        } else {
+            database
+        };
+        let using = database
+            .classify(&installation_translator(&helpers))
+            .into_iter()
+            .find(|classified| classified.name() == policy)
+            .unwrap_or_else(|| panic!("{policy} should classify"))
+            .using_classification()
+            .unwrap_or_else(|| panic!("{policy} USING should classify"))
+            .clone();
         assert_eq!(using.confidence, ConfidenceLevel::D, "{reason}");
         match using.pattern {
             PatternClass::Unknown(UnclassifiedExpr {
@@ -859,8 +881,8 @@ fn policy_clauses_capped_by_helper_pairs_translate() {
             capped,
             &format!("USING (({operands}) IN (SELECT * FROM authz.capped_kinds('writer')));"),
         );
-        let report = installation_translator(POLICY_CAP_HELPERS)
-            .translate(&db_of(&schema))
+        let report = db_of(&schema)
+            .translate(&installation_translator(POLICY_CAP_HELPERS))
             .expect("the schema plans")
             .outputs()
             .expect("the schema translates")
@@ -877,8 +899,8 @@ fn a_policy_cap_on_a_table_without_a_key_names_the_dropped_pair_links() {
         "id UUID,\n  organization_id",
         1,
     );
-    let refused = installation_translator(POLICY_CAP_HELPERS)
-        .translate(&db_of(&schema))
+    let refused = db_of(&schema)
+        .translate(&installation_translator(POLICY_CAP_HELPERS))
         .expect("the schema plans")
         .outputs()
         .expect_err("no row of 'projects' can be named");
@@ -916,8 +938,8 @@ fn policy_caps_with_no_pair_relation_are_refused() {
                 ),
             POLICY_CAP_HELPERS,
             "projects_capped",
-            "the policy pairs 'kind::TEXT' with the rows 'authz.capped_kinds' returns, which is \
-             no literal a pair is named by",
+            "the policy pairs column 'kind' of 'public.projects' with column 'kind' of the rows \
+             'authz.capped_kinds' returns, and the two are not of one type",
         ),
         (
             POLICY_CAPS.replace(
@@ -929,17 +951,6 @@ fn policy_caps_with_no_pair_relation_are_refused() {
             "projects_capped",
             "the policy pairs literals with the rows 'authz.capped_kinds' returns beside no \
              column of 'public.projects'",
-        ),
-        (
-            POLICY_CAPS.replace(
-                star,
-                "(organization_id, 1::authz.resource_kind) \
-                 IN (SELECT * FROM authz.capped_kinds('writer'))",
-            ),
-            POLICY_CAP_HELPERS,
-            "projects_capped",
-            "the policy pairs '1::authz.resource_kind' with the rows 'authz.capped_kinds' \
-             returns, which is no literal a pair is named by",
         ),
         (
             POLICY_CAPS.replace(
@@ -973,6 +984,25 @@ fn policy_caps_with_no_pair_relation_are_refused() {
             "expected {reason}, got {refused:?}"
         );
     }
+    let schema = POLICY_CAPS.replace(
+        star,
+        "(organization_id, 1::authz.resource_kind) IN (SELECT * FROM authz.capped_kinds('writer'))",
+    );
+    let using = db_of(&schema)
+        .parser_only("PostgreSQL casts no integer to an enum")
+        .classify(&installation_translator(POLICY_CAP_HELPERS))
+        .into_iter()
+        .find(|classified| classified.name() == "projects_capped")
+        .and_then(|classified| classified.using_classification().cloned())
+        .expect("projects_capped USING should classify");
+    assert_eq!(using.confidence, ConfidenceLevel::D);
+    let reason = "the policy pairs '1::authz.resource_kind' with the rows \
+                  'authz.capped_kinds' returns, which is no literal a pair is named by";
+    let refused = refusal_reasons(&using.pattern);
+    assert!(
+        refused.iter().any(|refused| refused.contains(reason)),
+        "expected {reason}, got {refused:?}"
+    );
     let schema = POLICY_CAPS.replace(
         star,
         "(organization_id, projects.missing) IN (SELECT * FROM authz.capped_kinds('writer'))",
@@ -1032,8 +1062,8 @@ fn a_cap_excluding_a_set_on_a_pair_column_subtracts_it_from_each_pair() {
             using.pattern
         );
     }
-    let model = installation_translator(BLOCKED_CAP_HELPERS)
-        .translate(&db_of(&schema))
+    let model = db_of(&schema)
+        .translate(&installation_translator(BLOCKED_CAP_HELPERS))
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -1086,8 +1116,8 @@ fn cap_exclusions_the_pairs_cannot_carry_are_refused() {
 
 /// The pairs `capped_kinds('writer')` returns in `schema`, read on its pair type.
 fn writer_pairs(schema: &str, helpers: &[&str]) -> Option<String> {
-    let model = installation_translator(helpers)
-        .translate(&db_of(schema))
+    let model = db_of(schema)
+        .translate(&installation_translator(helpers))
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -1167,8 +1197,8 @@ fn an_arm_kept_while_a_setting_is_unset_translates() {
     let schema = format!("{INSTALLATION_CAPS}{PERSONAL_RESOURCES}");
     let using = using_of(&schema, PERSONAL_HELPERS, "resource_notes_select");
     assert_eq!(using.confidence, ConfidenceLevel::A, "{:?}", using.pattern);
-    let translation = installation_translator(PERSONAL_HELPERS)
-        .translate(&db_of(&schema))
+    let translation = db_of(&schema)
+        .translate(&installation_translator(PERSONAL_HELPERS))
         .expect("the schema plans");
     let model = translation
         .outputs()
@@ -1275,8 +1305,8 @@ pub(crate) const FOUNDED_HELPERS: &[&str] = &["authz.founded_organizations"];
 fn a_pair_membership_kept_while_a_setting_is_unset_gates_its_pairs() {
     let using = using_of(FOUNDED_PAIRS, FOUNDED_HELPERS, "organization_notes_founded");
     assert_eq!(using.confidence, ConfidenceLevel::A, "{:?}", using.pattern);
-    let model = installation_translator(FOUNDED_HELPERS)
-        .translate(&db_of(FOUNDED_PAIRS))
+    let model = db_of(FOUNDED_PAIRS)
+        .translate(&installation_translator(FOUNDED_HELPERS))
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -1296,7 +1326,10 @@ fn a_pair_membership_kept_while_a_setting_is_unset_gates_its_pairs() {
 /// decide the setting, is refused naming why.
 #[test]
 fn a_pair_arm_kept_while_a_setting_reads_bare_is_refused() {
-    let schema = bare_founded_pairs();
+    let schema = FOUNDED_PAIRS.replace(
+        "(SELECT authz.acting_installation_id()) IS NULL",
+        "current_setting('app.installation_id', true)::uuid IS NULL",
+    );
     let using = using_of(&schema, FOUNDED_HELPERS, "organization_notes_founded");
     assert_eq!(using.confidence, ConfidenceLevel::D, "{:?}", using.pattern);
     let reason = "declared helper 'authz.founded_organizations' keeps an arm's rows only where \
@@ -1380,8 +1413,8 @@ fn a_joined_arm_returning_pairs_holds_them_through_its_rows() {
         "team_notes_administered",
     );
     assert_eq!(using.confidence, ConfidenceLevel::A, "{:?}", using.pattern);
-    let model = installation_translator(ADMINISTERED_HELPERS)
-        .translate(&db_of(ADMINISTERED_TEAMS))
+    let model = db_of(ADMINISTERED_TEAMS)
+        .translate(&installation_translator(ADMINISTERED_HELPERS))
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -1465,8 +1498,8 @@ fn an_arm_returning_pairs_outside_a_set_on_other_columns_holds_them_through_its_
             "joined {joined}: {:?}",
             using.pattern
         );
-        let model = installation_translator(BLOCKED_ADMINISTERED_HELPERS)
-            .translate(&db_of(&schema))
+        let model = db_of(&schema)
+            .translate(&installation_translator(BLOCKED_ADMINISTERED_HELPERS))
             .expect("the schema plans")
             .outputs()
             .expect("the schema translates")
@@ -1521,8 +1554,8 @@ fn an_arm_returning_pairs_unblocked_by_a_keyed_row_holds_them_through_its_rows()
     let schema = unblocked_administered_teams(true);
     let using = using_of(&schema, ADMINISTERED_HELPERS, "team_notes_administered");
     assert_eq!(using.confidence, ConfidenceLevel::A, "{:?}", using.pattern);
-    let model = installation_translator(ADMINISTERED_HELPERS)
-        .translate(&db_of(&schema))
+    let model = db_of(&schema)
+        .translate(&installation_translator(ADMINISTERED_HELPERS))
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -1677,8 +1710,8 @@ fn a_walk_over_pairs_keyed_by_two_columns_translates() {
         pair_walk(columnwise),
         pair_walk(live),
     ] {
-        let outputs = pair_walk_translator()
-            .translate(&db_of(&schema))
+        let outputs = db_of(&schema)
+            .translate(&pair_walk_translator())
             .expect("the schema plans")
             .outputs()
             .expect("the schema translates");
@@ -1704,8 +1737,8 @@ fn a_walk_over_pairs_keyed_by_two_columns_translates() {
             assert_eq!(columns.len(), 2, "{columns:?}");
         }
         for policy in ["grantees_select", "resources_select", "team_notes_select"] {
-            let using = pair_walk_translator()
-                .classify(&db_of(&schema))
+            let using = db_of(&schema)
+                .classify(&pair_walk_translator())
                 .into_iter()
                 .find(|classified| classified.name() == policy)
                 .unwrap_or_else(|| panic!("{policy} should classify"))
@@ -1726,11 +1759,44 @@ fn a_walk_over_pairs_keyed_by_two_columns_translates() {
 /// subtracts those pairs from each edge it follows.
 #[test]
 fn a_walk_over_pairs_skipping_excluded_parents_subtracts_them_from_each_edge() {
-    for case in [excluded_parent_case(false), excluded_parent_case(true)] {
-        let database = case.source().expect("schema should parse");
-        let translator = case.translator;
-        let using = translator
-            .classify(&database)
+    for ordered in [false, true] {
+        let seals = "
+         CREATE TABLE team_seals (team_namespace_id UUID NOT NULL, team_id UUID NOT NULL,
+           PRIMARY KEY (team_namespace_id, team_id));
+         GRANT SELECT ON team_seals TO authz_owner;
+         CREATE FUNCTION authz.sealed_teams() RETURNS TABLE (namespace_id UUID, id UUID)
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+           SELECT seal.team_namespace_id, seal.team_id FROM public.team_seals seal
+         $$;
+         ALTER FUNCTION authz.sealed_teams() OWNER TO authz_owner;";
+        let walk = pair_walk(&format!(
+            "{PAIR_WALK_UP}
+    WHERE NOT ((parent.parent_namespace_id, parent.parent_id)
+      IN (SELECT * FROM authz.sealed_teams()))"
+        ));
+        let schema = if ordered {
+            walk.replace(
+                "CREATE FUNCTION authz.caller_grantees()",
+                &format!("{seals}\nCREATE FUNCTION authz.caller_grantees()"),
+            )
+        } else {
+            format!("{walk}{seals}")
+        };
+        let mut helpers = PAIR_WALK_HELPERS.to_vec();
+        helpers.push("authz.sealed_teams");
+        let database = db_of(&schema);
+        let database = if ordered {
+            database
+        } else {
+            database.parser_only("Walk references authz.sealed_teams() before its declaration")
+        };
+        let translator =
+            TranslatorBuilder::new(deployment([typed_caller("app.user_id", DataType::Uuid)]))
+                .with_min_confidence(ConfidenceLevel::B)
+                .with_declared_helpers(helpers)
+                .build();
+        let using = database
+            .classify(&translator)
             .into_iter()
             .find(|classified| classified.name() == "grantees_select")
             .expect("grantees_select should classify")
@@ -1738,8 +1804,8 @@ fn a_walk_over_pairs_skipping_excluded_parents_subtracts_them_from_each_edge() {
             .expect("grantees_select USING should classify")
             .clone();
         assert_eq!(using.confidence, ConfidenceLevel::A, "{:?}", using.pattern);
-        let dsl = translator
-            .translate(&database)
+        let dsl = database
+            .translate(&translator)
             .expect("the schema plans")
             .outputs()
             .expect("the schema translates")
@@ -1759,9 +1825,14 @@ fn a_walk_over_pairs_skipping_excluded_parents_subtracts_them_from_each_edge() {
 #[test]
 fn a_pair_exclusion_over_a_walk_needs_its_returned_columns_non_null() {
     let excluding = |schema: &str| {
-        let schema = excluding_walk(schema);
-        pair_walk_translator()
-            .classify(&db_of(&schema))
+        let schema = format!(
+            "{schema}ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY grants_unreached ON grants AS RESTRICTIVE FOR SELECT
+           USING (NOT ((grantee_namespace_id, grantee_id)
+             IN (SELECT * FROM authz.caller_grantees())));"
+        );
+        db_of(&schema)
+            .classify(&pair_walk_translator())
             .into_iter()
             .find(|classified| classified.name() == "grants_unreached")
             .expect("grants_unreached should classify")
@@ -1789,9 +1860,26 @@ fn a_pair_exclusion_over_a_walk_needs_its_returned_columns_non_null() {
 /// `CHECK` refuses returns no pair and the policy comparing a row with them denies.
 #[test]
 fn a_walk_over_pairs_from_a_seed_returning_nothing_denies() {
-    let schema = empty_seed_walk();
-    let model = pair_walk_translator()
-        .translate(&db_of(&schema))
+    let schema = {
+        let seed = "WHERE grantee.id = (SELECT authz.caller_id()) AND grantee.kind = 'user'
+    UNION
+    SELECT member.team_namespace_id, member.team_id FROM public.team_members member
+    WHERE member.user_id = (SELECT authz.caller_id())
+    UNION";
+        assert!(PAIR_WALK.contains(seed), "the seed to replace is written");
+        PAIR_WALK
+            .replace(
+                "kind TEXT NOT NULL,",
+                "kind TEXT NOT NULL CHECK (kind IN ('user', 'team')),",
+            )
+            .replace(
+                seed,
+                "WHERE grantee.id = (SELECT authz.caller_id()) AND grantee.kind = 'robot'
+    UNION",
+            )
+    };
+    let model = db_of(&schema)
+        .translate(&pair_walk_translator())
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -1863,8 +1951,8 @@ fn pairs_returned_through_another_helper_translate() {
                 .with_declared_helpers(CALLED_PAIR_WALK_HELPERS.iter().copied())
                 .build();
         for policy in ["grantees_select", "resources_select", "team_notes_select"] {
-            let using = translator
-                .classify(&db_of(&schema))
+            let using = db_of(&schema)
+                .classify(&translator)
                 .into_iter()
                 .find(|classified| classified.name() == policy)
                 .unwrap_or_else(|| panic!("{policy} should classify"))
@@ -1878,8 +1966,8 @@ fn pairs_returned_through_another_helper_translate() {
                 using.pattern
             );
         }
-        let outputs = translator
-            .translate(&db_of(&schema))
+        let outputs = db_of(&schema)
+            .translate(&translator)
             .expect("the schema plans")
             .outputs()
             .expect("the schema translates");
@@ -1903,8 +1991,8 @@ fn pairs_returned_through_another_helper_translate() {
 fn pairs_returned_through_an_undeclared_helper_are_refused() {
     let schema = called_pair_walk(PAIR_WALK, false);
     for policy in ["grantees_select", "resources_select"] {
-        let using = pair_walk_translator()
-            .classify(&db_of(&schema))
+        let using = db_of(&schema)
+            .classify(&pair_walk_translator())
             .into_iter()
             .find(|classified| classified.name() == policy)
             .unwrap_or_else(|| panic!("{policy} should classify"))
@@ -1950,8 +2038,8 @@ $$;",
             .with_min_confidence(ConfidenceLevel::B)
             .with_declared_helpers(CALLED_PAIR_WALK_HELPERS.iter().copied())
             .build();
-    let outputs = translator
-        .translate(&db_of(&schema))
+    let outputs = db_of(&schema)
+        .translate(&translator)
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates");
@@ -1973,122 +2061,4 @@ fn refusal_reasons(pattern: &PatternClass) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
-}
-
-fn bare_founded_pairs() -> String {
-    FOUNDED_PAIRS.replace(
-        "(SELECT authz.acting_installation_id()) IS NULL",
-        "current_setting('app.installation_id', true)::uuid IS NULL",
-    )
-}
-
-fn excluding_walk(schema: &str) -> String {
-    format!(
-        "{schema}ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY grants_unreached ON grants AS RESTRICTIVE FOR SELECT
-           USING (NOT ((grantee_namespace_id, grantee_id)
-             IN (SELECT * FROM authz.caller_grantees())));"
-    )
-}
-
-fn empty_seed_walk() -> String {
-    let seed = "WHERE grantee.id = (SELECT authz.caller_id()) AND grantee.kind = 'user'
-    UNION
-    SELECT member.team_namespace_id, member.team_id FROM public.team_members member
-    WHERE member.user_id = (SELECT authz.caller_id())
-    UNION";
-    assert!(PAIR_WALK.contains(seed), "the seed to replace is written");
-    PAIR_WALK
-        .replace(
-            "kind TEXT NOT NULL,",
-            "kind TEXT NOT NULL CHECK (kind IN ('user', 'team')),",
-        )
-        .replace(
-            seed,
-            "WHERE grantee.id = (SELECT authz.caller_id()) AND grantee.kind = 'robot'
-    UNION",
-        )
-}
-
-fn excluded_parent_case(ordered: bool) -> crate::support::catalog::CatalogCase {
-    let seals = "
-         CREATE TABLE team_seals (team_namespace_id UUID NOT NULL, team_id UUID NOT NULL,
-           PRIMARY KEY (team_namespace_id, team_id));
-         GRANT SELECT ON team_seals TO authz_owner;
-         CREATE FUNCTION authz.sealed_teams() RETURNS TABLE (namespace_id UUID, id UUID)
-         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-           SELECT seal.team_namespace_id, seal.team_id FROM public.team_seals seal
-         $$;
-         ALTER FUNCTION authz.sealed_teams() OWNER TO authz_owner;";
-    let walk = pair_walk(&format!(
-        "{PAIR_WALK_UP}
-    WHERE NOT ((parent.parent_namespace_id, parent.parent_id)
-      IN (SELECT * FROM authz.sealed_teams()))"
-    ));
-    let schema = if ordered {
-        walk.replace(
-            "CREATE FUNCTION authz.caller_grantees()",
-            &format!("{seals}\nCREATE FUNCTION authz.caller_grantees()"),
-        )
-    } else {
-        format!("{walk}{seals}")
-    };
-    let mut helpers = PAIR_WALK_HELPERS.to_vec();
-    helpers.push("authz.sealed_teams");
-    crate::support::catalog::CatalogCase {
-        name: "row_cap::excluded_parents".into(),
-        schema: format!("{}{schema}", crate::support::deployment::ROLES),
-        translator: TranslatorBuilder::new(deployment([typed_caller(
-            "app.user_id",
-            DataType::Uuid,
-        )]))
-        .with_min_confidence(ConfidenceLevel::B)
-        .with_declared_helpers(helpers)
-        .build(),
-        session_time_zone: None,
-    }
-}
-
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    use crate::support::catalog::CatalogCase;
-
-    let mut cases: Vec<CatalogCase> = [
-        ("founded", FOUNDED_PAIRS.to_string(), FOUNDED_HELPERS),
-        ("bare_founded", bare_founded_pairs(), FOUNDED_HELPERS),
-        (
-            "administered",
-            ADMINISTERED_TEAMS.to_string(),
-            ADMINISTERED_HELPERS,
-        ),
-    ]
-    .into_iter()
-    .map(|(name, schema, helpers)| CatalogCase {
-        name: format!("row_cap::{name}"),
-        schema: format!("{}{schema}", crate::support::deployment::ROLES),
-        translator: installation_translator(helpers),
-        session_time_zone: None,
-    })
-    .collect();
-    cases.push(excluded_parent_case(true));
-    cases.extend(
-        [
-            ("excluded_walk", excluding_walk(PAIR_WALK)),
-            (
-                "nullable_excluded_walk",
-                excluding_walk(&PAIR_WALK.replace(
-                    "  parent_namespace_id UUID NOT NULL, parent_id UUID NOT NULL,",
-                    "  parent_namespace_id UUID, parent_id UUID NOT NULL,",
-                )),
-            ),
-            ("empty_seed", empty_seed_walk()),
-        ]
-        .into_iter()
-        .map(|(name, schema)| CatalogCase {
-            name: format!("row_cap::{name}"),
-            schema: format!("{}{schema}", crate::support::deployment::ROLES),
-            translator: pair_walk_translator(),
-            session_time_zone: None,
-        }),
-    );
-    cases
 }

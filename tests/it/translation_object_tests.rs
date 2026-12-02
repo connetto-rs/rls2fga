@@ -41,8 +41,8 @@ const RESTRICTIVE_BELOW_THRESHOLD: &str =
 #[test]
 fn an_unhandled_expression_refuses_the_outputs() {
     let db = db_of(REFUSED);
-    let error = translator(ConfidenceLevel::D)
-        .translate(&db)
+    let error = db
+        .translate(&translator(ConfidenceLevel::D))
         .expect("translation should plan")
         .outputs()
         .expect_err("an unclassified expression must refuse");
@@ -59,8 +59,8 @@ fn an_unhandled_expression_refuses_the_outputs() {
 #[test]
 fn accepting_the_gaps_yields_the_same_outputs() {
     let db = db_of(REFUSED);
-    let accepted = translator(ConfidenceLevel::D)
-        .translate(&db)
+    let accepted = db
+        .translate(&translator(ConfidenceLevel::D))
         .expect("translation should plan")
         .outputs_accepting_gaps();
 
@@ -71,8 +71,8 @@ fn accepting_the_gaps_yields_the_same_outputs() {
     );
 
     // Accepted outputs retain the non-diverging notes too.
-    let refused = translator(ConfidenceLevel::D)
-        .translate(&db)
+    let refused = db
+        .translate(&translator(ConfidenceLevel::D))
         .expect("translation should plan")
         .outputs()
         .expect_err("still refused");
@@ -95,8 +95,8 @@ fn accepting_the_gaps_yields_the_same_outputs() {
 #[test]
 fn a_translation_with_nothing_unhandled_answers() {
     let db = db_of(CLEAN);
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs()
         .expect("nothing went unhandled");
@@ -107,8 +107,8 @@ fn a_translation_with_nothing_unhandled_answers() {
 #[test]
 fn a_clause_the_callers_threshold_dropped_refuses() {
     let db = db_of(REFUSED);
-    let translation = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let translation = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan");
     let error = translation
         .clone()
@@ -134,8 +134,8 @@ fn a_clause_the_callers_threshold_dropped_refuses() {
 #[test]
 fn a_restrictive_clause_the_callers_threshold_dropped_refuses() {
     let db = db_of(RESTRICTIVE_BELOW_THRESHOLD);
-    let translation = translator(ConfidenceLevel::A)
-        .translate(&db)
+    let translation = db
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan");
     let error = translation
         .clone()
@@ -192,9 +192,29 @@ fn membership_translation(
     extra_policy: &str,
     min_confidence: ConfidenceLevel,
 ) -> Translation {
+    fn membership_schema(read_rule: &str, check: &str, extra_policy: &str) -> String {
+        format!(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY);
+         CREATE TABLE docs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), bits INT);
+         CREATE TABLE members (
+             project_id TEXT NOT NULL REFERENCES projects(id),
+             member_id TEXT NOT NULL,
+             enabled BOOLEAN NOT NULL,
+             seat TEXT,
+             PRIMARY KEY (project_id, member_id));
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE members ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY own_rows ON members FOR SELECT USING ({read_rule});
+         CREATE POLICY docs_read ON docs FOR SELECT USING (
+             EXISTS (SELECT 1 FROM members m
+                     WHERE m.project_id = docs.project_id
+                       AND m.member_id = current_setting('app.user_id', true) {check}));
+         {extra_policy}"
+        )
+    }
+
     let db = db_of(&membership_schema(read_rule, check, extra_policy));
-    membership_translator(min_confidence)
-        .translate(&db)
+    db.translate(&membership_translator(min_confidence))
         .expect("membership schema should plan")
 }
 
@@ -271,9 +291,14 @@ fn unguarded_membership_passes_the_checked_entry_point() {
 
 #[test]
 fn an_attribute_left_to_runtime_enforcement_refuses() {
-    let db = db_of(ATTRIBUTE_GUARD);
-    let translation = translator(ConfidenceLevel::C)
-        .translate(&db)
+    let db = db_of(
+        "CREATE TABLE docs(id INT PRIMARY KEY, owner_id TEXT, status TEXT);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY docs_read ON docs FOR SELECT
+             USING (owner_id = current_setting('app.user_id', true) AND status LIKE 'pub%');",
+    );
+    let translation = db
+        .translate(&translator(ConfidenceLevel::C))
         .expect("schema should plan");
     let error = translation
         .clone()
@@ -294,7 +319,7 @@ fn refusal_reports_all_diverging_notes_without_operator_requirements() {
     let translation = membership_translation(
         MEMBERSHIP_RULES[1],
         "",
-        UNSUPPORTED_POLICY,
+        "CREATE POLICY unsupported ON docs FOR SELECT USING ((bits & 2) = 2);",
         ConfidenceLevel::D,
     );
     let expected: Vec<_> = translation
@@ -327,9 +352,16 @@ fn refusal_reports_all_diverging_notes_without_operator_requirements() {
 
 #[test]
 fn operator_requirements_alone_do_not_refuse() {
-    let db = db_of(FORCED_OWNER);
-    let translation = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        "CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE docs FORCE ROW LEVEL SECURITY;
+         CREATE POLICY docs_all ON docs FOR ALL \
+         USING (owner_id = current_setting('app.user_id', true)) \
+         WITH CHECK (owner_id = current_setting('app.user_id', true));",
+    );
+    let translation = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("schema should plan");
     assert!(translation.notes().iter().any(|note| matches!(
         note,
@@ -356,8 +388,8 @@ fn operator_requirements_alone_do_not_refuse() {
 #[test]
 fn every_output_renders_from_one_plan() {
     let db = db_of(CLEAN);
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs()
         .expect("nothing went unhandled");
@@ -377,8 +409,8 @@ fn every_output_renders_from_one_plan() {
 /// consumer fingerprints to notice that a table's translation changed.
 fn serialized_share(schema: &str) -> String {
     let db = db_of(schema);
-    let outputs = translator(ConfidenceLevel::D)
-        .translate(&db)
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::D))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let translation = outputs.translation();
@@ -477,11 +509,6 @@ fn relation_name_deserialization_rejects_invalid_strings() {
     );
 }
 
-/// One table guarded by the clock, so its read earns a condition.
-const TEMPORAL: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);\n\
-                       ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-                       CREATE POLICY docs_sel ON docs FOR SELECT USING (expires_at > now());\n";
-
 /// `count` tables, each guarded by a temporal clause with its own offset, so every
 /// guard is a distinct condition.
 fn schema_with_temporal_guards(count: usize) -> String {
@@ -505,8 +532,8 @@ fn schema_with_temporal_guards(count: usize) -> String {
 #[test]
 fn twenty_six_conditions_refuse_the_translation() {
     let db = db_of(&schema_with_temporal_guards(26));
-    let error = temporal_translator()
-        .translate(&db)
+    let error = db
+        .translate(&temporal_translator())
         .expect_err("26 distinct conditions cross the bound");
     let PlanningError::ModelBoundExceeded {
         bound,
@@ -535,8 +562,8 @@ fn twenty_six_conditions_refuse_the_translation() {
 #[test]
 fn twenty_five_conditions_still_translate() {
     let db = db_of(&schema_with_temporal_guards(25));
-    let outputs = temporal_translator()
-        .translate(&db)
+    let outputs = db
+        .translate(&temporal_translator())
         .expect("25 conditions sit exactly on the bound")
         .outputs_accepting_gaps();
     assert_eq!(
@@ -555,9 +582,13 @@ fn twenty_five_conditions_still_translate() {
 /// write would refuse.
 #[test]
 fn a_request_time_parameter_over_fifty_characters_refuses_the_translation() {
-    let db = db_of(TEMPORAL);
-    let error = overlong_parameter_translator()
-        .translate(&db)
+    let db = db_of(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);\n\
+                       ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+                       CREATE POLICY docs_sel ON docs FOR SELECT USING (expires_at > now());\n",
+    );
+    let error = db
+        .translate(&overlong_parameter_translator())
         .expect_err("the parameter name crosses its bound");
     let PlanningError::ModelBoundExceeded {
         bound,
@@ -584,10 +615,12 @@ fn a_configured_type_name_past_two_hundred_fifty_four_refuses_the_translation() 
         WellKnownTypes::new("u".repeat(255), "team", "pg_role", "request_gate", "nobody")
             .expect("the name is otherwise valid");
     let db = db_of(CLEAN);
-    let error = TranslatorBuilder::new(deployment::caller_deployment())
-        .with_well_known_types(well_known)
-        .build()
-        .translate(&db)
+    let error = db
+        .translate(
+            &TranslatorBuilder::new(deployment::caller_deployment())
+                .with_well_known_types(well_known)
+                .build(),
+        )
         .expect_err("the type name crosses its bound");
     let PlanningError::ModelBoundExceeded {
         bound,
@@ -604,39 +637,6 @@ fn a_configured_type_name_past_two_hundred_fifty_four_refuses_the_translation() 
     assert_eq!(item, "u".repeat(255));
 }
 
-const ATTRIBUTE_GUARD: &str = "CREATE TABLE docs(id INT PRIMARY KEY, owner_id TEXT, status TEXT);
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY docs_read ON docs FOR SELECT
-             USING (owner_id = current_setting('app.user_id', true) AND status LIKE 'pub%');";
-
-const FORCED_OWNER: &str = "CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         ALTER TABLE docs FORCE ROW LEVEL SECURITY;
-         CREATE POLICY docs_all ON docs FOR ALL \
-         USING (owner_id = current_setting('app.user_id', true)) \
-         WITH CHECK (owner_id = current_setting('app.user_id', true));";
-
-fn membership_schema(read_rule: &str, check: &str, extra_policy: &str) -> String {
-    format!(
-        "CREATE TABLE projects (id TEXT PRIMARY KEY);
-         CREATE TABLE docs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), bits INT);
-         CREATE TABLE members (
-             project_id TEXT NOT NULL REFERENCES projects(id),
-             member_id TEXT NOT NULL,
-             enabled BOOLEAN NOT NULL,
-             seat TEXT,
-             PRIMARY KEY (project_id, member_id));
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         ALTER TABLE members ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY own_rows ON members FOR SELECT USING ({read_rule});
-         CREATE POLICY docs_read ON docs FOR SELECT USING (
-             EXISTS (SELECT 1 FROM members m
-                     WHERE m.project_id = docs.project_id
-                       AND m.member_id = current_setting('app.user_id', true) {check}));
-         {extra_policy}"
-    )
-}
-
 fn membership_translator(min_confidence: ConfidenceLevel) -> rls2fga::translator::Translator {
     TranslatorBuilder::new(deployment::deployment([deployment::caller("app.user_id")]))
         .with_min_confidence(min_confidence)
@@ -648,8 +648,6 @@ const MEMBERSHIP_RULES: [&str; 3] = [
     "member_id = current_setting('app.user_id', true) AND enabled",
     "true",
 ];
-const UNSUPPORTED_POLICY: &str =
-    "CREATE POLICY unsupported ON docs FOR SELECT USING ((bits & 2) = 2);";
 
 fn temporal_translator() -> rls2fga::translator::Translator {
     TranslatorBuilder::new(deployment::caller_deployment()).build()
@@ -662,91 +660,6 @@ fn overlong_parameter_translator() -> rls2fga::translator::Translator {
         .build()
 }
 
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    let mut cases = Vec::new();
-    let mut add = |name: &str, sql: String, translator| {
-        cases.push(crate::support::catalog::CatalogCase {
-            name: format!("translation_object/{name}"),
-            schema: format!("{}{sql}", deployment::ROLES),
-            translator,
-            session_time_zone: None,
-        });
-    };
-    for (name, sql, level) in [
-        ("clean_b", CLEAN, ConfidenceLevel::B),
-        ("refused_d", REFUSED, ConfidenceLevel::D),
-        ("refused_b", REFUSED, ConfidenceLevel::B),
-        (
-            "restrictive_a",
-            RESTRICTIVE_BELOW_THRESHOLD,
-            ConfidenceLevel::A,
-        ),
-        ("attribute_c", ATTRIBUTE_GUARD, ConfidenceLevel::C),
-        ("forced_owner_b", FORCED_OWNER, ConfidenceLevel::B),
-    ] {
-        add(name, sql.to_owned(), translator(level));
-    }
-    for (index, rule) in MEMBERSHIP_RULES.into_iter().enumerate() {
-        add(
-            &format!("membership_{index}"),
-            membership_schema(rule, "", ""),
-            membership_translator(ConfidenceLevel::B),
-        );
-    }
-    for (index, (rule, check)) in [
-        (
-            "enabled AND member_id = current_setting('app.user_id', true)",
-            "AND m.enabled",
-        ),
-        (
-            "seat = 'owner' AND seat IS NOT NULL",
-            "AND m.seat IS NOT NULL AND m.seat = 'owner'",
-        ),
-        ("enabled OR seat = 'guest'", "AND m.enabled"),
-        ("seat = 'owner'", "AND m.seat = 'guest'"),
-        ("seat IS NOT NULL", "AND m.enabled"),
-        ("project_id = current_setting('app.user_id', true)", ""),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        add(
-            &format!("membership_guard_{index}"),
-            membership_schema(rule, check, ""),
-            membership_translator(ConfidenceLevel::B),
-        );
-    }
-    add(
-        "membership_divergences",
-        membership_schema(MEMBERSHIP_RULES[1], "", UNSUPPORTED_POLICY),
-        membership_translator(ConfidenceLevel::D),
-    );
-    for count in [25, 26] {
-        add(
-            &format!("conditions_{count}"),
-            schema_with_temporal_guards(count),
-            temporal_translator(),
-        );
-    }
-    add(
-        "overlong_parameter",
-        TEMPORAL.to_owned(),
-        overlong_parameter_translator(),
-    );
-    add(
-        "overlong_type",
-        CLEAN.to_owned(),
-        TranslatorBuilder::new(deployment::caller_deployment())
-            .with_well_known_types(
-                WellKnownTypes::new("u".repeat(255), "team", "pg_role", "request_gate", "nobody")
-                    .expect("valid type name"),
-            )
-            .build(),
-    );
-    cases
-}
-
 const INVALID_CLEAN: &str = "CREATE TABLE users(id UUID PRIMARY KEY);\n\
                      CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID NOT NULL REFERENCES users(id));\n\
                      ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
@@ -757,9 +670,9 @@ const INVALID_CLEAN: &str = "CREATE TABLE users(id UUID PRIMARY KEY);\n\
 #[test]
 fn invalid_policy_schemas_are_rejected() {
     assert!(matches!(
-        rls2fga::parser::sql_parser::parse_schema(&format!("{}{INVALID_CLEAN}", deployment::ROLES)),
-        Err(rls2fga::parser::sql_parser::SchemaError::Schema(
+        crate::support::catalog::rejected(&format!("{}{INVALID_CLEAN}", deployment::ROLES)),
+        rls2fga::parser::sql_parser::SchemaError::Schema(
             sql_traits::errors::Error::UnresolvedOperator { .. }
-        ))
+        )
     ));
 }

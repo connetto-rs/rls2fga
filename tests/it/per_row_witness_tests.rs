@@ -4,47 +4,11 @@
 
 use rls2fga::types::{ConfidenceLevel, TranslationNote};
 
-use crate::support::catalog::CatalogCase;
+use crate::support::catalog::Schema;
 use crate::support::footgun::{relation_definition, relation_definitions, translator};
 
-fn witness_case(name: &str, schema: &str) -> CatalogCase {
-    CatalogCase {
-        name: format!("per_row_witness/{name}"),
-        schema: format!("{}{schema}", crate::support::deployment::ROLES),
-        translator: translator(ConfidenceLevel::B),
-        session_time_zone: None,
-    }
-}
-
-fn two_deadlines_case() -> CatalogCase {
-    witness_case("two_deadlines", TWO_DEADLINES)
-}
-
-fn witness_translation(case: &CatalogCase) -> rls2fga::translator::Translation {
-    let database = case.source().expect("schema parses");
-    case.translator
-        .translate(&database)
-        .expect("translation plans")
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    vec![
-        two_deadlines_case(),
-        unique_membership_case(),
-        unique_parent_case(),
-        parent_witness_case(),
-        distinct_policies_case(),
-        holder_case(),
-        keyless_past_case(),
-        keyless_multiple_case(),
-        holder_limit_case(),
-    ]
-}
-
-/// The review's finding 5 schema: a surrogate key, so several rows can back one
-/// `(doc, user)`, and two future deadlines whose per-column maxima mix rows.
-const TWO_DEADLINES: &str = "
+fn two_deadlines_case() -> Schema {
+    crate::support::deployment::db("
 CREATE TABLE docs(id TEXT PRIMARY KEY);
 CREATE TABLE members(id INT PRIMARY KEY, doc_id TEXT NOT NULL REFERENCES docs(id),
   user_id TEXT NOT NULL, trial_ends TIMESTAMPTZ NOT NULL, support_ends TIMESTAMPTZ NOT NULL);
@@ -52,9 +16,16 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
   SELECT 1 FROM members m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)
     AND m.trial_ends > now() AND m.support_ends > now()));
-";
+")
+}
 
-fn model_and_tuples(case: &CatalogCase) -> (String, String) {
+fn witness_translation(schema: &Schema) -> rls2fga::translator::Translation {
+    schema
+        .translate(&translator(ConfidenceLevel::B))
+        .expect("translation plans")
+}
+
+fn model_and_tuples(case: &Schema) -> (String, String) {
     let outputs = witness_translation(case).outputs_accepting_gaps();
     let tuples = outputs
         .tuple_queries()
@@ -114,8 +85,10 @@ fn the_witness_tuple_carries_its_own_rows_values() {
     );
 }
 
-fn unique_membership_case() -> CatalogCase {
-    let sql = "
+#[test]
+fn a_uniquely_keyed_membership_keeps_the_direct_form() {
+    let (dsl, tuples) = model_and_tuples(&{
+        let sql = "
 CREATE TABLE docs(id TEXT PRIMARY KEY);
 CREATE TABLE members(id INT PRIMARY KEY, doc_id TEXT NOT NULL REFERENCES docs(id),
   user_id TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, UNIQUE (doc_id, user_id));
@@ -124,12 +97,8 @@ CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
   SELECT 1 FROM members m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)
     AND m.expires_at > now()));
 ";
-    witness_case("unique_membership", sql)
-}
-
-#[test]
-fn a_uniquely_keyed_membership_keeps_the_direct_form() {
-    let (dsl, tuples) = model_and_tuples(&unique_membership_case());
+        crate::support::deployment::db(sql)
+    });
     assert!(
         !dsl.contains("members_share"),
         "a uniquely keyed row needs no witness object:\n{dsl}"
@@ -140,8 +109,10 @@ fn a_uniquely_keyed_membership_keeps_the_direct_form() {
     );
 }
 
-fn unique_parent_case() -> CatalogCase {
-    let sql = "
+#[test]
+fn a_uniquely_keyed_membership_conditions_the_parents_member() {
+    let (dsl, _) = model_and_tuples(&{
+        let sql = "
 CREATE TABLE projects(id TEXT PRIMARY KEY);
 CREATE TABLE tasks(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id));
 CREATE TABLE project_members(project_id TEXT NOT NULL REFERENCES projects(id),
@@ -151,12 +122,8 @@ CREATE POLICY p ON tasks FOR SELECT USING (EXISTS (
   SELECT 1 FROM project_members m WHERE m.project_id = tasks.project_id
     AND m.user_id = current_setting('app.user_id', true) AND m.expires_at > now()));
 ";
-    witness_case("unique_parent", sql)
-}
-
-#[test]
-fn a_uniquely_keyed_membership_conditions_the_parents_member() {
-    let (dsl, _) = model_and_tuples(&unique_parent_case());
+        crate::support::deployment::db(sql)
+    });
     assert!(
         !dsl.contains("project_members_share"),
         "a uniquely keyed row needs no witness object:\n{dsl}"
@@ -173,8 +140,10 @@ fn a_uniquely_keyed_membership_conditions_the_parents_member() {
     );
 }
 
-fn parent_witness_case() -> CatalogCase {
-    let sql = "
+#[test]
+fn a_non_self_parent_keeps_its_indirection_through_the_witnesses() {
+    let (dsl, tuples) = model_and_tuples(&{
+        let sql = "
 CREATE TABLE projects(id TEXT PRIMARY KEY);
 CREATE TABLE tasks(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id));
 CREATE TABLE project_members(id INT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
@@ -184,12 +153,8 @@ CREATE POLICY p ON tasks FOR SELECT USING (EXISTS (
   SELECT 1 FROM project_members m WHERE m.project_id = tasks.project_id
     AND m.user_id = current_setting('app.user_id', true) AND m.trial_ends > now() AND m.support_ends > now()));
 ";
-    witness_case("parent_witness", sql)
-}
-
-#[test]
-fn a_non_self_parent_keeps_its_indirection_through_the_witnesses() {
-    let (dsl, tuples) = model_and_tuples(&parent_witness_case());
+        crate::support::deployment::db(sql)
+    });
     assert!(
         !tuples.contains("GROUP BY") && !tuples.contains("MAX("),
         "per-column aggregates mix rows on the parent route too:\n{tuples}"
@@ -225,8 +190,10 @@ fn a_non_self_parent_keeps_its_indirection_through_the_witnesses() {
     );
 }
 
-fn distinct_policies_case() -> CatalogCase {
-    let sql = "
+#[test]
+fn two_policies_over_one_join_table_keep_distinct_witness_relations() {
+    let (dsl, _) = model_and_tuples(&{
+        let sql = "
 CREATE TABLE docs(id TEXT PRIMARY KEY);
 CREATE TABLE notes(id TEXT PRIMARY KEY);
 CREATE TABLE members(id INT PRIMARY KEY, doc_id TEXT NOT NULL REFERENCES docs(id),
@@ -242,12 +209,8 @@ CREATE POLICY q ON docs FOR DELETE USING (EXISTS (
   SELECT 1 FROM members m WHERE m.doc_id = docs.id AND m.user_id = current_setting('app.user_id', true)
     AND m.trial_ends > now()));
 ";
-    witness_case("distinct_policies", sql)
-}
-
-#[test]
-fn two_policies_over_one_join_table_keep_distinct_witness_relations() {
-    let (dsl, _) = model_and_tuples(&distinct_policies_case());
+        crate::support::deployment::db(sql)
+    });
     let witnesses: Vec<(String, String)> = relation_definitions(&dsl, "members_share")
         .into_iter()
         .filter(|(_, body)| body.contains("user with "))
@@ -263,8 +226,10 @@ fn two_policies_over_one_join_table_keep_distinct_witness_relations() {
     );
 }
 
-fn holder_case() -> CatalogCase {
-    let sql = "
+#[test]
+fn an_uncorrelated_holder_reaches_per_row_witnesses() {
+    let (dsl, tuples) = model_and_tuples(&{
+        let sql = "
 CREATE TABLE memos(id TEXT PRIMARY KEY);
 CREATE TABLE reviewers(id INT PRIMARY KEY, user_id TEXT NOT NULL,
   vetted_until TIMESTAMPTZ NOT NULL, cleared_until TIMESTAMPTZ NOT NULL);
@@ -273,12 +238,8 @@ CREATE POLICY p ON memos FOR SELECT USING (EXISTS (
   SELECT 1 FROM reviewers r WHERE r.user_id = current_setting('app.user_id', true)
     AND r.vetted_until > now() AND r.cleared_until > now()));
 ";
-    witness_case("holder", sql)
-}
-
-#[test]
-fn an_uncorrelated_holder_reaches_per_row_witnesses() {
-    let (dsl, tuples) = model_and_tuples(&holder_case());
+        crate::support::deployment::db(sql)
+    });
     assert!(
         !tuples.contains("GROUP BY") && !tuples.contains("MAX("),
         "per-column aggregates mix rows on the holder route too:\n{tuples}"
@@ -298,20 +259,18 @@ fn an_uncorrelated_holder_reaches_per_row_witnesses() {
     );
 }
 
-fn keyless_past_case() -> CatalogCase {
-    let sql = "
+#[test]
+fn an_identity_less_single_past_comparison_carries_the_earliest_value() {
+    let (_, tuples) = model_and_tuples(&{
+        let sql = "
 CREATE TABLE memos(id TEXT PRIMARY KEY);
 CREATE TABLE reviewers(user_id TEXT NOT NULL, vetted_since TIMESTAMPTZ NOT NULL);
 ALTER TABLE memos ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON memos FOR SELECT USING (EXISTS (
   SELECT 1 FROM reviewers r WHERE r.user_id = current_setting('app.user_id', true) AND r.vetted_since <= now()));
 ";
-    witness_case("keyless_past", sql)
-}
-
-#[test]
-fn an_identity_less_single_past_comparison_carries_the_earliest_value() {
-    let (_, tuples) = model_and_tuples(&keyless_past_case());
+        crate::support::deployment::db(sql)
+    });
     assert!(
         tuples.contains("MIN(\"vetted_since\")"),
         "the earliest since-date witnesses whether any row has begun:\n{tuples}"
@@ -322,8 +281,10 @@ fn an_identity_less_single_past_comparison_carries_the_earliest_value() {
     );
 }
 
-fn keyless_multiple_case() -> CatalogCase {
-    let sql = "
+#[test]
+fn an_identity_less_multi_comparison_gate_falls_closed() {
+    let translation = witness_translation(&{
+        let sql = "
 CREATE TABLE memos(id TEXT PRIMARY KEY);
 CREATE TABLE reviewers(user_id TEXT NOT NULL,
   vetted_until TIMESTAMPTZ NOT NULL, cleared_until TIMESTAMPTZ NOT NULL);
@@ -332,12 +293,8 @@ CREATE POLICY p ON memos FOR SELECT USING (EXISTS (
   SELECT 1 FROM reviewers r WHERE r.user_id = current_setting('app.user_id', true)
     AND r.vetted_until > now() AND r.cleared_until > now()));
 ";
-    witness_case("keyless_multiple", sql)
-}
-
-#[test]
-fn an_identity_less_multi_comparison_gate_falls_closed() {
-    let translation = witness_translation(&keyless_multiple_case());
+        crate::support::deployment::db(sql)
+    });
     let refused = translation.notes().iter().any(|note| {
         note.to_string()
             .contains("cannot be compressed into one fact without mixing rows")
@@ -373,8 +330,10 @@ fn a_witness_membership_announces_the_request_clock() {
     );
 }
 
-fn holder_limit_case() -> CatalogCase {
-    let sql = "
+#[test]
+fn a_holder_witness_applies_the_subject_size_limit_to_its_share() {
+    let (_, tuples) = model_and_tuples(&{
+        let sql = "
 CREATE TABLE memos(id TEXT PRIMARY KEY);
 CREATE TABLE reviewers(id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
   vetted_until TIMESTAMPTZ NOT NULL, cleared_until TIMESTAMPTZ NOT NULL);
@@ -383,12 +342,8 @@ CREATE POLICY p ON memos FOR SELECT USING (EXISTS (
   SELECT 1 FROM reviewers r WHERE r.user_id = current_setting('app.user_id', true)
     AND r.vetted_until > now() AND r.cleared_until > now()));
 ";
-    witness_case("holder_limit", sql)
-}
-
-#[test]
-fn a_holder_witness_applies_the_subject_size_limit_to_its_share() {
-    let (_, tuples) = model_and_tuples(&holder_limit_case());
+        crate::support::deployment::db(sql)
+    });
     let holder_link = tuples
         .split_inclusive(';')
         .find(|query| {

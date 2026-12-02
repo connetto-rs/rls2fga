@@ -6,16 +6,16 @@
 use rls2fga::classifier::patterns::{PatternClass, UnclassifiedExpr};
 use rls2fga::generator::tuple_generator::{format_tuples, TupleQuery};
 use rls2fga::generator::well_known::{NOBODY_TYPE, USER_TYPE};
-use rls2fga::parser::sql_parser::ParserDB;
 use rls2fga::translator::{Translation, Translator};
 use rls2fga::types::ConfidenceLevel;
 use rls2fga::types::RelationName;
 use rls2fga::types::TranslationNote;
 use rls2fga::types::{ActionAnswer, ActionStatement};
 
+use super::catalog::Schema;
 use super::deployment;
 
-pub(crate) fn db_of(sql: &str) -> ParserDB {
+pub(crate) fn db_of(sql: &str) -> Schema {
     deployment::db(sql)
 }
 
@@ -180,8 +180,8 @@ pub(crate) fn can_delete_walk(dsl: &str) -> (String, String) {
 
 /// The `docs#can_select` definition translating `sql` at confidence A produces.
 pub(crate) fn docs_read_definition(sql: &str) -> Option<String> {
-    let dsl = translator(ConfidenceLevel::A)
-        .translate(&db_of(sql))
+    let dsl = db_of(sql)
+        .translate(&translator(ConfidenceLevel::A))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -534,12 +534,15 @@ pub(crate) fn membership_translation(clause: &str) -> (String, String) {
 /// Collected rather than asserted so one test reports every spelling of a clause instead
 /// of stopping at the first, which is how a guard wired into one extractor and not the
 /// other stays hidden.
-pub(crate) fn shaped_membership_subquery_complaints(clause: &str, shaping: &str) -> Vec<String> {
-    let db = db_of(&membership_schema(clause));
+pub(crate) fn shaped_membership_subquery_complaints(
+    database: &Schema,
+    clause: &str,
+    shaping: &str,
+) -> Vec<String> {
     let translator = translator(ConfidenceLevel::B);
     let mut complaints = Vec::new();
 
-    let classified = translator.classify(&db);
+    let classified = database.classify(&translator);
     let [policy] = classified.as_slice() else {
         panic!("expected one classified policy for `{clause}`");
     };
@@ -561,8 +564,8 @@ pub(crate) fn shaped_membership_subquery_complaints(clause: &str, shaping: &str)
         }
     }
 
-    let outputs = translator
-        .translate(&db)
+    let outputs = database
+        .translate(&translator)
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let dsl = outputs.model();
@@ -606,22 +609,11 @@ pub(crate) fn shaped_membership_subquery_complaints(clause: &str, shaping: &str)
 
 /// Model and tuples for `sql` at the default threshold.
 pub(crate) fn translation(sql: &str) -> (String, String) {
-    let db = db_of(sql);
-    let translator = translator(ConfidenceLevel::B);
-    (
-        translator
-            .translate(&db)
-            .expect("translation should plan")
-            .outputs_accepting_gaps()
-            .model(),
-        format_tuples(
-            translator
-                .translate(&db)
-                .expect("translation should plan")
-                .outputs_accepting_gaps()
-                .tuple_queries(),
-        ),
-    )
+    let outputs = db_of(sql)
+        .translate(&translator(ConfidenceLevel::B))
+        .expect("translation should plan")
+        .outputs_accepting_gaps();
+    (outputs.model(), format_tuples(outputs.tuple_queries()))
 }
 
 /// Whether the generator declares this type for structure rather than for a table's rows.

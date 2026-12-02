@@ -22,6 +22,22 @@ fn multi_policy_table_combines_patterns_for_select() {
 
 #[test]
 fn restrictive_policy_is_anded_with_permissive() {
+    const RESTRICTIVE_POLICY: &str = r"
+CREATE TABLE users (id UUID PRIMARY KEY);
+CREATE TABLE docs (
+  id UUID PRIMARY KEY,
+  owner_id UUID REFERENCES users(id),
+  is_public BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE FUNCTION auth_current_user_id() RETURNS UUID
+  LANGUAGE sql STABLE
+  AS 'SELECT current_setting(''app.current_user_id'')::uuid';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_owner ON docs AS PERMISSIVE FOR SELECT TO PUBLIC
+  USING (owner_id = auth_current_user_id());
+CREATE POLICY p_public ON docs AS RESTRICTIVE FOR SELECT TO PUBLIC
+  USING (is_public = TRUE);
+";
     let sql = RESTRICTIVE_POLICY;
     let model = translate(sql, Some(support::ACCESSOR_REGISTRY));
 
@@ -39,6 +55,33 @@ fn restrictive_policy_is_anded_with_permissive() {
 
 #[test]
 fn update_using_and_with_check_are_split() {
+    const UPDATE_CLAUSES: &str = r"
+CREATE TABLE users (id UUID PRIMARY KEY);
+CREATE TABLE teams (id UUID PRIMARY KEY);
+CREATE TABLE team_members (
+  team_id UUID NOT NULL REFERENCES teams(id),
+  user_id UUID NOT NULL REFERENCES users(id)
+);
+CREATE TABLE docs (
+  id UUID PRIMARY KEY,
+  owner_id UUID NOT NULL
+);
+CREATE TABLE owner_grants (
+  grantee_owner_id UUID NOT NULL,
+  granted_owner_id UUID NOT NULL,
+  role_id INTEGER NOT NULL
+);
+CREATE FUNCTION auth_current_user_id() RETURNS UUID
+  LANGUAGE sql STABLE
+  AS 'SELECT current_setting(''app.current_user_id'')::uuid';
+CREATE FUNCTION get_owner_role(user_uuid UUID, target_owner_id UUID) RETURNS INTEGER
+  LANGUAGE sql STABLE
+  AS 'SELECT 0';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_update ON docs FOR UPDATE TO PUBLIC
+  USING (get_owner_role(auth_current_user_id(), owner_id) >= 2)
+  WITH CHECK (get_owner_role(auth_current_user_id(), owner_id) >= 3);
+";
     let sql = UPDATE_CLAUSES;
     let reg_json = support::read_fixture_registry_json("earth_metabolome");
 
@@ -65,6 +108,19 @@ fn update_using_and_with_check_are_split() {
 
 #[test]
 fn for_all_expands_to_crud_actions() {
+    const ALL_ACTIONS: &str = r"
+CREATE TABLE users (id UUID PRIMARY KEY);
+CREATE TABLE docs (
+  id UUID PRIMARY KEY,
+  owner_id UUID REFERENCES users(id)
+);
+CREATE FUNCTION auth_current_user_id() RETURNS UUID
+  LANGUAGE sql STABLE
+  AS 'SELECT current_setting(''app.current_user_id'')::uuid';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_all ON docs FOR ALL TO PUBLIC
+  USING (owner_id = auth_current_user_id());
+";
     let sql = ALL_ACTIONS;
     let model = translate(sql, Some(support::ACCESSOR_REGISTRY));
 
@@ -84,6 +140,12 @@ fn for_all_expands_to_crud_actions() {
 
 #[test]
 fn constant_true_false_policies_are_not_unknown() {
+    const CONSTANT_POLICIES: &str = r"
+CREATE TABLE docs (id UUID PRIMARY KEY);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_true ON docs FOR SELECT TO PUBLIC USING (TRUE);
+CREATE POLICY p_false ON docs AS RESTRICTIVE FOR SELECT TO PUBLIC USING (FALSE);
+";
     let sql = CONSTANT_POLICIES;
 
     let model = translate(sql, None);
@@ -104,6 +166,18 @@ fn constant_true_false_policies_are_not_unknown() {
 /// translates as the owner rule with the folded `true` granting everyone.
 #[test]
 fn a_true_constant_comparison_translates_as_the_rule_it_guards() {
+    const GUARDED_OWNER_RULE: &str = r"
+CREATE TABLE docs (id UUID PRIMARY KEY, owner TEXT NOT NULL);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_owner ON docs FOR SELECT TO PUBLIC
+  USING ('on' = 'on' AND owner = current_setting('app.user_id', true));
+";
+    const OWNER_RULE: &str = r"
+CREATE TABLE docs (id UUID PRIMARY KEY, owner TEXT NOT NULL);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_owner ON docs FOR SELECT TO PUBLIC
+  USING (owner = current_setting('app.user_id', true));
+";
     let owner_sql = OWNER_RULE;
     let guarded_sql = GUARDED_OWNER_RULE;
     let (classified, db, registry) = support::classify_sql(owner_sql, None);
@@ -136,6 +210,14 @@ fn a_true_constant_comparison_translates_as_the_rule_it_guards() {
 /// permissive rule alone would grant.
 #[test]
 fn a_false_constant_comparison_in_restrictive_denies() {
+    const RESTRICTED_OWNER_RULE: &str = r"
+CREATE TABLE docs (id UUID PRIMARY KEY, owner TEXT NOT NULL);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_owner ON docs FOR SELECT TO PUBLIC
+  USING (owner = current_setting('app.user_id', true));
+CREATE POLICY p_off ON docs AS RESTRICTIVE FOR SELECT TO PUBLIC
+  USING ('on' = 'off');
+";
     let sql = RESTRICTED_OWNER_RULE;
     let (classified, db, registry) = support::classify_sql(sql, None);
     let model = support::plan_at(classified, &db, &registry, ConfidenceLevel::D);
@@ -181,6 +263,20 @@ fn json_and_dsl_are_semantically_aligned_for_composite() {
 
 #[test]
 fn report_includes_with_check_pattern_when_present() {
+    const WITH_CHECK_REPORT: &str = r"
+CREATE TABLE users (id UUID PRIMARY KEY);
+CREATE TABLE docs (
+  id UUID PRIMARY KEY,
+  owner_id UUID REFERENCES users(id)
+);
+CREATE FUNCTION auth_current_user_id() RETURNS UUID
+  LANGUAGE sql STABLE
+  AS 'SELECT current_setting(''app.current_user_id'')::uuid';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_upd ON docs FOR UPDATE TO PUBLIC
+  USING (owner_id = auth_current_user_id())
+  WITH CHECK (FALSE);
+";
     let sql = WITH_CHECK_REPORT;
     let outputs = translate(sql, Some(support::ACCESSOR_REGISTRY));
     let report_md = outputs.report();
@@ -197,6 +293,24 @@ fn report_includes_with_check_pattern_when_present() {
 
 #[test]
 fn a_read_gate_a_conjunct_of_the_rule_implies_is_dropped() {
+    const IMPLIED_READ_GATE: &str = r"
+CREATE TABLE users (id UUID PRIMARY KEY);
+CREATE TABLE docs (
+  id UUID PRIMARY KEY,
+  owner_id UUID REFERENCES users(id),
+  is_public BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE FUNCTION auth_current_user_id() RETURNS UUID
+  LANGUAGE sql STABLE
+  AS 'SELECT current_setting(''app.current_user_id'')::uuid';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_owner_read ON docs AS PERMISSIVE FOR SELECT TO PUBLIC
+  USING (owner_id = auth_current_user_id());
+CREATE POLICY p_owner_delete ON docs AS PERMISSIVE FOR DELETE TO PUBLIC
+  USING (owner_id = auth_current_user_id());
+CREATE POLICY p_public_delete ON docs AS RESTRICTIVE FOR DELETE TO PUBLIC
+  USING (is_public = TRUE);
+";
     let sql = IMPLIED_READ_GATE;
     let model = translate(sql, Some(support::ACCESSOR_REGISTRY));
 
@@ -217,146 +331,6 @@ fn a_read_gate_a_conjunct_of_the_rule_implies_is_dropped() {
     );
 }
 
-const RESTRICTIVE_POLICY: &str = r"
-CREATE TABLE users (id UUID PRIMARY KEY);
-CREATE TABLE docs (
-  id UUID PRIMARY KEY,
-  owner_id UUID REFERENCES users(id),
-  is_public BOOLEAN NOT NULL DEFAULT FALSE
-);
-CREATE FUNCTION auth_current_user_id() RETURNS UUID
-  LANGUAGE sql STABLE
-  AS 'SELECT current_setting(''app.current_user_id'')::uuid';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p_owner ON docs AS PERMISSIVE FOR SELECT TO PUBLIC
-  USING (owner_id = auth_current_user_id());
-CREATE POLICY p_public ON docs AS RESTRICTIVE FOR SELECT TO PUBLIC
-  USING (is_public = TRUE);
-";
-
-const UPDATE_CLAUSES: &str = r"
-CREATE TABLE users (id UUID PRIMARY KEY);
-CREATE TABLE teams (id UUID PRIMARY KEY);
-CREATE TABLE team_members (
-  team_id UUID NOT NULL REFERENCES teams(id),
-  user_id UUID NOT NULL REFERENCES users(id)
-);
-CREATE TABLE docs (
-  id UUID PRIMARY KEY,
-  owner_id UUID NOT NULL
-);
-CREATE TABLE owner_grants (
-  grantee_owner_id UUID NOT NULL,
-  granted_owner_id UUID NOT NULL,
-  role_id INTEGER NOT NULL
-);
-CREATE FUNCTION auth_current_user_id() RETURNS UUID
-  LANGUAGE sql STABLE
-  AS 'SELECT current_setting(''app.current_user_id'')::uuid';
-CREATE FUNCTION get_owner_role(user_uuid UUID, target_owner_id UUID) RETURNS INTEGER
-  LANGUAGE sql STABLE
-  AS 'SELECT 0';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_update ON docs FOR UPDATE TO PUBLIC
-  USING (get_owner_role(auth_current_user_id(), owner_id) >= 2)
-  WITH CHECK (get_owner_role(auth_current_user_id(), owner_id) >= 3);
-";
-
-const ALL_ACTIONS: &str = r"
-CREATE TABLE users (id UUID PRIMARY KEY);
-CREATE TABLE docs (
-  id UUID PRIMARY KEY,
-  owner_id UUID REFERENCES users(id)
-);
-CREATE FUNCTION auth_current_user_id() RETURNS UUID
-  LANGUAGE sql STABLE
-  AS 'SELECT current_setting(''app.current_user_id'')::uuid';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p_all ON docs FOR ALL TO PUBLIC
-  USING (owner_id = auth_current_user_id());
-";
-
-const CONSTANT_POLICIES: &str = r"
-CREATE TABLE docs (id UUID PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p_true ON docs FOR SELECT TO PUBLIC USING (TRUE);
-CREATE POLICY p_false ON docs AS RESTRICTIVE FOR SELECT TO PUBLIC USING (FALSE);
-";
-
-const WITH_CHECK_REPORT: &str = r"
-CREATE TABLE users (id UUID PRIMARY KEY);
-CREATE TABLE docs (
-  id UUID PRIMARY KEY,
-  owner_id UUID REFERENCES users(id)
-);
-CREATE FUNCTION auth_current_user_id() RETURNS UUID
-  LANGUAGE sql STABLE
-  AS 'SELECT current_setting(''app.current_user_id'')::uuid';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p_upd ON docs FOR UPDATE TO PUBLIC
-  USING (owner_id = auth_current_user_id())
-  WITH CHECK (FALSE);
-";
-
-const IMPLIED_READ_GATE: &str = r"
-CREATE TABLE users (id UUID PRIMARY KEY);
-CREATE TABLE docs (
-  id UUID PRIMARY KEY,
-  owner_id UUID REFERENCES users(id),
-  is_public BOOLEAN NOT NULL DEFAULT FALSE
-);
-CREATE FUNCTION auth_current_user_id() RETURNS UUID
-  LANGUAGE sql STABLE
-  AS 'SELECT current_setting(''app.current_user_id'')::uuid';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p_owner_read ON docs AS PERMISSIVE FOR SELECT TO PUBLIC
-  USING (owner_id = auth_current_user_id());
-CREATE POLICY p_owner_delete ON docs AS PERMISSIVE FOR DELETE TO PUBLIC
-  USING (owner_id = auth_current_user_id());
-CREATE POLICY p_public_delete ON docs AS RESTRICTIVE FOR DELETE TO PUBLIC
-  USING (is_public = TRUE);
-";
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
-    let role_registry = support::read_fixture_registry_json("earth_metabolome");
-    [
-        (
-            "restrictive_policy",
-            RESTRICTIVE_POLICY,
-            Some(support::ACCESSOR_REGISTRY),
-        ),
-        (
-            "update_clauses",
-            UPDATE_CLAUSES,
-            Some(role_registry.as_str()),
-        ),
-        ("all_actions", ALL_ACTIONS, Some(support::ACCESSOR_REGISTRY)),
-        ("constant_policies", CONSTANT_POLICIES, None),
-        ("owner_rule", OWNER_RULE, None),
-        ("guarded_owner_rule", GUARDED_OWNER_RULE, None),
-        ("restricted_owner_rule", RESTRICTED_OWNER_RULE, None),
-        (
-            "with_check_report",
-            WITH_CHECK_REPORT,
-            Some(support::ACCESSOR_REGISTRY),
-        ),
-        (
-            "implied_read_gate",
-            IMPLIED_READ_GATE,
-            Some(support::ACCESSOR_REGISTRY),
-        ),
-    ]
-    .into_iter()
-    .map(|(name, sql, registry)| support::catalog::CatalogCase {
-        name: format!("policy_composition::{name}"),
-        schema: format!("{}{sql}", support::deployment::ROLES),
-        translator: translator(registry),
-        session_time_zone: None,
-    })
-    .collect()
-}
-
 fn translator(registry_json: Option<&str>) -> rls2fga::translator::Translator {
     let mut registry = rls2fga::classifier::function_registry::FunctionRegistry::new();
     if let Some(json) = registry_json {
@@ -371,31 +345,8 @@ fn translator(registry_json: Option<&str>) -> rls2fga::translator::Translator {
 }
 
 fn translate(sql: &str, registry: Option<&str>) -> rls2fga::translator::Outputs {
-    translator(registry)
-        .translate(&support::deployment::db(sql))
+    support::deployment::db(sql)
+        .translate(&translator(registry))
         .expect("translation should plan")
         .outputs_accepting_gaps()
 }
-
-const OWNER_RULE: &str = r"
-CREATE TABLE docs (id UUID PRIMARY KEY, owner TEXT NOT NULL);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p_owner ON docs FOR SELECT TO PUBLIC
-  USING (owner = current_setting('app.user_id', true));
-";
-
-const GUARDED_OWNER_RULE: &str = r"
-CREATE TABLE docs (id UUID PRIMARY KEY, owner TEXT NOT NULL);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p_owner ON docs FOR SELECT TO PUBLIC
-  USING ('on' = 'on' AND owner = current_setting('app.user_id', true));
-";
-
-const RESTRICTED_OWNER_RULE: &str = r"
-CREATE TABLE docs (id UUID PRIMARY KEY, owner TEXT NOT NULL);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p_owner ON docs FOR SELECT TO PUBLIC
-  USING (owner = current_setting('app.user_id', true));
-CREATE POLICY p_off ON docs AS RESTRICTIVE FOR SELECT TO PUBLIC
-  USING ('on' = 'off');
-";

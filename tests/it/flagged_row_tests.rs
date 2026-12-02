@@ -4,7 +4,7 @@
 
 use rls2fga::types::ConfidenceLevel;
 
-use crate::declared_helper_tests::{model, refusal_of, translator, using_of};
+use crate::declared_helper_tests::{model, refusal_of, refusal_of_schema, translator, using_of};
 use crate::support::footgun::{db_of, relation_definition, relation_definitions};
 
 /// Objects their owner reads, flagged archived by a boolean column read through a definer
@@ -152,15 +152,15 @@ fn a_permissive_negated_flag_alone_grants_every_row_but_the_flagged_ones() {
 
 #[test]
 fn the_flag_gate_loads_the_rows_its_columns_flag() {
-    let outputs = translator(ConfidenceLevel::B, &[])
-        .translate(&db_of(&format!(
-            "{OBJECTS}
+    let outputs = db_of(&format!(
+        "{OBJECTS}
              CREATE POLICY archived ON objects AS RESTRICTIVE FOR SELECT
                USING (NOT authz.is_archived(id));"
-        )))
-        .expect("the schema should plan")
-        .outputs()
-        .expect("every clause should translate");
+    ))
+    .translate(&translator(ConfidenceLevel::B, &[]))
+    .expect("the schema should plan")
+    .outputs()
+    .expect("every clause should translate");
     let gate = outputs
         .tuple_queries()
         .iter()
@@ -235,8 +235,8 @@ fn a_flag_on_rows_no_key_names_grants_none() {
             "CREATE TABLE grants (id TEXT,",
         )
     );
-    let dsl = translator(ConfidenceLevel::B, &[])
-        .translate(&db_of(&sql))
+    let dsl = db_of(&sql)
+        .translate(&translator(ConfidenceLevel::B, &[]))
         .expect("the schema should plan")
         .outputs_accepting_gaps()
         .model()
@@ -252,15 +252,15 @@ fn a_flag_on_rows_no_key_names_grants_none() {
 /// child and never the reverse.
 #[test]
 fn the_edge_links_load_each_edge_row_from_child_to_parent() {
-    let outputs = translator(ConfidenceLevel::B, &[])
-        .translate(&db_of(&format!(
-            "{RESOURCES}
+    let outputs = db_of(&format!(
+        "{RESOURCES}
              CREATE POLICY resources_archived ON resources AS RESTRICTIVE FOR SELECT
                USING (NOT authz.is_archived(id));"
-        )))
-        .expect("the schema should plan")
-        .outputs()
-        .expect("every clause should translate");
+    ))
+    .translate(&translator(ConfidenceLevel::B, &[]))
+    .expect("the schema should plan")
+    .outputs()
+    .expect("every clause should translate");
     let link = outputs
         .tuple_queries()
         .iter()
@@ -677,11 +677,13 @@ fn a_walk_or_test_outside_the_followed_shapes_is_refused() {
         ),
     ];
     for body in bodies {
-        let reason = refusal_of(
-            &format!("{}{NEGATED_WALK}", with_body(RESOURCES, &body)),
-            &[],
-            "resources_archived",
-        );
+        let schema = db_of(&format!("{}{NEGATED_WALK}", with_body(RESOURCES, &body)));
+        let schema = if body.contains("UNION BY NAME") {
+            schema.parser_only("PostgreSQL rejects UNION BY NAME")
+        } else {
+            schema
+        };
+        let reason = refusal_of_schema(&schema, &[], "resources_archived");
         assert!(
             !reason.contains("negation cannot be expressed"),
             "{body}\n{reason}"
@@ -828,8 +830,8 @@ fn a_negated_flag_inside_an_or_takes_away_the_flagged_rows_outside_the_other_arm
 #[test]
 fn the_report_names_the_flag_and_the_walk_depth() {
     let report_of = |schema: String| {
-        translator(ConfidenceLevel::B, &[])
-            .translate(&db_of(&schema))
+        db_of(&schema)
+            .translate(&translator(ConfidenceLevel::B, &[]))
             .expect("the schema should plan")
             .outputs()
             .expect("every clause should translate")
@@ -880,6 +882,7 @@ fn a_negated_flag_under_is_true_is_refused_without_ruling_out_negation() {
 #[test]
 fn a_flag_behind_too_many_helpers_is_refused() {
     let chain = (0..70)
+        .rev()
         .map(|at| {
             format!(
                 "CREATE FUNCTION authz.hop{at}(resource TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE
@@ -891,9 +894,10 @@ fn a_flag_behind_too_many_helpers_is_refused() {
         .join("\n");
     let reason = refusal_of(
         &format!(
-            "{OBJECTS}{chain}
+            "{OBJECTS}
              CREATE FUNCTION authz.hop70(resource TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE
              AS $$ SELECT authz.is_archived(resource) $$;
+             {chain}
              CREATE POLICY archived ON objects AS RESTRICTIVE FOR SELECT
                USING (NOT authz.hop0(id));"
         ),
@@ -997,26 +1001,28 @@ fn a_flag_over_confirmed_attribute_columns_grades_a() {
         if confirm {
             registry.register_attribute_column("objects", "archived");
         }
-        TranslatorBuilder::new(deployment([caller("app.user_id")]))
-            .with_registry(registry)
-            .build()
-            .classify(&db_of(&format!(
-                "{OBJECTS}{NEGATED_KEYED}
+        db_of(&format!(
+            "{OBJECTS}{NEGATED_KEYED}
                  CREATE POLICY archive_positive ON objects FOR SELECT
                    USING (authz.is_archived(id));"
-            )))
-            .into_iter()
-            .filter(|policy| policy.name() != "objects_owner")
-            .map(|policy| {
-                (
-                    policy.name().to_string(),
-                    policy
-                        .using_classification()
-                        .expect("USING classifies")
-                        .confidence,
-                )
-            })
-            .collect::<Vec<_>>()
+        ))
+        .classify(
+            &TranslatorBuilder::new(deployment([caller("app.user_id")]))
+                .with_registry(registry)
+                .build(),
+        )
+        .into_iter()
+        .filter(|policy| policy.name() != "objects_owner")
+        .map(|policy| {
+            (
+                policy.name().to_string(),
+                policy
+                    .using_classification()
+                    .expect("USING classifies")
+                    .confidence,
+            )
+        })
+        .collect::<Vec<_>>()
     };
     let expected = |grade| {
         vec![
@@ -1254,15 +1260,16 @@ fn a_union_of_parent_flags_over_a_case_insensitive_edge_is_refused() {
         "parent_id TEXT NOT NULL REFERENCES",
         "parent_id TEXT COLLATE ci NOT NULL REFERENCES",
     );
-    let reason = refusal_of(
-        &grants_below(
+    let reason = refusal_of_schema(
+        &db_of(&grants_below(
             &format!(
                 "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', \
                  deterministic = false);
                  {schema}"
             ),
             "authz.either_archived(edge.parent_id, edge.parent_id)",
-        ),
+        ))
+        .parser_only("Foreign key columns have incompatible collations"),
         &[],
         "grants_below_archived",
     );

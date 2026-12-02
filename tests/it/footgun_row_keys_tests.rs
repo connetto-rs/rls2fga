@@ -40,11 +40,16 @@ fn types_declaring_no_relation(dsl: &str) -> Vec<String> {
 /// other's access.
 #[test]
 fn a_composite_primary_key_names_a_row_by_every_key_column() {
-    let db = db_of(COMPOSITE_ROW_KEY);
+    let db = db_of(
+        r"
+CREATE TABLE public.docs(tenant_id UUID, id UUID, owner_id TEXT, PRIMARY KEY (tenant_id, id));
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+",
+    );
     let translator = translator(ConfidenceLevel::A);
     let rendered = format_tuples(
-        translator
-            .translate(&db)
+        db.translate(&translator)
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .tuple_queries(),
@@ -74,9 +79,15 @@ fn a_composite_primary_key_names_a_row_by_every_key_column() {
 #[test]
 fn a_table_whose_key_could_overrun_is_told_its_budget() {
     let budget_of = |declaration: &str, table: &str| -> Option<usize> {
-        let db = db_of(&row_budget_schema(declaration, table));
-        translator(ConfidenceLevel::B)
-            .translate(&db)
+        let db = db_of(&{
+            format!(
+                "{declaration}
+ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON {table} FOR SELECT USING (owner_id = current_setting('app.user_id'));
+"
+            )
+        });
+        db.translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .notes()
@@ -110,9 +121,15 @@ fn a_table_whose_key_could_overrun_is_told_its_budget() {
 /// complete without it, so it must not read as the model diverging from the database.
 #[test]
 fn the_budget_note_does_not_claim_a_divergence() {
-    let db = db_of(THE_BUDGET_NOTE_DOES_NOT_CLAIM_A_DIVERGENCE_SCHEMA);
-    let translation = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+",
+    );
+    let translation = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan");
     assert_eq!(
         translation
@@ -135,10 +152,15 @@ fn the_budget_note_does_not_claim_a_divergence() {
 /// own guard: an owner name past it aborts the whole load exactly as an object does.
 #[test]
 fn the_generated_query_guards_the_subject_length_too() {
-    let db = db_of(THE_GENERATED_QUERY_GUARDS_THE_SUBJECT_LENGTH_TOO_SCHEMA);
+    let db = db_of(
+        r"
+CREATE TABLE public.docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+",
+    );
     let rendered = format_tuples(
-        translator(ConfidenceLevel::B)
-            .translate(&db)
+        db.translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .tuple_queries(),
@@ -162,11 +184,16 @@ fn the_generated_query_guards_the_subject_length_too() {
 /// keying objects on it merges their permissions.
 #[test]
 fn column_no_constraint_makes_unique_does_not_identify_objects() {
-    let db = db_of(NON_UNIQUE_ROW_KEY);
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+",
+    );
     let translator = translator(ConfidenceLevel::A);
     let rendered = format_tuples(
-        translator
-            .translate(&db)
+        db.translate(&translator)
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .tuple_queries(),
@@ -186,11 +213,16 @@ fn column_no_constraint_makes_unique_does_not_identify_objects() {
 /// so refusing it would deny access the policy grants.
 #[test]
 fn not_null_unique_column_identifies_objects_without_a_primary_key() {
-    let db = db_of(UNIQUE_ROW_KEY);
+    let db = db_of(
+        r"
+CREATE TABLE public.docs(id UUID NOT NULL UNIQUE, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+",
+    );
     let translator = translator(ConfidenceLevel::A);
     let rendered = format_tuples(
-        translator
-            .translate(&db)
+        db.translate(&translator)
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .tuple_queries(),
@@ -243,10 +275,82 @@ fn assert_alter_table_spelling_identifies_rows([inline, altered]: [(&str, &str);
 fn no_pattern_grants_on_a_table_whose_rows_cannot_be_named() {
     // Each case names the tuple query its arm would have emitted, so a denial reached
     // through some other refusal cannot pass for the guard under test.
-    for (what, extra_schema, policy_tail, registry_json) in unnamed_row_cases() {
-        let db = db_of(&unnamed_row_schema(extra_schema, policy_tail));
-        let outputs = unnamed_row_translator(registry_json)
-            .translate(&db)
+    for (what, extra_schema, policy_tail, registry_json) in {
+        const GRANT_SCHEMA: &str = "CREATE TABLE owner_grants(grantee_owner_id UUID,
+  granted_owner_id UUID, role_id INTEGER);
+CREATE FUNCTION get_owner_role(u TEXT, t TEXT) RETURNS INTEGER LANGUAGE sql STABLE
+AS 'SELECT 0';";
+        const GRANT_REGISTRY: &str = r#"{"get_owner_role": {"kind": "role_threshold",
+        "user_param_index": 0, "resource_param_index": 1,
+        "role_levels": {"viewer": 2, "editor": 3},
+        "grant_table": "owner_grants", "grant_grantee_col": "grantee_owner_id",
+        "grant_resource_col": "granted_owner_id", "grant_role_col": "role_id"}}"#;
+        [
+        ("ownership", "", "USING (viewer = current_setting('app.user_id'))", None),
+        (
+            "array membership",
+            "",
+            "USING (current_setting('app.user_id') = ANY (editors))",
+            None,
+        ),
+        (
+            "jsonb field ownership",
+            "",
+            "USING (meta ->> 'owner' = current_setting('app.user_id'))",
+            None,
+        ),
+        ("public-flag", "", "USING (is_public)", None),
+        ("constant-TRUE", "", "USING (true)", None),
+        ("attribute-gate", "", "USING (status = 'open')", None),
+        (
+            "bridge tuples to 'link'",
+            "CREATE TABLE links(link_id UUID, user_id TEXT);",
+            "USING (EXISTS (SELECT 1 FROM links l WHERE l.link_id = shares.paper_id \
+             AND l.user_id = current_setting('app.user_id')))",
+            None,
+        ),
+        (
+            "bridge tuples to 'papers'",
+            "",
+            "USING (EXISTS (SELECT 1 FROM papers p WHERE p.id = shares.paper_id \
+             AND p.owner = current_setting('app.user_id')))",
+            None,
+        ),
+        (
+            "membership holder",
+            "CREATE TABLE staff(user_id TEXT);",
+            "USING (EXISTS (SELECT 1 FROM staff s WHERE s.user_id = current_setting('app.user_id')))",
+            None,
+        ),
+        (
+            "bridge tuples to 'owner_grants_owner'",
+            GRANT_SCHEMA,
+            "USING (get_owner_role(current_setting('app.user_id'), viewer) >= 2)",
+            Some(GRANT_REGISTRY),
+        ),
+        (
+            "bridge tuples to 'owner_grants_owner'",
+            GRANT_SCHEMA,
+            "USING (get_owner_role(current_setting('app.user_id'), viewer) IN (2, 3))",
+            Some(GRANT_REGISTRY),
+        ),
+    ]
+    } {
+        let db = db_of(&{
+            format!(
+                "CREATE TABLE papers(id UUID PRIMARY KEY, owner TEXT);
+{extra_schema}
+CREATE TABLE shares(paper_id UUID REFERENCES papers(id), viewer TEXT, editors TEXT[],
+  meta JSONB, is_public BOOLEAN, status TEXT);
+ALTER TABLE papers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE shares ENABLE ROW LEVEL SECURITY;
+CREATE POLICY papers_own ON papers FOR SELECT USING (owner = current_setting('app.user_id'));
+CREATE POLICY shares_read ON shares FOR SELECT {policy_tail};
+"
+            )
+        });
+        let outputs = db
+            .translate(&unnamed_row_translator(registry_json))
             .expect("translation should plan")
             .outputs_accepting_gaps();
         let dsl = outputs.model();
@@ -320,9 +424,19 @@ fn no_pattern_grants_on_a_table_whose_rows_cannot_be_named() {
 /// ever going to be emitted.
 #[test]
 fn a_table_whose_reads_loop_does_not_scar_for_rows_it_cannot_name() {
-    let db = db_of(A_TABLE_WHOSE_READS_LOOP_DOES_NOT_SCAR_FOR_ROWS_IT_CANNOT_NAME_SCHEMA);
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        "CREATE TABLE a(k UUID, viewer TEXT, PRIMARY KEY (k, viewer));
+CREATE TABLE b(k UUID, viewer TEXT, PRIMARY KEY (k, viewer));
+ALTER TABLE a ENABLE ROW LEVEL SECURITY;
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+CREATE POLICY a_read ON a FOR SELECT
+    USING (EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.viewer = a.viewer));
+CREATE POLICY b_read ON b FOR SELECT
+    USING (EXISTS (SELECT 1 FROM a WHERE a.k = b.k AND a.viewer = b.viewer));
+",
+    );
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
 
@@ -365,9 +479,15 @@ CREATE POLICY p ON docs FOR SELECT USING (EXISTS (
 /// bridge used to demand a single-column key and vanish into a comment without one.
 #[test]
 fn a_bridge_names_a_row_by_its_whole_key() {
-    let db = db_of(A_BRIDGE_NAMES_A_ROW_BY_ITS_WHOLE_KEY_SCHEMA);
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of("CREATE TABLE public.papers(id INT PRIMARY KEY);
+CREATE TABLE public.paper_shares(paper_id INT REFERENCES papers(id), viewer TEXT, PRIMARY KEY (paper_id, viewer));
+ALTER TABLE papers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE paper_shares ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON paper_shares FOR SELECT USING (
+  EXISTS (SELECT 1 FROM papers p WHERE p.id = paper_id));
+");
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
 
@@ -404,118 +524,6 @@ CREATE POLICY p ON projects FOR SELECT USING (EXISTS (
     );
 }
 
-const THE_BUDGET_NOTE_DOES_NOT_CLAIM_A_DIVERGENCE_SCHEMA: &str = r"
-CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
-
-const THE_GENERATED_QUERY_GUARDS_THE_SUBJECT_LENGTH_TOO_SCHEMA: &str = r"
-CREATE TABLE public.docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
-
-const A_TABLE_WHOSE_READS_LOOP_DOES_NOT_SCAR_FOR_ROWS_IT_CANNOT_NAME_SCHEMA: &str =
-    "CREATE TABLE a(k UUID, viewer TEXT, PRIMARY KEY (k, viewer));
-CREATE TABLE b(k UUID, viewer TEXT, PRIMARY KEY (k, viewer));
-ALTER TABLE a ENABLE ROW LEVEL SECURITY;
-ALTER TABLE b ENABLE ROW LEVEL SECURITY;
-CREATE POLICY a_read ON a FOR SELECT
-    USING (EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.viewer = a.viewer));
-CREATE POLICY b_read ON b FOR SELECT
-    USING (EXISTS (SELECT 1 FROM a WHERE a.k = b.k AND a.viewer = b.viewer));
-";
-
-const A_BRIDGE_NAMES_A_ROW_BY_ITS_WHOLE_KEY_SCHEMA: &str = "CREATE TABLE public.papers(id INT PRIMARY KEY);
-CREATE TABLE public.paper_shares(paper_id INT REFERENCES papers(id), viewer TEXT, PRIMARY KEY (paper_id, viewer));
-ALTER TABLE papers ENABLE ROW LEVEL SECURITY;
-ALTER TABLE paper_shares ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON paper_shares FOR SELECT USING (
-  EXISTS (SELECT 1 FROM papers p WHERE p.id = paper_id));
-";
-
-fn unnamed_row_cases() -> [(
-    &'static str,
-    &'static str,
-    &'static str,
-    Option<&'static str>,
-); 11] {
-    const GRANT_SCHEMA: &str = "CREATE TABLE owner_grants(grantee_owner_id UUID,
-  granted_owner_id UUID, role_id INTEGER);
-CREATE FUNCTION get_owner_role(u TEXT, t TEXT) RETURNS INTEGER LANGUAGE sql STABLE
-AS 'SELECT 0';";
-    const GRANT_REGISTRY: &str = r#"{"get_owner_role": {"kind": "role_threshold",
-        "user_param_index": 0, "resource_param_index": 1,
-        "role_levels": {"viewer": 2, "editor": 3},
-        "grant_table": "owner_grants", "grant_grantee_col": "grantee_owner_id",
-        "grant_resource_col": "granted_owner_id", "grant_role_col": "role_id"}}"#;
-    [
-        ("ownership", "", "USING (viewer = current_setting('app.user_id'))", None),
-        (
-            "array membership",
-            "",
-            "USING (current_setting('app.user_id') = ANY (editors))",
-            None,
-        ),
-        (
-            "jsonb field ownership",
-            "",
-            "USING (meta ->> 'owner' = current_setting('app.user_id'))",
-            None,
-        ),
-        ("public-flag", "", "USING (is_public)", None),
-        ("constant-TRUE", "", "USING (true)", None),
-        ("attribute-gate", "", "USING (status = 'open')", None),
-        (
-            "bridge tuples to 'link'",
-            "CREATE TABLE links(link_id UUID, user_id TEXT);",
-            "USING (EXISTS (SELECT 1 FROM links l WHERE l.link_id = shares.paper_id \
-             AND l.user_id = current_setting('app.user_id')))",
-            None,
-        ),
-        (
-            "bridge tuples to 'papers'",
-            "",
-            "USING (EXISTS (SELECT 1 FROM papers p WHERE p.id = shares.paper_id \
-             AND p.owner = current_setting('app.user_id')))",
-            None,
-        ),
-        (
-            "membership holder",
-            "CREATE TABLE staff(user_id TEXT);",
-            "USING (EXISTS (SELECT 1 FROM staff s WHERE s.user_id = current_setting('app.user_id')))",
-            None,
-        ),
-        (
-            "bridge tuples to 'owner_grants_owner'",
-            GRANT_SCHEMA,
-            "USING (get_owner_role(current_setting('app.user_id'), viewer) >= 2)",
-            Some(GRANT_REGISTRY),
-        ),
-        (
-            "bridge tuples to 'owner_grants_owner'",
-            GRANT_SCHEMA,
-            "USING (get_owner_role(current_setting('app.user_id'), viewer) IN (2, 3))",
-            Some(GRANT_REGISTRY),
-        ),
-    ]
-}
-
-fn unnamed_row_schema(extra_schema: &str, policy_tail: &str) -> String {
-    format!(
-        "CREATE TABLE papers(id UUID PRIMARY KEY, owner TEXT);
-{extra_schema}
-CREATE TABLE shares(paper_id UUID REFERENCES papers(id), viewer TEXT, editors TEXT[],
-  meta JSONB, is_public BOOLEAN, status TEXT);
-ALTER TABLE papers ENABLE ROW LEVEL SECURITY;
-ALTER TABLE shares ENABLE ROW LEVEL SECURITY;
-CREATE POLICY papers_own ON papers FOR SELECT USING (owner = current_setting('app.user_id'));
-CREATE POLICY shares_read ON shares FOR SELECT {policy_tail};
-"
-    )
-}
-
 fn unnamed_row_translator(registry_json: Option<&str>) -> rls2fga::translator::Translator {
     let mut builder =
         TranslatorBuilder::new(caller_deployment()).with_min_confidence(ConfidenceLevel::C);
@@ -523,15 +531,6 @@ fn unnamed_row_translator(registry_json: Option<&str>) -> rls2fga::translator::T
         builder = builder.with_registry_json(json).expect("registry json");
     }
     builder.build()
-}
-
-fn row_budget_schema(declaration: &str, table: &str) -> String {
-    format!(
-        "{declaration}
-ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON {table} FOR SELECT USING (owner_id = current_setting('app.user_id'));
-"
-    )
 }
 
 const ROW_BUDGET_CASES: [(&str, &str); 3] = [
@@ -549,144 +548,45 @@ const ROW_BUDGET_CASES: [(&str, &str); 3] = [
     ),
 ];
 
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    let mut cases = Vec::new();
-    let mut add = |name: String, schema: String, translator| {
-        cases.push(crate::support::catalog::CatalogCase {
-            name: format!("footgun_row_keys::{name}"),
-            schema: format!("{}{}", crate::support::deployment::ROLES, schema),
-            translator,
-            session_time_zone: None,
-        });
-    };
-    add(
-        "the_budget_note_does_not_claim_a_divergence".to_string(),
-        THE_BUDGET_NOTE_DOES_NOT_CLAIM_A_DIVERGENCE_SCHEMA.to_string(),
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "the_generated_query_guards_the_subject_length_too".to_string(),
-        THE_GENERATED_QUERY_GUARDS_THE_SUBJECT_LENGTH_TOO_SCHEMA.to_string(),
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "a_table_whose_reads_loop_does_not_scar_for_rows_it_cannot_name".to_string(),
-        A_TABLE_WHOSE_READS_LOOP_DOES_NOT_SCAR_FOR_ROWS_IT_CANNOT_NAME_SCHEMA.to_string(),
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "a_bridge_names_a_row_by_its_whole_key".to_string(),
-        A_BRIDGE_NAMES_A_ROW_BY_ITS_WHOLE_KEY_SCHEMA.to_string(),
-        translator(ConfidenceLevel::B),
-    );
-    for (index, (declaration, table)) in ROW_BUDGET_CASES.into_iter().enumerate() {
-        add(
-            format!("row_budget_{index}"),
-            row_budget_schema(declaration, table),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for (index, (_, extra_schema, policy_tail, registry_json)) in
-        unnamed_row_cases().into_iter().enumerate()
-    {
-        add(
-            format!("unnamed_row_{index}"),
-            unnamed_row_schema(extra_schema, policy_tail),
-            unnamed_row_translator(registry_json),
-        );
-    }
-
-    add(
-        "composite_row_key".into(),
-        COMPOSITE_ROW_KEY.into(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "non_unique_row_key".into(),
-        NON_UNIQUE_ROW_KEY.into(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "unique_row_key".into(),
-        UNIQUE_ROW_KEY.into(),
-        translator(ConfidenceLevel::A),
-    );
-    for (index, spelling) in PRIMARY_KEY_SPELLINGS.into_iter().enumerate() {
-        add(
-            format!("primary_key_schema_{index}"),
-            keyed_schema("TEXT", spelling),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for (index, spelling) in UNIQUE_KEY_SPELLINGS.into_iter().enumerate() {
-        add(
-            format!("unique_key_schema_{index}"),
-            keyed_schema("TEXT", spelling),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    cases
-}
-
-const COMPOSITE_ROW_KEY_INVALID: &str = r"
+#[test]
+fn composite_row_key_invalid_is_rejected() {
+    assert_unresolved_operator(
+        r"
 CREATE TABLE public.docs(tenant_id UUID, id UUID, owner_id UUID, PRIMARY KEY (tenant_id, id));
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
-
-const COMPOSITE_ROW_KEY: &str = r"
-CREATE TABLE public.docs(tenant_id UUID, id UUID, owner_id TEXT, PRIMARY KEY (tenant_id, id));
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
-
-#[test]
-fn composite_row_key_invalid_is_rejected() {
-    assert_unresolved_operator(COMPOSITE_ROW_KEY_INVALID);
+",
+    );
 }
-
-const NON_UNIQUE_ROW_KEY_INVALID: &str = r"
-CREATE TABLE docs(id UUID, owner_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
-
-const NON_UNIQUE_ROW_KEY: &str = r"
-CREATE TABLE docs(id UUID, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
 
 #[test]
 fn non_unique_row_key_invalid_is_rejected() {
-    assert_unresolved_operator(NON_UNIQUE_ROW_KEY_INVALID);
+    assert_unresolved_operator(
+        r"
+CREATE TABLE docs(id UUID, owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+",
+    );
 }
-
-const UNIQUE_ROW_KEY_INVALID: &str = r"
-CREATE TABLE public.docs(id UUID NOT NULL UNIQUE, owner_id UUID);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
-
-const UNIQUE_ROW_KEY: &str = r"
-CREATE TABLE public.docs(id UUID NOT NULL UNIQUE, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
 
 #[test]
 fn unique_row_key_invalid_is_rejected() {
-    assert_unresolved_operator(UNIQUE_ROW_KEY_INVALID);
+    assert_unresolved_operator(
+        r"
+CREATE TABLE public.docs(id UUID NOT NULL UNIQUE, owner_id UUID);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+",
+    );
 }
 
 /// Asserts `PostgreSQL` rejects `schema` for comparing a `uuid` owner with the caller's text.
 fn assert_unresolved_operator(schema: &str) {
-    let error = rls2fga::parser::sql_parser::parse_schema(&format!(
+    let error = crate::support::catalog::rejected(&format!(
         "{}{schema}",
         crate::support::deployment::ROLES
-    ))
-    .expect_err("invalid policy must be rejected");
+    ));
     assert!(
         matches!(
             error,

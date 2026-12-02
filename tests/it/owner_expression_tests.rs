@@ -16,12 +16,13 @@ const CALLER: &str = "(SELECT current_setting('app.user_id', true))";
 
 fn outputs(sql: &str) -> Outputs {
     let db = support::deployment::db(&format!("{SCHEMA} {sql}"));
-    TranslatorBuilder::new(support::deployment::caller_deployment())
-        .with_min_confidence(ConfidenceLevel::B)
-        .build()
-        .translate(&db)
-        .unwrap()
-        .outputs_accepting_gaps()
+    db.translate(
+        &TranslatorBuilder::new(support::deployment::caller_deployment())
+            .with_min_confidence(ConfidenceLevel::B)
+            .build(),
+    )
+    .unwrap()
+    .outputs_accepting_gaps()
 }
 
 /// Whether some note says the model answers otherwise than the database, which is what a
@@ -131,10 +132,12 @@ fn an_expression_over_two_columns_stays_refused() {
          ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
          CREATE POLICY own ON notes FOR SELECT USING (split_part(owner, domain, 1) = {CALLER});"
     ));
-    let outputs = TranslatorBuilder::new(support::deployment::caller_deployment())
-        .with_min_confidence(ConfidenceLevel::B)
-        .build()
-        .translate(&db)
+    let outputs = db
+        .translate(
+            &TranslatorBuilder::new(support::deployment::caller_deployment())
+                .with_min_confidence(ConfidenceLevel::B)
+                .build(),
+        )
         .unwrap()
         .outputs_accepting_gaps();
     assert!(diverges(&outputs), "{}", outputs.report());
@@ -182,14 +185,16 @@ fn a_function_the_registry_declares_is_not_read_as_an_owner_expression() {
             AS 'SELECT lower(value)';
          CREATE POLICY own ON notes FOR SELECT USING (app_norm(owner) = {CALLER});"
     ));
-    let outputs = TranslatorBuilder::new(support::deployment::caller_deployment())
-        .with_min_confidence(ConfidenceLevel::B)
-        .with_registry_json(
-            r#"{"app_norm": {"kind": "unknown", "reason": "audited and declined"}}"#,
+    let outputs = db
+        .translate(
+            &TranslatorBuilder::new(support::deployment::caller_deployment())
+                .with_min_confidence(ConfidenceLevel::B)
+                .with_registry_json(
+                    r#"{"app_norm": {"kind": "unknown", "reason": "audited and declined"}}"#,
+                )
+                .expect("registry json should load")
+                .build(),
         )
-        .expect("registry json should load")
-        .build()
-        .translate(&db)
         .unwrap()
         .outputs_accepting_gaps();
     assert!(diverges(&outputs), "{}", outputs.report());
@@ -211,9 +216,8 @@ fn the_report_and_a_negation_name_the_owner_expression() {
     let db = support::deployment::db(&format!(
         "{SCHEMA} CREATE POLICY own ON notes FOR SELECT USING (NOT (lower(owner) = {CALLER}));"
     ));
-    let classified = TranslatorBuilder::new(support::deployment::caller_deployment())
-        .build()
-        .classify(&db);
+    let classified =
+        db.classify(&TranslatorBuilder::new(support::deployment::caller_deployment()).build());
     let pattern = &classified[0]
         .using_classification()
         .expect("the policy has a USING clause")

@@ -67,7 +67,7 @@ fn grants_translator(confirmed: &[&str]) -> Translator {
 /// The grade of `policy` in [`GRANTS`], its `USING` clause or else its `WITH CHECK`, beside the
 /// pattern it read.
 fn grants_clause(confirmed: &[&str], policy: &str) -> (ConfidenceLevel, String) {
-    let classified = grants_translator(confirmed).classify(&db_of(GRANTS));
+    let classified = db_of(GRANTS).classify(&grants_translator(confirmed));
     let policy = classified
         .iter()
         .find(|classified| classified.name() == policy)
@@ -110,8 +110,8 @@ fn outputs_for(columns: &str, policy: &str) -> Outputs {
          ALTER TABLE items ENABLE ROW LEVEL SECURITY;\n\
          CREATE POLICY items_p ON items {policy};\n"
     );
-    translator(ConfidenceLevel::B)
-        .translate(&db_of(&schema))
+    db_of(&schema)
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs()
         .unwrap_or_else(|divergent| panic!("`{policy}` must translate in full: {divergent:?}"))
@@ -331,7 +331,7 @@ fn refusal(columns: &str, clause: &str) -> String {
          ALTER TABLE items ENABLE ROW LEVEL SECURITY;\n\
          CREATE POLICY items_p ON items FOR SELECT USING ({clause});\n"
     );
-    let classified = translator(ConfidenceLevel::B).classify(&db_of(&schema));
+    let classified = db_of(&schema).classify(&translator(ConfidenceLevel::B));
     let using = classified[0]
         .using_classification()
         .expect("the policy carries USING");

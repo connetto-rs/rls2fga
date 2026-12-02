@@ -1,4 +1,3 @@
-use rls2fga::classifier::policy_classifier;
 use rls2fga::types::ConfidenceLevel;
 
 use crate::support;
@@ -10,8 +9,8 @@ fn end_to_end_earth_metabolome() {
     let db = support::parse_fixture_db("earth_metabolome");
     let registry = support::load_fixture_registry("earth_metabolome");
 
-    let (classified, registry) = policy_classifier::classify_policies_with_effective_registry(
-        &db,
+    let (classified, db, registry) = support::classify_schema(
+        db,
         &registry,
         &support::deployment::fixture_deployment("earth_metabolome"),
     );
@@ -38,8 +37,8 @@ fn end_to_end_earth_metabolome() {
 fn end_to_end_emi_all_level_a() {
     let (db, registry) = support::load_fixture_db_and_registry("earth_metabolome");
 
-    let classified = policy_classifier::classify_policies(
-        &db,
+    let (classified, _, _) = support::classify_schema(
+        db,
         &registry,
         &support::deployment::fixture_deployment("earth_metabolome"),
     );

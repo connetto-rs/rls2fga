@@ -139,6 +139,27 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
+      # A server checks one schema at a time, so the in-process suite starts one per test
+      # thread. Every schema it translates through `Schema` is then checked against the
+      # catalog PostgreSQL builds from it, connected as the server's bootstrap superuser.
+      - name: Start the live catalog servers
+        if: matrix.suite == 'in-process'
+        run: |
+          docker version
+          docker pull postgres:18
+          urls=()
+          for index in $(seq "$(nproc)"); do
+            port=$((54320 + index))
+            docker run --detach --rm --name "live-catalog-$index" \
+              --publish "127.0.0.1:$port:5432" --env POSTGRES_PASSWORD=postgres \
+              postgres:18 -c fsync=off > /dev/null
+            urls+=("postgres://postgres:postgres@127.0.0.1:$port/postgres?connect_timeout=10")
+          done
+          for index in $(seq "$(nproc)"); do
+            timeout 120 sh -c "until docker exec live-catalog-$index pg_isready --host 127.0.0.1 --username postgres --quiet; do sleep 1; done"
+          done
+          echo "RLS2FGA_LIVE_CATALOG=${urls[*]}" >> "$GITHUB_ENV"
+
       # The server-backed modules of the `it` test binary are gated on `client`, and the
       # parity fixture replay on `parity`, which implies it, so without the feature they
       # would neither run nor count.
@@ -155,7 +176,6 @@ jobs:
       - name: Pull the container images
         if: matrix.suite == 'containers'
         run: |
-          docker pull postgres:18
           docker pull openfga/openfga:v1.11.6
 
       - name: Run the container-backed suites

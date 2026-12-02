@@ -348,8 +348,9 @@ fn a_walk_excluding_a_nullable_edge_column_is_refused() {
 #[test]
 fn a_walk_over_two_blocked_edge_tables_names_each_followed_relation() {
     let schema = EDGE_CONDITIONS.replace(
-        "CREATE FUNCTION authz.blocking_organizations()",
-        "CREATE TABLE template_links (id TEXT PRIMARY KEY,
+        "ALTER FUNCTION authz.blocking_organizations() OWNER TO authz_owner;",
+        "ALTER FUNCTION authz.blocking_organizations() OWNER TO authz_owner;
+         CREATE TABLE template_links (id TEXT PRIMARY KEY,
            source_id TEXT NOT NULL REFERENCES templates (id),
            target_id TEXT NOT NULL REFERENCES templates (id),
            organization_id TEXT NOT NULL REFERENCES organizations (id));
@@ -372,8 +373,7 @@ fn a_walk_over_two_blocked_edge_tables_names_each_followed_relation() {
            )
            SELECT linked.id FROM linked
          $$;
-         ALTER FUNCTION authz.linked_templates() OWNER TO authz_owner;
-         CREATE FUNCTION authz.blocking_organizations()",
+         ALTER FUNCTION authz.linked_templates() OWNER TO authz_owner;",
     );
     let helpers: Vec<&str> = EDGE_HELPERS
         .iter()

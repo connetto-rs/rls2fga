@@ -5,14 +5,16 @@
 use crate::no_std_prelude::*;
 use core::ops::ControlFlow;
 
+use sql_traits::utils::{figured_output_name, quote_identifier};
 use sqlparser::ast::{
-    BinaryOperator, CastKind, DataType, Expr, Fetch, FunctionArguments, InTarget, LimitClause,
-    ObjectNamePart, Query, TypedString, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut,
+    BinaryOperator, CastKind, DataType, Expr, Fetch, FunctionArguments, Ident, InTarget,
+    LimitClause, ObjectNamePart, Query, SelectItem, SetExpr, TypedString, UnaryOperator, Value,
+    ValueWithSpan, VisitMut, VisitorMut,
 };
 
 use crate::classifier::recognizers::unparenthesize;
 use crate::parser::expr::deparsed_type;
-use crate::parser::names::role_keyword;
+use crate::parser::names::{role_keyword, stored_identifier};
 
 const NILADIC_KEYWORDS: &[&str] = &[
     "current_date",
@@ -128,8 +130,8 @@ pub(crate) fn listed_memberships(clause: &mut Expr) {
 /// Every cast is written `::` with its target as [`deparsed_type`] spells it and without a
 /// parenthesis its operand does not need. `NOT` over `EXISTS`, `IN`, `LIKE` or
 /// `IS DISTINCT FROM` reads as the negated form, the `~~` operators as the `LIKE` they
-/// store, a niladic keyword or a conditional expression in upper case, and `FETCH FIRST`
-/// as `LIMIT`.
+/// store, a niladic keyword or a conditional expression in upper case, `FETCH FIRST`
+/// as `LIMIT`, and each output of a subquery under the name the deparse prints for it.
 pub(crate) fn deparsed_spellings(clause: &mut Expr) {
     let walk = VisitMut::visit(clause, &mut Deparsed);
     debug_assert!(walk.is_continue(), "the rewrite never breaks");
@@ -175,6 +177,9 @@ impl VisitorMut for Deparsed {
     }
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Some(query) = sublink_query(expr) {
+            named_outputs(&mut query.body);
+        }
         match expr {
             Expr::Cast {
                 kind,
@@ -306,6 +311,92 @@ fn negation_of(negated: &mut Expr) -> Option<Expr> {
         _ => return None,
     };
     Some(positive)
+}
+
+/// The query a subquery in an expression runs, whose outputs the deparse names only
+/// where the name is not the one a reader would take from the output itself.
+fn sublink_query(expr: &mut Expr) -> Option<&mut Query> {
+    match expr {
+        Expr::Subquery(query)
+        | Expr::Exists {
+            subquery: query, ..
+        }
+        | Expr::In {
+            target: InTarget::Subquery(query),
+            ..
+        } => Some(query),
+        Expr::Function(function) => match &mut function.args {
+            FunctionArguments::Subquery(query) => Some(query),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Names each output of `body` as `PostgreSQL`'s `get_target_list` prints a subquery's.
+///
+/// The output is named by its alias, or by the name `PostgreSQL` figures for it. A column
+/// reference of that very name and an expression that figures `?column?` print bare, and
+/// any other output prints its name after `AS`, quoted as `quote_identifier` quotes it.
+/// An output whose name is not modeled stays as written.
+fn named_outputs(body: &mut SetExpr) {
+    match body {
+        SetExpr::Select(select) => {
+            for item in &mut select.projection {
+                let (expr, output) = match item {
+                    SelectItem::UnnamedExpr(expr) => {
+                        let Some((name, literal)) = figured_output_name(expr) else {
+                            continue;
+                        };
+                        let output = stored_identifier(&name, literal).into_owned();
+                        (expr, output)
+                    }
+                    SelectItem::ExprWithAlias { expr, alias } => {
+                        let output = stored_identifier(&alias.value, alias.quote_style.is_some())
+                            .into_owned();
+                        (expr, output)
+                    }
+                    _ => continue,
+                };
+                let shown = match unparenthesize(expr) {
+                    Expr::Identifier(column) => named_otherwise(column, &output),
+                    Expr::CompoundIdentifier(parts) => parts
+                        .last()
+                        .is_none_or(|column| named_otherwise(column, &output)),
+                    _ => output != "?column?",
+                };
+                let expr = taken(expr);
+                *item = if shown {
+                    SelectItem::ExprWithAlias {
+                        expr,
+                        alias: printed_identifier(output),
+                    }
+                } else {
+                    SelectItem::UnnamedExpr(expr)
+                };
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            named_outputs(left);
+            named_outputs(right);
+        }
+        SetExpr::Query(query) => named_outputs(&mut query.body),
+        _ => {}
+    }
+}
+
+/// Whether the column `column` names is stored under another name than `output`.
+fn named_otherwise(column: &Ident, output: &str) -> bool {
+    stored_identifier(&column.value, column.quote_style.is_some()) != output
+}
+
+/// `name` as an identifier quoted where `quote_identifier` quotes it.
+fn printed_identifier(name: String) -> Ident {
+    if quote_identifier(&name).starts_with('"') {
+        Ident::with_quote('"', name)
+    } else {
+        Ident::new(name)
+    }
 }
 
 /// Whether `spelling` is one of `keywords`, in any case.

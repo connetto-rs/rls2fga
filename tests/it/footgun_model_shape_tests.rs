@@ -7,6 +7,7 @@ use rls2fga::parser::sql_parser::ParserDB;
 use rls2fga::types::ConfidenceLevel;
 
 use crate::support;
+use crate::support::catalog::{rejected, Schema};
 use crate::support::deployment::{caller_deployment, fixture_deployment, ROLES};
 
 use crate::support::footgun::{
@@ -21,15 +22,35 @@ use crate::support::footgun::{
 fn json_model_declares_the_same_relations_as_the_dsl() {
     // Exercises collision renaming, role scoping, inheritance, a public flag, a
     // union, and a table present only as a deny-all.
-    let db = db_of(JSON_MODEL_DECLARES_THE_SAME_RELATIONS_AS_THE_DSL_VALID_SCHEMA);
+    let db = db_of(
+        r"
+CREATE ROLE analyst;
+CREATE SCHEMA aaa;
+CREATE SCHEMA zzz;
+CREATE TABLE aaa.projects(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE aaa.projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY aaa_sel ON aaa.projects FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE TABLE zzz.projects(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE zzz.projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY zzz_sel ON zzz.projects FOR SELECT TO analyst USING (owner_id = current_setting('app.user_id'));
+CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES zzz.projects(id), is_public BOOLEAN);
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tasks_all ON tasks FOR ALL USING (
+  EXISTS (SELECT 1 FROM zzz.projects p
+          WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id')));
+CREATE POLICY tasks_public ON tasks FOR SELECT USING (is_public = TRUE);
+CREATE TABLE audit(id UUID PRIMARY KEY);
+ALTER TABLE audit ENABLE ROW LEVEL SECURITY;
+",
+    );
     let translator = translator(ConfidenceLevel::B);
-    let dsl = translator
-        .translate(&db)
+    let dsl = db
+        .translate(&translator)
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
-    let json = translator
-        .translate(&db)
+    let json = db
+        .translate(&translator)
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .json_model();
@@ -74,8 +95,8 @@ fn json_model_declares_the_same_relations_as_the_dsl() {
 fn no_userset_references_an_undefined_relation() {
     assert_uuid_text_rejected(&overlength_name_schema(None));
     let db = db_of(&support::footgun::valid_overlength_name_schema(None));
-    let json = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let json = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .json_model();
@@ -87,10 +108,27 @@ fn no_userset_references_an_undefined_relation() {
 /// `OpenFGA` enforces on a write.
 #[test]
 fn a_layered_model_stays_internally_consistent() {
-    let db = db_of(A_LAYERED_MODEL_STAYS_INTERNALLY_CONSISTENT_VALID_SCHEMA);
+    let db = db_of(
+        r"
+CREATE ROLE analyst;
+CREATE TABLE orgs(id UUID PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);
+ALTER TABLE orgs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY orgs_own ON orgs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY orgs_pub ON orgs FOR SELECT USING (is_public = TRUE);
+CREATE TABLE projects(id UUID PRIMARY KEY, org_id UUID REFERENCES orgs(id));
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY projects_sel ON projects FOR SELECT TO analyst USING (
+  EXISTS (SELECT 1 FROM orgs o WHERE o.id = projects.org_id AND o.owner_id = current_setting('app.user_id')));
+CREATE TABLE members(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id), user_id TEXT);
+CREATE TABLE notes(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY notes_sel ON notes FOR SELECT USING (
+  EXISTS (SELECT 1 FROM members m WHERE m.project_id = notes.project_id
+          AND m.user_id = current_setting('app.user_id')));
+",
+    );
     assert_model_is_internally_consistent(
-        &translator(ConfidenceLevel::B)
-            .translate(&db)
+        &db.translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .json_model(),
@@ -100,9 +138,30 @@ fn a_layered_model_stays_internally_consistent() {
 /// Two `define` lines for one relation make the DSL unparseable.
 #[test]
 fn no_type_defines_a_relation_twice() {
-    let db = db_of(NO_TYPE_DEFINES_A_RELATION_TWICE_VALID_SCHEMA);
-    let dsl = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE teams(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE teams ENABLE ROW LEVEL SECURITY;
+CREATE POLICY teams_sel ON teams FOR SELECT USING (owner_id = current_setting('app.user_id'));
+CREATE TABLE docs(
+  id UUID PRIMARY KEY,
+  can_select_id TEXT,
+  no_access_id TEXT,
+  owner_id TEXT,
+  teams_id TEXT,
+  team_ref UUID REFERENCES teams(id)
+);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_a_reserved ON docs FOR SELECT USING (can_select_id = current_setting('app.user_id'));
+CREATE POLICY docs_b_deny ON docs FOR UPDATE USING (no_access_id = current_setting('app.user_id'));
+CREATE POLICY docs_c_owner ON docs FOR DELETE USING (owner_id = current_setting('app.user_id'));
+CREATE POLICY docs_d_named ON docs FOR INSERT WITH CHECK (teams_id = current_setting('app.user_id'));
+CREATE POLICY docs_e_parent ON docs FOR SELECT USING (
+  EXISTS (SELECT 1 FROM teams t WHERE t.id = docs.team_ref AND t.owner_id = current_setting('app.user_id')));
+",
+    );
+    let dsl = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -123,8 +182,7 @@ fn no_type_defines_a_relation_twice() {
     }
     assert!(seen.len() > 8, "expected a populated model, got:\n{dsl}");
     assert_model_is_internally_consistent(
-        &translator(ConfidenceLevel::B)
-            .translate(&db)
+        &db.translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .json_model(),
@@ -134,10 +192,18 @@ fn no_type_defines_a_relation_twice() {
 /// A relation no permission can reach needs no tuple query.
 #[test]
 fn no_tuple_query_feeds_a_relation_no_permission_reaches() {
-    let db = db_of(NO_TUPLE_QUERY_FEEDS_A_RELATION_NO_PERMISSION_REACHES_SCHEMA);
+    let db = db_of(
+        r"
+CREATE TABLE t1(id INTEGER PRIMARY KEY, parent_id INTEGER, owner TEXT);
+ALTER TABLE t1 ENABLE ROW LEVEL SECURITY;
+CREATE POLICY t1_own ON t1 FOR SELECT USING (owner = current_setting('app.user_id'));
+CREATE POLICY t1_tree ON t1 FOR SELECT USING (
+  EXISTS (SELECT 1 FROM t1 p WHERE p.id = t1.parent_id AND p.owner = current_setting('app.user_id')));
+",
+    );
     let translator = translator(ConfidenceLevel::B);
-    let dsl = translator
-        .translate(&db)
+    let dsl = db
+        .translate(&translator)
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -150,8 +216,8 @@ fn no_tuple_query_feeds_a_relation_no_permission_reaches() {
         );
     }
 
-    for query in translator
-        .translate(&db)
+    for query in db
+        .translate(&translator)
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .tuple_queries()
@@ -254,7 +320,8 @@ fn expansion_leaves_the_row(
 fn no_relation_is_flagged_decidable_that_leaves_its_own_row() {
     use rls2fga::types::{RecordDerivation, ValueSource};
 
-    let registry_json = DECIDABILITY_REGISTRY;
+    let registry_json =
+        r#"{"auth_current_user_id": {"kind": "current_user_accessor", "returns": "text"}}"#;
     let (mut trues, mut falses) = (0, 0);
 
     for schema in decidability_schemas() {
@@ -411,9 +478,15 @@ fn support_classify(
     ParserDB,
     rls2fga::classifier::function_registry::FunctionRegistry,
 ) {
-    let db = db_of(sql);
-    let (classified, registry) =
-        decidability_translator(registry_json).classify_with_effective_registry(&db);
+    let translator = {
+        rls2fga::translator::TranslatorBuilder::new(caller_deployment())
+            .with_min_confidence(ConfidenceLevel::B)
+            .with_registry_json(registry_json)
+            .expect("the registry parses")
+            .build()
+    };
+    let db = db_of(sql).checked(&translator);
+    let (classified, registry) = translator.classify_with_effective_registry(&db);
     (classified, db, registry)
 }
 
@@ -521,11 +594,7 @@ fn no_type_declares_a_relation_no_permission_names() {
         if let Some(json) = registry_json {
             registry.load_from_json(json).expect("registry parses");
         }
-        let classified = rls2fga::classifier::policy_classifier::classify_policies(
-            &db,
-            &registry,
-            &caller_deployment(),
-        );
+        let (classified, db, _) = support::classify_schema(db, &registry, &caller_deployment());
         let dsl = support::plan_at(classified, &db, &registry, ConfidenceLevel::B).model();
         // Not `assert_model_is_internally_consistent` here: its tupleset-assignability
         // rule is stricter than `OpenFGA` v1.11.6, which accepts this fixture's model
@@ -573,9 +642,15 @@ fn relation_names_definitions_use(dsl: &str) -> std::collections::BTreeSet<Strin
 /// nothing either.
 #[test]
 fn the_denial_admits_nobody_and_nobody_reaches_nothing() {
-    let db = db_of(THE_DENIAL_ADMITS_NOBODY_AND_NOBODY_REACHES_NOTHING_SCHEMA);
-    let dsl = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_read ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
+",
+    );
+    let dsl = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -651,17 +726,12 @@ fn assert_consistent_without_each_flag_in_shard(shard: usize) {
                 variant.push_str(line);
                 variant.push('\n');
             }
-            // The deployment resolves against the variant, so the variant carries the
-            // deployment's roles.
-            let Ok(db) = rls2fga::parser::sql_parser::parse_schema(&format!("{ROLES}{variant}"))
-            else {
+            let declarations = support::fixture_bootstrap::declarations(&fixture);
+            let Ok(db) = Schema::parse(&format!("{declarations}{variant}")) else {
                 continue;
             };
-            let classified = rls2fga::classifier::policy_classifier::classify_policies(
-                &db,
-                &registry,
-                &fixture_deployment(&fixture),
-            );
+            let (classified, db, _) =
+                support::classify_schema(db, &registry, &fixture_deployment(&fixture));
             let outputs = support::plan_at(classified, &db, &registry, ConfidenceLevel::D);
             assert_model_is_internally_consistent(&outputs.json_model());
         }
@@ -688,153 +758,13 @@ fn every_fixture_stays_consistent_without_one_row_security_flag_in_shard_3() {
     assert_consistent_without_each_flag_in_shard(3);
 }
 
-const NO_TUPLE_QUERY_FEEDS_A_RELATION_NO_PERMISSION_REACHES_SCHEMA: &str = r"
-CREATE TABLE t1(id INTEGER PRIMARY KEY, parent_id INTEGER, owner TEXT);
-ALTER TABLE t1 ENABLE ROW LEVEL SECURITY;
-CREATE POLICY t1_own ON t1 FOR SELECT USING (owner = current_setting('app.user_id'));
-CREATE POLICY t1_tree ON t1 FOR SELECT USING (
-  EXISTS (SELECT 1 FROM t1 p WHERE p.id = t1.parent_id AND p.owner = current_setting('app.user_id')));
-";
-
-const THE_DENIAL_ADMITS_NOBODY_AND_NOBODY_REACHES_NOTHING_SCHEMA: &str = r"
-CREATE TABLE docs(id TEXT PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_read ON docs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-";
-
-const DECIDABILITY_REGISTRY: &str =
-    r#"{"auth_current_user_id": {"kind": "current_user_accessor", "returns": "text"}}"#;
-
-fn decidability_translator(registry_json: &str) -> rls2fga::translator::Translator {
-    rls2fga::translator::TranslatorBuilder::new(caller_deployment())
-        .with_min_confidence(ConfidenceLevel::B)
-        .with_registry_json(registry_json)
-        .expect("the registry parses")
-        .build()
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
-    let mut cases = Vec::new();
-    let mut add = |name: String, schema: &str, translator| {
-        cases.push(support::catalog::CatalogCase {
-            name: format!("footgun_model_shape::{name}"),
-            schema: format!("{ROLES}{schema}"),
-            translator,
-            session_time_zone: None,
-        });
-    };
-    add(
-        "json_model_declares_the_same_relations_as_the_dsl".to_string(),
-        JSON_MODEL_DECLARES_THE_SAME_RELATIONS_AS_THE_DSL_VALID_SCHEMA,
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "a_layered_model_stays_internally_consistent".to_string(),
-        A_LAYERED_MODEL_STAYS_INTERNALLY_CONSISTENT_VALID_SCHEMA,
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "no_type_defines_a_relation_twice".to_string(),
-        NO_TYPE_DEFINES_A_RELATION_TWICE_VALID_SCHEMA,
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "no_userset_references_an_undefined_relation".to_string(),
-        &support::footgun::valid_overlength_name_schema(None),
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "no_tuple_query_feeds_a_relation_no_permission_reaches".to_string(),
-        NO_TUPLE_QUERY_FEEDS_A_RELATION_NO_PERMISSION_REACHES_SCHEMA,
-        translator(ConfidenceLevel::B),
-    );
-    add(
-        "the_denial_admits_nobody_and_nobody_reaches_nothing".to_string(),
-        THE_DENIAL_ADMITS_NOBODY_AND_NOBODY_REACHES_NOTHING_SCHEMA,
-        translator(ConfidenceLevel::B),
-    );
-    for (index, schema) in decidability_schemas().into_iter().enumerate() {
-        add(
-            format!("decidability_registered_{index}"),
-            &schema,
-            decidability_translator(DECIDABILITY_REGISTRY),
-        );
-        add(
-            format!("decidability_unregistered_{index}"),
-            &schema,
-            decidability_translator("{}"),
-        );
-    }
-    cases
-}
-
-const JSON_MODEL_DECLARES_THE_SAME_RELATIONS_AS_THE_DSL_VALID_SCHEMA: &str = r"
-CREATE ROLE analyst;
-CREATE SCHEMA aaa;
-CREATE SCHEMA zzz;
-CREATE TABLE aaa.projects(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE aaa.projects ENABLE ROW LEVEL SECURITY;
-CREATE POLICY aaa_sel ON aaa.projects FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE TABLE zzz.projects(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE zzz.projects ENABLE ROW LEVEL SECURITY;
-CREATE POLICY zzz_sel ON zzz.projects FOR SELECT TO analyst USING (owner_id = current_setting('app.user_id'));
-CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES zzz.projects(id), is_public BOOLEAN);
-ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tasks_all ON tasks FOR ALL USING (
-  EXISTS (SELECT 1 FROM zzz.projects p
-          WHERE p.id = tasks.project_id AND p.owner_id = current_setting('app.user_id')));
-CREATE POLICY tasks_public ON tasks FOR SELECT USING (is_public = TRUE);
-CREATE TABLE audit(id UUID PRIMARY KEY);
-ALTER TABLE audit ENABLE ROW LEVEL SECURITY;
-";
-
-const A_LAYERED_MODEL_STAYS_INTERNALLY_CONSISTENT_VALID_SCHEMA: &str = r"
-CREATE ROLE analyst;
-CREATE TABLE orgs(id UUID PRIMARY KEY, owner_id TEXT, is_public BOOLEAN);
-ALTER TABLE orgs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY orgs_own ON orgs FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY orgs_pub ON orgs FOR SELECT USING (is_public = TRUE);
-CREATE TABLE projects(id UUID PRIMARY KEY, org_id UUID REFERENCES orgs(id));
-ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
-CREATE POLICY projects_sel ON projects FOR SELECT TO analyst USING (
-  EXISTS (SELECT 1 FROM orgs o WHERE o.id = projects.org_id AND o.owner_id = current_setting('app.user_id')));
-CREATE TABLE members(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id), user_id TEXT);
-CREATE TABLE notes(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id));
-ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY notes_sel ON notes FOR SELECT USING (
-  EXISTS (SELECT 1 FROM members m WHERE m.project_id = notes.project_id
-          AND m.user_id = current_setting('app.user_id')));
-";
-
-const NO_TYPE_DEFINES_A_RELATION_TWICE_VALID_SCHEMA: &str = r"
-CREATE TABLE teams(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE teams ENABLE ROW LEVEL SECURITY;
-CREATE POLICY teams_sel ON teams FOR SELECT USING (owner_id = current_setting('app.user_id'));
-CREATE TABLE docs(
-  id UUID PRIMARY KEY,
-  can_select_id TEXT,
-  no_access_id TEXT,
-  owner_id TEXT,
-  teams_id TEXT,
-  team_ref UUID REFERENCES teams(id)
-);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_a_reserved ON docs FOR SELECT USING (can_select_id = current_setting('app.user_id'));
-CREATE POLICY docs_b_deny ON docs FOR UPDATE USING (no_access_id = current_setting('app.user_id'));
-CREATE POLICY docs_c_owner ON docs FOR DELETE USING (owner_id = current_setting('app.user_id'));
-CREATE POLICY docs_d_named ON docs FOR INSERT WITH CHECK (teams_id = current_setting('app.user_id'));
-CREATE POLICY docs_e_parent ON docs FOR SELECT USING (
-  EXISTS (SELECT 1 FROM teams t WHERE t.id = docs.team_ref AND t.owner_id = current_setting('app.user_id')));
-";
-
 fn assert_uuid_text_rejected(schema: &str) {
-    let parsed = rls2fga::parser::sql_parser::parse_schema(&format!("{ROLES}{schema}"));
+    let parsed = rejected(&format!("{ROLES}{schema}"));
     assert!(matches!(
         parsed,
-        Err(rls2fga::parser::sql_parser::SchemaError::Schema(
+        rls2fga::parser::sql_parser::SchemaError::Schema(
             sql_traits::errors::Error::UnresolvedOperator { operator_name, operand_types, .. }
-        )) if operator_name.as_ref() == "=" && operand_types.iter().map(AsRef::as_ref).eq(["uuid", "text"])
+        ) if operator_name.as_ref() == "=" && operand_types.iter().map(AsRef::as_ref).eq(["uuid", "text"])
     ));
 }
 

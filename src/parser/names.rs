@@ -355,6 +355,23 @@ where
     resolve_table_id(db, name).map_or_else(|| name.to_string(), |table| table.to_string())
 }
 
+/// A named collation in a message, by the stored identity it resolved to with every part
+/// quoted so each catalog spelling of it reads the same, and as written where it resolved to
+/// no schema.
+pub(crate) fn displayed_collation(named: &sql_traits::traits::NamedColumnCollation<'_>) -> String {
+    let Some((identity, schema)) = named
+        .postgres_resolution()
+        .and_then(|identity| identity.schema().map(|schema| (identity, schema)))
+    else {
+        return named.name().to_string();
+    };
+    let name = stored_identifier(identity.name(), identity.name_is_quoted());
+    let schema = stored_identifier(schema, identity.schema_is_quoted());
+    sql_traits::structs::TargetName::new(&name, true)
+        .with_schema(&schema, true)
+        .to_string()
+}
+
 /// Resolve an identity in its own schema, independently of the session search path.
 pub(crate) fn lookup_table_id<'db, DB>(
     db: &'db DB,

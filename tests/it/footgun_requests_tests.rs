@@ -27,8 +27,17 @@ use crate::support::footgun::{
 /// user exactly like the single-argument form.
 #[test]
 fn current_setting_with_missing_ok_infers_a_current_user_accessor() {
-    let db = db_of(MISSING_OK_ACCESSOR);
-    let classified = translator(ConfidenceLevel::A).classify(&db);
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE FUNCTION app_user_id() RETURNS TEXT
+    LANGUAGE sql STABLE
+    AS 'SELECT current_setting(''app.current_user_id'', true)';
+CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = app_user_id());
+",
+    );
+    let classified = db.classify(&translator(ConfidenceLevel::A));
     let [policy] = classified.as_slice() else {
         panic!("expected exactly one classified policy");
     };
@@ -44,9 +53,9 @@ fn current_setting_with_missing_ok_infers_a_current_user_accessor() {
 
 /// Extract the relation each wildcard tuple query writes, paired with whether the
 /// query is gated by a row predicate beyond the key `NOT NULL` guards.
-fn wildcard_query_relations(db: &rls2fga::parser::sql_parser::ParserDB) -> Vec<(String, bool)> {
-    let translation = translator(ConfidenceLevel::B)
-        .translate(db)
+fn wildcard_query_relations(db: &crate::support::catalog::Schema) -> Vec<(String, bool)> {
+    let translation = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan");
     let outputs = translation.outputs_accepting_gaps();
     outputs
@@ -94,7 +103,12 @@ fn one_ungated_and_one_gated(queries: &[(String, bool)]) -> (String, String) {
 /// barrier vanishes.
 #[test]
 fn a_restrictive_flag_barrier_survives_a_permissive_true() {
-    let db = db_of(FLAG_BARRIER);
+    let db = db_of(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, is_public BOOLEAN NOT NULL DEFAULT false);
+     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY p ON docs FOR SELECT USING (true);
+     CREATE POLICY r ON docs AS RESTRICTIVE FOR SELECT USING (is_public);",
+    );
     let queries = wildcard_query_relations(&db);
     let (everyone, flagged) = one_ungated_and_one_gated(&queries);
     assert_ne!(
@@ -107,9 +121,14 @@ fn a_restrictive_flag_barrier_survives_a_permissive_true() {
 /// grant through different predicates, so they need different relations.
 #[test]
 fn a_cross_command_true_does_not_widen_the_flag_gated_select() {
-    let db = db_of(CROSS_COMMAND_FLAG);
-    let translation = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, is_public BOOLEAN NOT NULL DEFAULT false);
+     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY s ON docs FOR SELECT USING (is_public);
+     CREATE POLICY d ON docs FOR DELETE USING (true);",
+    );
+    let translation = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan");
     let dsl = translation.outputs_accepting_gaps().model();
     let can_select = relation_definition(&dsl, "docs", "can_select").expect("can_select defined");
@@ -138,9 +157,14 @@ fn a_cross_command_true_does_not_widen_the_flag_gated_select() {
 /// relation and one query is correct and the dedup must survive the split.
 #[test]
 fn the_same_flag_on_two_commands_shares_one_relation_and_one_query() {
-    let db = db_of(SHARED_FLAG);
-    let translation = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, is_public BOOLEAN NOT NULL DEFAULT false);
+     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY s ON docs FOR SELECT USING (is_public);
+     CREATE POLICY d ON docs FOR DELETE USING (is_public);",
+    );
+    let translation = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan");
     let dsl = translation.outputs_accepting_gaps().model();
     assert_eq!(
@@ -160,7 +184,11 @@ fn the_same_flag_on_two_commands_shares_one_relation_and_one_query() {
 /// needs its own relation or the wider guard's tuples satisfy the narrower arm.
 #[test]
 fn two_guards_in_one_or_policy_mint_two_distinct_gates() {
-    let db = db_of(OR_GUARDS);
+    let db = db_of(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, status TEXT, priority INTEGER);
+     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY p ON docs FOR SELECT USING (status = 'published' OR priority >= 3);",
+    );
     let queries = wildcard_query_relations(&db);
     let [(first, true), (second, true)] = queries.as_slice() else {
         panic!("expected two gated wildcard queries, got: {queries:?}");
@@ -177,22 +205,22 @@ fn two_guards_in_one_or_policy_mint_two_distinct_gates() {
 fn a_restrictive_clause_never_drops_an_attribute_conjunct() {
     let schema = |restriction: &str| {
         assert!(matches!(
-            rls2fga::parser::sql_parser::parse_schema(&format!(
+            crate::support::catalog::rejected(&format!(
                 "{}{}",
                 crate::support::deployment::ROLES,
                 invalid_restriction_schema(restriction)
             )),
-            Err(rls2fga::parser::sql_parser::SchemaError::Schema(
+            rls2fga::parser::sql_parser::SchemaError::Schema(
                 sql_traits::errors::Error::UnresolvedOperator { .. }
-            ))
+            )
         ));
         restriction_schema(restriction)
     };
     let body = |restriction: &str| {
         // At a stricter threshold the policy is dropped and the deny-fill hides this.
         let db = db_of(&schema(restriction));
-        let model = translator(ConfidenceLevel::C)
-            .translate(&db)
+        let model = db
+            .translate(&translator(ConfidenceLevel::C))
             .expect("translation should plan")
             .outputs_accepting_gaps();
         relation_definition(&model.model(), "docs", "can_select")
@@ -237,8 +265,8 @@ fn a_restrictive_clause_never_drops_an_attribute_conjunct() {
     let db = db_of(&schema(
         "title LIKE 'draft%' AND tenant_id = current_setting('app.user_id', true)",
     ));
-    let model = translator(ConfidenceLevel::C)
-        .translate(&db)
+    let model = db
+        .translate(&translator(ConfidenceLevel::C))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let notes: Vec<String> = model
@@ -262,10 +290,10 @@ fn a_restrictive_clause_never_drops_an_attribute_conjunct() {
 #[test]
 fn pattern_match_spellings_keep_identical_restriction_reports() {
     let translator = translator(ConfidenceLevel::C);
-    for (keyword, operator) in PATTERN_MATCH_OPERATORS {
+    for (keyword, operator) in [("LIKE", "~~"), ("ILIKE", "~~*")] {
         let expected = pattern_restrictions(keyword, "'draft%'").map(|restriction| {
-            let output = translator
-                .translate(&db_of(&restriction_schema(&restriction)))
+            let output = db_of(&restriction_schema(&restriction))
+                .translate(&translator)
                 .expect("translation should plan")
                 .outputs_accepting_gaps();
             (output.model(), output.report())
@@ -274,8 +302,8 @@ fn pattern_match_spellings_keep_identical_restriction_reports() {
             for ((expected_model, expected_report), restriction) in
                 expected.iter().zip(pattern_restrictions(operator, pattern))
             {
-                let output = translator
-                    .translate(&db_of(&restriction_schema(&restriction)))
+                let output = db_of(&restriction_schema(&restriction))
+                    .translate(&translator)
                     .expect("translation should plan")
                     .outputs_accepting_gaps();
                 assert_eq!(&output.model(), expected_model, "{restriction}");
@@ -290,8 +318,8 @@ fn pattern_match_spellings_keep_identical_restriction_reports() {
 #[test]
 fn security_definer_current_user_is_not_the_caller() {
     let db = db_of(DEFINER_ACCESSOR);
-    let model = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let model = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     assert_eq!(
@@ -307,8 +335,16 @@ fn security_definer_current_user_is_not_the_caller() {
 #[test]
 fn an_explicitly_registered_accessor_outranks_its_security_mode() {
     let db = db_of(DEFINER_ACCESSOR);
-    let model = registered_accessor_translator()
-        .translate(&db)
+    let model = db
+        .translate(
+            &translator_builder()
+                .with_registry_json(
+                    r#"{"app_uid": {"kind": "current_user_accessor", "returns": "text"}}"#,
+                )
+                .expect("registry should parse")
+                .with_min_confidence(ConfidenceLevel::B)
+                .build(),
+        )
         .expect("translation should plan")
         .outputs_accepting_gaps();
 
@@ -333,8 +369,8 @@ fn an_explicitly_registered_accessor_outranks_its_security_mode() {
 #[test]
 fn an_owner_bound_accessor_is_reported_by_name() {
     let db = db_of(DEFINER_ACCESSOR);
-    let model = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let model = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     assert!(
@@ -349,9 +385,19 @@ fn an_owner_bound_accessor_is_reported_by_name() {
 
 #[test]
 fn owner_bound_accessor_quote_identity_does_not_block_other_function() {
-    let db = db_of(QUOTED_ACCESSOR);
-    let model = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r#"
+CREATE TABLE docs(id UUID PRIMARY KEY);
+CREATE FUNCTION "UID"() RETURNS TEXT LANGUAGE sql SECURITY DEFINER
+  AS 'SELECT current_user::text';
+CREATE FUNCTION uid(value UUID) RETURNS BOOLEAN LANGUAGE sql
+  AS 'SELECT true';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_sel ON docs FOR SELECT USING (uid(id));
+"#,
+    );
+    let model = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
 
@@ -368,9 +414,16 @@ fn owner_bound_accessor_quote_identity_does_not_block_other_function() {
 #[test]
 fn security_invoker_current_user_is_not_the_caller() {
     let can_select = |using: &str| {
-        let db = db_of(&invoker_schema(using));
-        let model = translator(ConfidenceLevel::B)
-            .translate(&db)
+        let db = db_of(&format!(
+            r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+CREATE FUNCTION app_uid() RETURNS TEXT LANGUAGE sql AS 'SELECT current_user::text';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_own ON docs FOR SELECT USING ({using});
+"
+        ));
+        let model = db
+            .translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .model();
@@ -393,9 +446,17 @@ fn security_invoker_current_user_is_not_the_caller() {
 /// `SECURITY DEFINER` body reading one still identifies the caller.
 #[test]
 fn security_definer_current_setting_still_identifies_the_caller() {
-    let db = db_of(DEFINER_SETTING);
-    let model = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+CREATE FUNCTION app_uid() RETURNS TEXT LANGUAGE sql SECURITY DEFINER
+  AS 'SELECT current_setting(''app.current_user_id'')';
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = app_uid());
+",
+    );
+    let model = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     assert_eq!(
@@ -420,16 +481,19 @@ fn caller_listed_in_an_array_column_is_a_relationship_not_a_refusal() {
         "ARRAY[current_setting('app.user_id', true)] <@ editors",
         "ARRAY[current_setting('app.user_id', true)] && editors",
     ] {
-        let db = db_of(&editors_schema(clause));
+        let db = db_of(&format!(
+            "CREATE TABLE public.docs(id UUID PRIMARY KEY, editors TEXT[]);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY docs_editors ON docs FOR SELECT USING ({clause});"
+        ));
         let translator = translator(ConfidenceLevel::B);
-        let dsl = translator
-            .translate(&db)
+        let dsl = db
+            .translate(&translator)
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .model();
         let rendered = format_tuples(
-            translator
-                .translate(&db)
+            db.translate(&translator)
                 .expect("translation should plan")
                 .outputs_accepting_gaps()
                 .tuple_queries(),
@@ -484,8 +548,7 @@ fn any_over_a_subquery_is_never_expanded_as_an_array_column() {
         let db = db_of(&members_schema(clause));
         let translator = translator(ConfidenceLevel::B);
         let rendered = format_tuples(
-            translator
-                .translate(&db)
+            db.translate(&translator)
                 .expect("translation should plan")
                 .outputs_accepting_gaps()
                 .tuple_queries(),
@@ -507,8 +570,7 @@ fn any_over_a_subquery_is_never_expanded_as_an_array_column() {
     ));
     let translator = translator(ConfidenceLevel::B);
     let rendered = format_tuples(
-        translator
-            .translate(&db)
+        db.translate(&translator)
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .tuple_queries(),
@@ -532,16 +594,19 @@ fn caller_named_in_a_jsonb_field_is_ownership_not_a_refusal() {
         "current_setting('app.user_id', true) = data ->> 'owner'",
         "(data ->> 'owner')::text = current_setting('app.user_id', true)",
     ] {
-        let db = db_of(&json_owner_schema(clause));
+        let db = db_of(&format!(
+            "CREATE TABLE public.docs(id UUID PRIMARY KEY, data JSONB);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY docs_json ON docs FOR SELECT USING ({clause});"
+        ));
         let translator = translator(ConfidenceLevel::B);
-        let dsl = translator
-            .translate(&db)
+        let dsl = db
+            .translate(&translator)
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .model();
         let rendered = format_tuples(
-            translator
-                .translate(&db)
+            db.translate(&translator)
                 .expect("translation should plan")
                 .outputs_accepting_gaps()
                 .tuple_queries(),
@@ -566,11 +631,17 @@ fn caller_named_in_a_jsonb_field_is_ownership_not_a_refusal() {
 /// `quote_sql_identifier`, so the key is the remaining injection point.
 #[test]
 fn a_quote_in_a_jsonb_key_cannot_break_out_of_its_literal() {
-    let db = db_of(QUOTED_JSON_KEY);
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, data JSONB);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_json ON docs FOR SELECT
+  USING (data ->> 'ow''ner' = current_setting('app.user_id', true));
+",
+    );
     let translator = translator(ConfidenceLevel::B);
     let rendered = format_tuples(
-        translator
-            .translate(&db)
+        db.translate(&translator)
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .tuple_queries(),
@@ -592,11 +663,14 @@ fn a_quote_in_a_jsonb_key_cannot_break_out_of_its_literal() {
 /// document-held guard keeps the relationship half beside a runtime-enforcement note.
 #[test]
 fn a_jsonb_or_array_attribute_guard_keeps_the_relationship_it_guards() {
-    let plain_db = db_of(PLAIN_ATTRIBUTE_GUARD);
+    let plain_db = db_of("CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, data JSONB, tags TEXT[], status TEXT);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY docs_hybrid ON docs FOR SELECT
+           USING (owner_id = current_setting('app.user_id', true) AND status = 'published');");
     assert_eq!(
         relation_definition(
-            &translator(ConfidenceLevel::C)
-                .translate(&plain_db)
+            &plain_db
+                .translate(&translator(ConfidenceLevel::C))
                 .expect("translation should plan")
                 .outputs_accepting_gaps()
                 .model(),
@@ -615,18 +689,23 @@ fn a_jsonb_or_array_attribute_guard_keeps_the_relationship_it_guards() {
         "tags @> ARRAY['x']",
     ] {
         assert!(matches!(
-            rls2fga::parser::sql_parser::parse_schema(&format!(
+            crate::support::catalog::rejected(&format!(
                 "{}{}",
                 crate::support::deployment::ROLES,
                 invalid_document_guard_schema(guard)
             )),
-            Err(rls2fga::parser::sql_parser::SchemaError::Schema(
+            rls2fga::parser::sql_parser::SchemaError::Schema(
                 sql_traits::errors::Error::UnresolvedOperator { .. }
-            ))
+            )
         ));
-        let db = db_of(&document_guard_schema(guard));
-        let outputs = translator(ConfidenceLevel::C)
-            .translate(&db)
+        let db = db_of(&format!(
+            "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, data JSONB, tags TEXT[], status TEXT);
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY docs_hybrid ON docs FOR SELECT
+               USING (owner_id = current_setting('app.user_id', true) AND {guard});"
+    ));
+        let outputs = db
+            .translate(&translator(ConfidenceLevel::C))
             .expect("translation should plan")
             .outputs_accepting_gaps();
         let dsl = outputs.model();
@@ -653,9 +732,16 @@ fn a_jsonb_or_array_attribute_guard_keeps_the_relationship_it_guards() {
 /// they are now enforcing themselves.
 #[test]
 fn a_dropped_jsonb_attribute_guard_names_the_field_it_stopped_checking() {
-    let db = db_of(JSON_ATTRIBUTE_GUARD);
-    let model = translator(ConfidenceLevel::C)
-        .translate(&db)
+    let db = db_of(
+        r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, data JSONB);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_hybrid ON docs FOR SELECT
+  USING (owner_id = current_setting('app.user_id', true) AND data ->> 'status' = 'published');
+",
+    );
+    let model = db
+        .translate(&translator(ConfidenceLevel::C))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let messages: Vec<String> = model.notes().iter().map(TranslationNote::message).collect();
@@ -671,7 +757,14 @@ fn a_dropped_jsonb_attribute_guard_names_the_field_it_stopped_checking() {
 /// tuple query then qualifies rows the way the flag's query already does.
 #[test]
 fn an_attribute_guard_over_a_literal_grants_the_rows_it_admits() {
-    let schema = article_guard_schema;
+    let schema = |clause: &str| {
+        format!(
+            "CREATE TABLE public.articles(id UUID PRIMARY KEY, status TEXT, priority INT, \
+         is_public BOOLEAN NOT NULL DEFAULT FALSE);\n\
+         ALTER TABLE articles ENABLE ROW LEVEL SECURITY;\n\
+         CREATE POLICY articles_sel ON articles FOR SELECT USING ({clause});\n"
+        )
+    };
 
     // The boolean flag is the shape this generalises, so it is the reference.
     let (flag_dsl, flag_tuples) = translation(&schema("is_public = TRUE"));
@@ -733,7 +826,14 @@ fn an_attribute_guard_over_a_literal_grants_the_rows_it_admits() {
 fn only_a_literal_constant_earns_the_attribute_wildcard() {
     use rls2fga::classifier::recognizers::attribute_literal_predicate;
 
-    let schema = article_clock_schema;
+    let schema = |clause: &str| {
+        format!(
+            "CREATE TABLE public.articles(id UUID PRIMARY KEY, status TEXT, owner_id TEXT, \
+         expires_at TIMESTAMPTZ);\n\
+         ALTER TABLE articles ENABLE ROW LEVEL SECURITY;\n\
+         CREATE POLICY articles_sel ON articles FOR SELECT USING ({clause});\n"
+        )
+    };
 
     for clause in [
         // The clock decides these, not the row, so a static tuple computed once would
@@ -777,12 +877,11 @@ fn only_a_literal_constant_earns_the_attribute_wildcard() {
 
     // And the recognizer itself refuses anything that is not a literal, which is what
     // the emission depends on.
-    assert!(rls2fga::parser::sql_parser::parse_schema(&format!(
+    crate::support::catalog::rejected(&format!(
         "{}{}",
         crate::support::deployment::ROLES,
         schema("status > now()")
-    ))
-    .is_err());
+    ));
     for clause in [
         "status = current_setting('app.user_id', true)",
         "expires_at > now()",
@@ -802,12 +901,13 @@ fn only_a_literal_constant_earns_the_attribute_wildcard() {
 fn parse_using_expr(schema: &str) -> sqlparser::ast::Expr {
     use rls2fga::parser::sql_parser::{DatabaseLike, PolicyLike};
 
-    let db = db_of(schema);
+    let schema = db_of(schema);
+    let db = schema.db();
     let expr = db
         .policies()
         .next()
         .expect("the schema declares one policy")
-        .using_expression(&db)
+        .using_expression(db)
         .expect("the policy's literals read")
         .expect("the policy stores a USING clause")
         .clone();
@@ -819,7 +919,9 @@ fn parse_using_expr(schema: &str) -> sqlparser::ast::Expr {
 /// the value against itself.
 #[test]
 fn a_column_named_after_the_request_parameter_keeps_its_own_condition_parameter() {
-    let schema = CLOCK_COLUMN_COLLISION;
+    let schema = "CREATE TABLE public.jobs(id UUID PRIMARY KEY, request_time TIMESTAMPTZ);\n\
+     ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;\n\
+     CREATE POLICY jobs_sel ON jobs FOR SELECT USING (request_time > now());\n";
 
     let (dsl, tuples) = translation(schema);
 
@@ -867,11 +969,13 @@ fn a_column_named_after_the_request_parameter_keeps_its_own_condition_parameter(
 /// time, so a deployment with its own convention configures it.
 #[test]
 fn the_request_time_parameter_name_is_configurable() {
-    let schema = JOB_CLOCK;
+    let schema = "CREATE TABLE jobs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);\n\
+     ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;\n\
+     CREATE POLICY jobs_sel ON jobs FOR SELECT USING (expires_at > now());\n";
     let db = db_of(schema);
 
-    let default_dsl = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let default_dsl = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -880,9 +984,13 @@ fn the_request_time_parameter_name_is_configurable() {
         "the default name is request_time:\n{default_dsl}"
     );
 
-    let configured = configured_clock_translator();
-    let dsl = configured
-        .translate(&db)
+    let configured = TranslatorBuilder::new(caller_deployment())
+        .with_min_confidence(ConfidenceLevel::B)
+        .with_request_time_parameter("as_of")
+        .expect("as_of is a valid parameter")
+        .build();
+    let dsl = db
+        .translate(&configured)
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -908,7 +1016,13 @@ fn the_request_time_parameter_name_is_configurable() {
 /// time zone, and the loader's session decides it while the reader's differs.
 #[test]
 fn only_a_zoned_timestamp_column_earns_a_condition_parameter() {
-    let schema = timestamp_column_schema;
+    let schema = |column_type: &str| {
+        format!(
+            "CREATE TABLE public.docs(id UUID PRIMARY KEY, expires_at {column_type});\n\
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+         CREATE POLICY docs_sel ON docs FOR SELECT USING (expires_at > now());\n"
+        )
+    };
 
     for zoneless in ["DATE", "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE"] {
         let (dsl, tuples) = translation(&schema(zoneless));
@@ -951,7 +1065,14 @@ fn case_distinct_stored_columns_keep_their_declared_types() {
         r#"foo TEXT, "Foo" TIMESTAMPTZ"#,
         r#""Foo" TIMESTAMPTZ, foo TEXT"#,
     ] {
-        let schema = case_distinct_schema(columns);
+        let schema = format!(
+            r#"
+CREATE TABLE public.docs(id UUID PRIMARY KEY, {columns});
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY text_guard ON docs FOR SELECT USING (foo = 'active');
+CREATE POLICY clock_guard ON docs FOR SELECT USING ("Foo" > now());
+"#
+        );
         let (dsl, tuples) = translation(&schema);
 
         assert!(
@@ -1128,7 +1249,11 @@ fn a_fixed_temporal_offset_rides_the_request_clock_as_a_duration() {
             "request_time - duration(\"1h\")",
         ),
     ] {
-        let schema = public_offset_schema(offset_sql);
+        let schema = format!(
+            "CREATE TABLE public.docs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);\n\
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+         CREATE POLICY docs_sel ON docs FOR SELECT USING (expires_at > {offset_sql});\n"
+        );
         let (dsl, tuples) = translation(&schema);
         assert!(
             dsl.contains(&format!("expires_at > {offset_cel}")),
@@ -1199,8 +1324,22 @@ fn an_offset_no_threshold_follows_falls_closed_naming_why() {
             format!("expires_at BETWEEN now() - {interval_sql} AND now()"),
         ] {
             let schema = clock_predicate_schema(&predicate);
-            let outputs = translator(ConfidenceLevel::B)
-                .translate(&db_of(&schema))
+            let database = db_of(&schema);
+            let database = if matches!(
+                interval_sql,
+                "interval '1' day(3)"
+                    | "interval '1' minute to hour"
+                    | "interval 1 hour"
+                    | "interval 'fortnight'"
+                    | "'fortnight'::interval"
+                    | "now()::interval"
+            ) {
+                database.parser_only("Interval syntax, input, or cast is invalid")
+            } else {
+                database
+            };
+            let outputs = database
+                .translate(&translator(ConfidenceLevel::B))
                 .expect("translation should plan")
                 .outputs_accepting_gaps();
             let dsl = outputs.model();
@@ -1342,9 +1481,25 @@ fn a_cast_that_can_change_a_compared_value_falls_closed_naming_it() {
         ),
     ] {
         let reason = format!("is cast to {cast}, which can change the value");
-        let schema = cast_refusal_schema(guard);
-        let outputs = translator(ConfidenceLevel::B)
-            .translate(&db_of(&schema))
+        let schema = format!(
+            "{CAST_GUARDED}CREATE POLICY p ON docs FOR SELECT USING ({guard});\n\
+         CREATE POLICY q ON docs FOR UPDATE USING \
+         (owner_id = current_setting('app.user_id', true) AND {guard});\n"
+        );
+        let database = db_of(&schema);
+        let database = if matches!(
+            guard,
+            "level >= '2.5'::int"
+                | "code = 'ab'::varchar(MAX)"
+                | "code = 'ab'::bpchar(MAX)"
+                | "level >= 1::numeric(0,0)"
+        ) {
+            database.parser_only("Integer literal or type modifier is invalid")
+        } else {
+            database
+        };
+        let outputs = database
+            .translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps();
         let dsl = outputs.model();
@@ -1497,8 +1652,8 @@ fn a_literal_cast_to_its_columns_own_type_translates() {
         "expires_at BETWEEN '2026-01-01 00:00:00+00' AND '2026-02-01 00:00:00+00'",
         "day_on IS DISTINCT FROM '2026-01-01'",
     ] {
-        let report = translator(ConfidenceLevel::B)
-            .translate(&db_of(&temporal_guard_schema(guard)))
+        let report = db_of(&temporal_guard_schema(guard))
+            .translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .report();
@@ -1570,8 +1725,8 @@ fn two_tables_reusing_one_policy_name_get_their_own_condition() {
         &std::fs::read_to_string("tests/fixtures/shared_policy_name/input.sql")
             .expect("the shared_policy_name fixture is readable"),
     );
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let dsl = outputs.model();
@@ -1650,14 +1805,24 @@ fn row_subject_columns(shapes: &[RelationShapes]) -> Vec<(RelationName, ColumnNa
 /// spells the call inline undecidable.
 #[test]
 fn only_a_named_setting_key_becomes_a_user_subject() {
-    let owner_sql = NAMED_OWNER;
-    let tenant_sql = UNNAMED_TENANT;
-    let translator = named_caller_translator();
+    let owner_sql = r"
+CREATE TABLE notes(id INTEGER PRIMARY KEY, owner TEXT);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY notes_p ON notes USING (owner = current_setting('app.user_id', true));
+";
+    let tenant_sql = r"
+CREATE TABLE rows_(id INTEGER PRIMARY KEY, tenant_id TEXT);
+ALTER TABLE rows_ ENABLE ROW LEVEL SECURITY;
+CREATE POLICY rows_p ON rows_ USING (tenant_id = current_setting('app.tenant_id', true));
+";
+    let translator = TranslatorBuilder::new(deployment([caller("app.user_id")]))
+        .with_min_confidence(ConfidenceLevel::B)
+        .build();
 
     let owner_db = db_of(owner_sql);
     let granted = row_subject_columns(
-        translator
-            .translate(&owner_db)
+        owner_db
+            .translate(&translator)
             .expect("translation should plan")
             .relations(),
     );
@@ -1673,8 +1838,8 @@ fn only_a_named_setting_key_becomes_a_user_subject() {
     }
 
     let tenant_db = db_of(tenant_sql);
-    let translation = translator
-        .translate(&tenant_db)
+    let translation = tenant_db
+        .translate(&translator)
         .expect("translation should plan");
     let tenant_relations = translation.relations();
     assert!(
@@ -1689,33 +1854,7 @@ fn only_a_named_setting_key_becomes_a_user_subject() {
 /// loader's own session and load nothing.
 #[test]
 fn a_named_key_read_inline_reaches_every_recognizer_and_leaves_the_loader_clean() {
-    let cases = inline_recognizer_schemas();
-    for (label, sql) in cases {
-        let db = db_of(sql);
-        let outputs = translator(ConfidenceLevel::B)
-            .translate(&db)
-            .expect("translation should plan")
-            .outputs_accepting_gaps();
-        let dsl = outputs.model();
-        assert!(
-            !relation_denies(&dsl, "docs", "can_select"),
-            "{label}: the named key is the caller, so reads are not denied:\n{dsl}"
-        );
-        let queries = outputs.tuple_queries();
-        assert!(
-            !queries.is_empty(),
-            "{label}: a granting relation needs tuples to grant through:\n{dsl}"
-        );
-        let tuples = format_tuples(queries);
-        assert!(
-            !tuples.contains("current_setting"),
-            "{label}: the loader reads rows, not the caller's own session:\n{tuples}"
-        );
-    }
-}
-
-fn inline_recognizer_schemas() -> [(&'static str, &'static str); 4] {
-    [
+    let cases = [
         (
             "ownership",
             r"
@@ -1752,7 +1891,29 @@ CREATE POLICY p ON docs FOR SELECT
   USING (data ->> 'owner' = current_setting('app.user_id', true));
 ",
         ),
-    ]
+    ];
+    for (label, sql) in cases {
+        let db = db_of(sql);
+        let outputs = db
+            .translate(&translator(ConfidenceLevel::B))
+            .expect("translation should plan")
+            .outputs_accepting_gaps();
+        let dsl = outputs.model();
+        assert!(
+            !relation_denies(&dsl, "docs", "can_select"),
+            "{label}: the named key is the caller, so reads are not denied:\n{dsl}"
+        );
+        let queries = outputs.tuple_queries();
+        assert!(
+            !queries.is_empty(),
+            "{label}: a granting relation needs tuples to grant through:\n{dsl}"
+        );
+        let tuples = format_tuples(queries);
+        assert!(
+            !tuples.contains("current_setting"),
+            "{label}: the loader reads rows, not the caller's own session:\n{tuples}"
+        );
+    }
 }
 
 /// A scalar subquery in the accessor position is read as the caller, but only when it is
@@ -1761,14 +1922,32 @@ CREATE POLICY p ON docs FOR SELECT
 /// keeps only a column name and would grant the column unconditionally.
 #[test]
 fn a_filtering_accessor_subquery_is_refused_not_read_as_the_caller() {
-    let guarded = FILTERING_ACCESSOR;
-    let bare = BARE_ACCESSOR;
-    let emptied = EMPTY_ACCESSOR;
+    let guarded = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+CREATE TABLE kill_switch(name TEXT PRIMARY KEY, enabled BOOLEAN);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT USING (
+  owner_id = (SELECT current_setting('app.user_id', true)
+              FROM kill_switch WHERE name = 'docs_read' AND enabled)
+);
+";
+    let bare = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+  USING (owner_id = (SELECT current_setting('app.user_id', true)));
+";
+    let emptied = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+  USING (owner_id = (SELECT current_setting('app.user_id', true) LIMIT 0));
+";
 
     for (label, sql) in [("a read of a table", guarded), ("a row limit", emptied)] {
         let db = db_of(sql);
-        let translation = translator(ConfidenceLevel::B)
-            .translate(&db)
+        let translation = db
+            .translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan");
         let relations = translation.relations();
         assert!(
@@ -1778,8 +1957,8 @@ fn a_filtering_accessor_subquery_is_refused_not_read_as_the_caller() {
     }
 
     let db = db_of(bare);
-    let translation = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let translation = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan");
     let relations = translation.relations();
     assert_eq!(
@@ -1800,9 +1979,13 @@ fn a_filtering_accessor_subquery_is_refused_not_read_as_the_caller() {
 #[test]
 fn one_caller_carried_set_written_two_ways_emits_one_model() {
     fn model(clause: &str, preamble: &str, setting: SessionSetting) -> String {
-        let db = db_of(&carried_set_schema(clause, preamble));
-        setting_translator(setting, ConfidenceLevel::B)
-            .translate(&db)
+        let db = db_of(&format!(
+            "CREATE TABLE documents(id UUID PRIMARY KEY, team_id TEXT);\n\
+         {preamble}\
+         ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n\
+         CREATE POLICY p ON documents FOR SELECT USING ({clause});\n"
+        ));
+        db.translate(&setting_translator(setting, ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .model()
@@ -1851,8 +2034,14 @@ fn one_caller_carried_set_written_two_ways_emits_one_model() {
 #[test]
 fn a_set_the_authority_does_not_supply_is_refused() {
     fn classify(preamble: &str, clause: &str, setting: SessionSetting) -> PatternClass {
-        let db = db_of(&refused_set_schema(preamble, clause));
-        setting_translator(setting, ConfidenceLevel::D).classify(&db)[0]
+        let db = db_of(&format!(
+            "CREATE TABLE documents(id UUID PRIMARY KEY, team_id TEXT);\n\
+         CREATE TABLE members(user_id TEXT, team_id TEXT);\n\
+         {preamble}\
+         ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n\
+         CREATE POLICY p ON documents FOR SELECT USING ({clause});\n"
+        ));
+        db.classify(&setting_translator(setting, ConfidenceLevel::D))[0]
             .using_classification()
             .expect("expected a USING classification")
             .pattern
@@ -1870,7 +2059,8 @@ fn a_set_the_authority_does_not_supply_is_refused() {
     );
 
     let from_a_table = classify(
-        TABLE_SET,
+        "CREATE FUNCTION user_teams() RETURNS SETOF TEXT LANGUAGE sql STABLE\n\
+    AS 'SELECT team_id FROM members WHERE user_id = current_setting(''app.teams'', true)';\n",
         "team_id IN (SELECT user_teams())",
         delimited_set("app.teams", ","),
     );
@@ -1888,14 +2078,19 @@ fn a_set_the_authority_does_not_supply_is_refused() {
 /// separator the policy never wrote.
 #[test]
 fn a_list_source_states_no_separator_in_its_caller_contract() {
-    let db = db_of(LIST_SOURCE);
-    let outputs = setting_translator(
-        json_setting("request.jwt.claims", [(&["teams"], json_array())]),
-        ConfidenceLevel::B,
-    )
-    .translate(&db)
-    .expect("translation should plan")
-    .outputs_accepting_gaps();
+    let db = db_of(
+        "CREATE TABLE documents(id UUID PRIMARY KEY, team_id TEXT);\n\
+     ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n\
+     CREATE POLICY p ON documents FOR SELECT USING (team_id IN (SELECT \
+     jsonb_array_elements_text(current_setting('request.jwt.claims')::jsonb -> 'teams')));\n",
+    );
+    let outputs = db
+        .translate(&setting_translator(
+            json_setting("request.jwt.claims", [(&["teams"], json_array())]),
+            ConfidenceLevel::B,
+        ))
+        .expect("translation should plan")
+        .outputs_accepting_gaps();
 
     let contract = outputs
         .notes()
@@ -1921,9 +2116,19 @@ fn a_list_source_states_no_separator_in_its_caller_contract() {
 }
 #[test]
 fn derived_condition_parameter_collisions_are_rejected_model_wide() {
-    let sql = PARAMETER_COLLISION;
+    let sql = r"
+CREATE TABLE left_docs(id UUID PRIMARY KEY, tenant_id TEXT);
+CREATE TABLE right_docs(id UUID PRIMARY KEY, tenant_id TEXT);
+ALTER TABLE left_docs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE right_docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON left_docs FOR SELECT
+    USING (tenant_id = current_setting('a.b_c'));
+CREATE POLICY p ON right_docs FOR SELECT
+    USING (tenant_id = current_setting('a_b.c'));
+";
     let db = db_of(sql);
-    let result = parameter_collision_translator().translate(&db);
+    let result = db
+        .translate(&TranslatorBuilder::new(deployment([scalar("a.b_c"), scalar("a_b.c")])).build());
     assert!(
         result.is_err(),
         "two request sources must not share a parameter"
@@ -1932,9 +2137,15 @@ fn derived_condition_parameter_collisions_are_rejected_model_wide() {
 
 #[test]
 fn session_setting_cannot_alias_request_time_parameter() {
-    let sql = CLOCK_SETTING_COLLISION;
+    let sql = r"
+CREATE TABLE docs(id UUID PRIMARY KEY, tenant_id TEXT);
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON docs FOR SELECT
+    USING (tenant_id = current_setting('request.time'));
+";
     let db = db_of(sql);
-    let result = clock_setting_collision_translator().translate(&db);
+    let result =
+        db.translate(&TranslatorBuilder::new(deployment([scalar("request.time")])).build());
     assert!(
         result.is_err(),
         "a session source must not alias request time"
@@ -1950,140 +2161,12 @@ const CLAIM: &str = "jsonb_array_elements_text(\
 const WRAPPER: &str = "CREATE FUNCTION user_teams() RETURNS SETOF TEXT LANGUAGE sql STABLE\n\
           AS 'SELECT unnest(string_to_array(current_setting(''app.teams'', true), '','')) ';\n";
 
-const MISSING_OK_ACCESSOR: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE FUNCTION app_user_id() RETURNS TEXT
-    LANGUAGE sql STABLE
-    AS 'SELECT current_setting(''app.current_user_id'', true)';
-CREATE POLICY docs_sel ON docs FOR SELECT USING (owner_id = app_user_id());
-";
-const FLAG_BARRIER: &str =
-    "CREATE TABLE docs(id UUID PRIMARY KEY, is_public BOOLEAN NOT NULL DEFAULT false);
-     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-     CREATE POLICY p ON docs FOR SELECT USING (true);
-     CREATE POLICY r ON docs AS RESTRICTIVE FOR SELECT USING (is_public);";
-const CROSS_COMMAND_FLAG: &str =
-    "CREATE TABLE docs(id UUID PRIMARY KEY, is_public BOOLEAN NOT NULL DEFAULT false);
-     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-     CREATE POLICY s ON docs FOR SELECT USING (is_public);
-     CREATE POLICY d ON docs FOR DELETE USING (true);";
-const SHARED_FLAG: &str =
-    "CREATE TABLE docs(id UUID PRIMARY KEY, is_public BOOLEAN NOT NULL DEFAULT false);
-     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-     CREATE POLICY s ON docs FOR SELECT USING (is_public);
-     CREATE POLICY d ON docs FOR DELETE USING (is_public);";
-const OR_GUARDS: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, status TEXT, priority INTEGER);
-     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-     CREATE POLICY p ON docs FOR SELECT USING (status = 'published' OR priority >= 3);";
 const DEFINER_ACCESSOR: &str = r"
 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
 CREATE FUNCTION app_uid() RETURNS TEXT LANGUAGE sql SECURITY DEFINER AS 'SELECT current_user::text';
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = app_uid());
 ";
-const QUOTED_ACCESSOR: &str = r#"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-CREATE FUNCTION "UID"() RETURNS TEXT LANGUAGE sql SECURITY DEFINER
-  AS 'SELECT current_user::text';
-CREATE FUNCTION uid(value UUID) RETURNS BOOLEAN LANGUAGE sql
-  AS 'SELECT true';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_sel ON docs FOR SELECT USING (uid(id));
-"#;
-const DEFINER_SETTING: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-CREATE FUNCTION app_uid() RETURNS TEXT LANGUAGE sql SECURITY DEFINER
-  AS 'SELECT current_setting(''app.current_user_id'')';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_own ON docs FOR SELECT USING (owner_id = app_uid());
-";
-const QUOTED_JSON_KEY: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, data JSONB);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_json ON docs FOR SELECT
-  USING (data ->> 'ow''ner' = current_setting('app.user_id', true));
-";
-const CLOCK_COLUMN_COLLISION: &str =
-    "CREATE TABLE public.jobs(id UUID PRIMARY KEY, request_time TIMESTAMPTZ);\n\
-     ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;\n\
-     CREATE POLICY jobs_sel ON jobs FOR SELECT USING (request_time > now());\n";
-const JOB_CLOCK: &str = "CREATE TABLE jobs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);\n\
-     ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;\n\
-     CREATE POLICY jobs_sel ON jobs FOR SELECT USING (expires_at > now());\n";
-const NAMED_OWNER: &str = r"
-CREATE TABLE notes(id INTEGER PRIMARY KEY, owner TEXT);
-ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY notes_p ON notes USING (owner = current_setting('app.user_id', true));
-";
-const UNNAMED_TENANT: &str = r"
-CREATE TABLE rows_(id INTEGER PRIMARY KEY, tenant_id TEXT);
-ALTER TABLE rows_ ENABLE ROW LEVEL SECURITY;
-CREATE POLICY rows_p ON rows_ USING (tenant_id = current_setting('app.tenant_id', true));
-";
-const FILTERING_ACCESSOR: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-CREATE TABLE kill_switch(name TEXT PRIMARY KEY, enabled BOOLEAN);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (
-  owner_id = (SELECT current_setting('app.user_id', true)
-              FROM kill_switch WHERE name = 'docs_read' AND enabled)
-);
-";
-const BARE_ACCESSOR: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-  USING (owner_id = (SELECT current_setting('app.user_id', true)));
-";
-const EMPTY_ACCESSOR: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-  USING (owner_id = (SELECT current_setting('app.user_id', true) LIMIT 0));
-";
-const LIST_SOURCE: &str = "CREATE TABLE documents(id UUID PRIMARY KEY, team_id TEXT);\n\
-     ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n\
-     CREATE POLICY p ON documents FOR SELECT USING (team_id IN (SELECT \
-     jsonb_array_elements_text(current_setting('request.jwt.claims')::jsonb -> 'teams')));\n";
-const PARAMETER_COLLISION: &str = r"
-CREATE TABLE left_docs(id UUID PRIMARY KEY, tenant_id TEXT);
-CREATE TABLE right_docs(id UUID PRIMARY KEY, tenant_id TEXT);
-ALTER TABLE left_docs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE right_docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON left_docs FOR SELECT
-    USING (tenant_id = current_setting('a.b_c'));
-CREATE POLICY p ON right_docs FOR SELECT
-    USING (tenant_id = current_setting('a_b.c'));
-";
-const CLOCK_SETTING_COLLISION: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, tenant_id TEXT);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT
-    USING (tenant_id = current_setting('request.time'));
-";
-
-fn registered_accessor_translator() -> rls2fga::translator::Translator {
-    translator_builder()
-        .with_registry_json(r#"{"app_uid": {"kind": "current_user_accessor", "returns": "text"}}"#)
-        .expect("registry should parse")
-        .with_min_confidence(ConfidenceLevel::B)
-        .build()
-}
-
-fn configured_clock_translator() -> rls2fga::translator::Translator {
-    TranslatorBuilder::new(caller_deployment())
-        .with_min_confidence(ConfidenceLevel::B)
-        .with_request_time_parameter("as_of")
-        .expect("as_of is a valid parameter")
-        .build()
-}
-
-fn named_caller_translator() -> rls2fga::translator::Translator {
-    TranslatorBuilder::new(deployment([caller("app.user_id")]))
-        .with_min_confidence(ConfidenceLevel::B)
-        .build()
-}
 
 fn setting_translator(
     setting: SessionSetting,
@@ -2094,88 +2177,8 @@ fn setting_translator(
         .build()
 }
 
-fn parameter_collision_translator() -> rls2fga::translator::Translator {
-    TranslatorBuilder::new(deployment([scalar("a.b_c"), scalar("a_b.c")])).build()
-}
-
-fn clock_setting_collision_translator() -> rls2fga::translator::Translator {
-    TranslatorBuilder::new(deployment([scalar("request.time")])).build()
-}
-
-fn invoker_schema(using: &str) -> String {
-    format!(
-        r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT);
-CREATE FUNCTION app_uid() RETURNS TEXT LANGUAGE sql AS 'SELECT current_user::text';
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_own ON docs FOR SELECT USING ({using});
-"
-    )
-}
-
-fn editors_schema(clause: &str) -> String {
-    format!(
-        "CREATE TABLE public.docs(id UUID PRIMARY KEY, editors TEXT[]);
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY docs_editors ON docs FOR SELECT USING ({clause});"
-    )
-}
-
 fn members_schema(clause: &str) -> String {
     format!("{MEMBERS}CREATE POLICY docs_members ON docs FOR SELECT USING ({clause});")
-}
-
-fn json_owner_schema(clause: &str) -> String {
-    format!(
-        "CREATE TABLE public.docs(id UUID PRIMARY KEY, data JSONB);
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY docs_json ON docs FOR SELECT USING ({clause});"
-    )
-}
-
-fn article_guard_schema(clause: &str) -> String {
-    format!(
-        "CREATE TABLE public.articles(id UUID PRIMARY KEY, status TEXT, priority INT, \
-         is_public BOOLEAN NOT NULL DEFAULT FALSE);\n\
-         ALTER TABLE articles ENABLE ROW LEVEL SECURITY;\n\
-         CREATE POLICY articles_sel ON articles FOR SELECT USING ({clause});\n"
-    )
-}
-
-fn article_clock_schema(clause: &str) -> String {
-    format!(
-        "CREATE TABLE public.articles(id UUID PRIMARY KEY, status TEXT, owner_id TEXT, \
-         expires_at TIMESTAMPTZ);\n\
-         ALTER TABLE articles ENABLE ROW LEVEL SECURITY;\n\
-         CREATE POLICY articles_sel ON articles FOR SELECT USING ({clause});\n"
-    )
-}
-
-fn timestamp_column_schema(column_type: &str) -> String {
-    format!(
-        "CREATE TABLE public.docs(id UUID PRIMARY KEY, expires_at {column_type});\n\
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-         CREATE POLICY docs_sel ON docs FOR SELECT USING (expires_at > now());\n"
-    )
-}
-
-fn case_distinct_schema(columns: &str) -> String {
-    format!(
-        r#"
-CREATE TABLE public.docs(id UUID PRIMARY KEY, {columns});
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY text_guard ON docs FOR SELECT USING (foo = 'active');
-CREATE POLICY clock_guard ON docs FOR SELECT USING ("Foo" > now());
-"#
-    )
-}
-
-fn public_offset_schema(offset_sql: &str) -> String {
-    format!(
-        "CREATE TABLE public.docs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);\n\
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-         CREATE POLICY docs_sel ON docs FOR SELECT USING (expires_at > {offset_sql});\n"
-    )
 }
 
 fn clock_predicate_schema(predicate: &str) -> String {
@@ -2183,14 +2186,6 @@ fn clock_predicate_schema(predicate: &str) -> String {
         "CREATE TABLE docs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);\n\
          ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
          CREATE POLICY docs_sel ON docs FOR SELECT USING ({predicate});\n"
-    )
-}
-
-fn cast_refusal_schema(guard: &str) -> String {
-    format!(
-        "{CAST_GUARDED}CREATE POLICY p ON docs FOR SELECT USING ({guard});\n\
-         CREATE POLICY q ON docs FOR UPDATE USING \
-         (owner_id = current_setting('app.user_id', true) AND {guard});\n"
     )
 }
 
@@ -2202,438 +2197,6 @@ fn temporal_guard_schema(guard: &str) -> String {
     format!("{TEMPORAL_GUARDED}CREATE POLICY p ON docs FOR SELECT USING ({guard});\n")
 }
 
-fn carried_set_schema(clause: &str, preamble: &str) -> String {
-    format!(
-        "CREATE TABLE documents(id UUID PRIMARY KEY, team_id TEXT);\n\
-         {preamble}\
-         ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n\
-         CREATE POLICY p ON documents FOR SELECT USING ({clause});\n"
-    )
-}
-
-fn refused_set_schema(preamble: &str, clause: &str) -> String {
-    format!(
-        "CREATE TABLE documents(id UUID PRIMARY KEY, team_id TEXT);\n\
-         CREATE TABLE members(user_id TEXT, team_id TEXT);\n\
-         {preamble}\
-         ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n\
-         CREATE POLICY p ON documents FOR SELECT USING ({clause});\n"
-    )
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    use crate::support::catalog::CatalogCase;
-    let mut cases = Vec::new();
-    let mut add = |name: String, schema: String, translator| {
-        cases.push(CatalogCase {
-            name: format!("requests/{name}"),
-            schema: format!("{}{schema}", crate::support::deployment::ROLES),
-            translator,
-            session_time_zone: None,
-        });
-    };
-    for (name, schema) in [
-        ("plain_attribute", PLAIN_ATTRIBUTE_GUARD),
-        ("json_attribute", JSON_ATTRIBUTE_GUARD),
-    ] {
-        add(
-            name.to_string(),
-            schema.to_string(),
-            translator(ConfidenceLevel::C),
-        );
-    }
-    for guard in [
-        "data ->> 'status' = 'published'",
-        "data @> '{\"public\": true}'",
-        "tags && ARRAY['x', 'y']",
-        "tags @> ARRAY['x']",
-    ] {
-        add(
-            format!("document_guard/{guard}"),
-            document_guard_schema(guard),
-            translator(ConfidenceLevel::C),
-        );
-    }
-    for restriction in [
-        "tenant_id = current_setting('app.user_id', true)",
-        "deleted_at IS NULL",
-    ] {
-        add(
-            format!("restriction/{restriction}"),
-            restriction_schema(restriction),
-            translator(ConfidenceLevel::C),
-        );
-    }
-    for (keyword, operator) in PATTERN_MATCH_OPERATORS {
-        for (spelling, pattern) in [
-            (keyword, "'draft%'"),
-            (operator, "'draft%'"),
-            (operator, "'draft%'::text"),
-        ] {
-            for restriction in pattern_restrictions(spelling, pattern) {
-                add(
-                    format!("restriction/{restriction}"),
-                    restriction_schema(&restriction),
-                    translator(ConfidenceLevel::C),
-                );
-            }
-        }
-    }
-    for (name, schema) in [
-        ("flag_barrier", FLAG_BARRIER),
-        ("cross_command_flag", CROSS_COMMAND_FLAG),
-        ("shared_flag", SHARED_FLAG),
-        ("or_guards", OR_GUARDS),
-        ("definer_accessor", DEFINER_ACCESSOR),
-        ("quoted_accessor", QUOTED_ACCESSOR),
-        ("definer_setting", DEFINER_SETTING),
-        ("quoted_json_key", QUOTED_JSON_KEY),
-        ("clock_column_collision", CLOCK_COLUMN_COLLISION),
-        ("job_clock", JOB_CLOCK),
-        ("filtering_accessor", FILTERING_ACCESSOR),
-        ("bare_accessor", BARE_ACCESSOR),
-        ("empty_accessor", EMPTY_ACCESSOR),
-    ] {
-        add(
-            name.to_string(),
-            schema.to_string(),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    add(
-        "missing_ok".to_string(),
-        MISSING_OK_ACCESSOR.to_string(),
-        translator(ConfidenceLevel::A),
-    );
-    add(
-        "registered_accessor".to_string(),
-        DEFINER_ACCESSOR.to_string(),
-        registered_accessor_translator(),
-    );
-    add(
-        "configured_clock".to_string(),
-        JOB_CLOCK.to_string(),
-        configured_clock_translator(),
-    );
-    add(
-        "named_owner".to_string(),
-        NAMED_OWNER.to_string(),
-        named_caller_translator(),
-    );
-    add(
-        "unnamed_tenant".to_string(),
-        UNNAMED_TENANT.to_string(),
-        named_caller_translator(),
-    );
-    add(
-        "parameter_collision".to_string(),
-        PARAMETER_COLLISION.to_string(),
-        parameter_collision_translator(),
-    );
-    add(
-        "clock_setting_collision".to_string(),
-        CLOCK_SETTING_COLLISION.to_string(),
-        clock_setting_collision_translator(),
-    );
-    for (name, schema) in inline_recognizer_schemas() {
-        add(
-            format!("inline/{name}"),
-            schema.to_string(),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for clause in ["owner_id = app_uid()", "owner_id = current_user"] {
-        add(
-            format!("invoker/{clause}"),
-            invoker_schema(clause),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for clause in [
-        "current_setting('app.user_id', true) = ANY (editors)",
-        "editors @> ARRAY[current_setting('app.user_id', true)]",
-        "ARRAY[current_setting('app.user_id', true)] <@ editors",
-        "ARRAY[current_setting('app.user_id', true)] && editors",
-    ] {
-        add(
-            format!("editors/{clause}"),
-            editors_schema(clause),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for clause in [
-        "current_setting('app.user_id', true) = ANY (SELECT user_id FROM doc_members WHERE doc_id = docs.id)",
-        "current_setting('app.user_id', true) = ANY (SELECT user_id FROM doc_members)",
-        "id = ANY (SELECT doc_id FROM doc_members WHERE user_id = current_setting('app.user_id', true))",
-    ] {
-        add(format!("members/{clause}"), members_schema(clause), translator(ConfidenceLevel::B));
-    }
-    for clause in [
-        "data ->> 'owner' = current_setting('app.user_id', true)",
-        "current_setting('app.user_id', true) = data ->> 'owner'",
-        "(data ->> 'owner')::text = current_setting('app.user_id', true)",
-    ] {
-        add(
-            format!("json_owner/{clause}"),
-            json_owner_schema(clause),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for clause in [
-        "is_public = TRUE",
-        "status = 'published'",
-        "priority >= 3",
-        "status <> 'draft'",
-        "3 <= priority",
-    ] {
-        add(
-            format!("article_guard/{clause}"),
-            article_guard_schema(clause),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for clause in [
-        "expires_at > now()",
-        "expires_at <= current_timestamp",
-        "expires_at > CURRENT_DATE",
-    ] {
-        add(
-            format!("article_clock/{clause}"),
-            article_clock_schema(clause),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for clause in [
-        "expires_at > now()",
-        "status = current_setting('app.user_id', true)",
-        "status = owner_id",
-        "status = upper('a')",
-    ] {
-        add(
-            format!("article_recognizer/{clause}"),
-            article_clock_schema(clause),
-            translator(ConfidenceLevel::D),
-        );
-    }
-    for column_type in [
-        "DATE",
-        "TIMESTAMP",
-        "TIMESTAMP WITHOUT TIME ZONE",
-        "TIMESTAMPTZ",
-        "TIMESTAMP WITH TIME ZONE",
-    ] {
-        add(
-            format!("timestamp_column/{column_type}"),
-            timestamp_column_schema(column_type),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for columns in [
-        r#"foo TEXT, "Foo" TIMESTAMPTZ"#,
-        r#""Foo" TIMESTAMPTZ, foo TEXT"#,
-    ] {
-        add(
-            format!("case_distinct/{columns}"),
-            case_distinct_schema(columns),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for offset in [
-        "now() - interval '24 hours'",
-        "now() - interval '36 hours'",
-        "now() + interval '2 hours'",
-        "now() - interval '90 minutes'",
-        "now() - interval '45 seconds'",
-        "now() - interval '01:30:00'",
-        "now() - interval '0.5 seconds'",
-        "now() - interval '90' minute",
-        "now() - interval '1.5' second(3)",
-        "now() - interval '1:30.5' minute to second(0)",
-        "now() - interval '1 hour ago'",
-        "now() - interval '5' hour",
-        "now() - interval '2:03' hour to minute",
-        "now() - interval '2:03:04' hour to second",
-        "now() - interval '0 2:03:04' day to second",
-        "now() - interval $$90 minutes$$",
-        "now() - interval '0'",
-        "now() - '1 hour'::interval",
-        "now() - CAST('90 minutes' AS interval)",
-        "now() - '90'::interval minute",
-        "now() - ('90 seconds')::interval minute",
-        "now() - '5'::interval hour",
-        "now() - '45'::interval second",
-        "now() - '2:03'::interval hour to minute",
-        "now() - '2:03:04'::interval hour to second",
-        "now() - '1:30.5'::interval minute to second(0)",
-        "now() - $$2 hours$$::interval",
-        "now() + '1 hour ago'::interval",
-        "now() - (interval '90 minutes')::interval",
-    ] {
-        add(
-            format!("offset/{offset}"),
-            public_offset_schema(offset),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for interval in [
-        "interval 'infinity'",
-        "interval '2562048 hours'",
-        "interval '-2147483648 days'",
-        "'1.75'::text::interval minute",
-        "(interval '90 minutes')::interval hour",
-    ] {
-        for predicate in [
-            format!("expires_at > now() - {interval}"),
-            format!("expires_at BETWEEN now() - {interval} AND now()"),
-        ] {
-            add(
-                format!("offset_refusal/{predicate}"),
-                clock_predicate_schema(&predicate),
-                translator(ConfidenceLevel::B),
-            );
-        }
-    }
-    for predicate in [
-        "expires_at > interval '2 hours' + now()",
-        "now() - interval '36 hours' < expires_at",
-    ] {
-        add(
-            format!("offset_spelling/{predicate}"),
-            clock_predicate_schema(predicate),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for guard in [
-        "level >= 2.7::text::int",
-        "amount::int > 5",
-        "level = 'NaN'::numeric",
-        "level >= true::int",
-        "expires_at > now()::date",
-        "expires_at > (now() - interval '1 hour')::date",
-        "expires_at BETWEEN now()::date AND now()",
-        "expires_at > now()::timestamptz(0)",
-    ] {
-        add(
-            format!("cast_refusal/{guard}"),
-            cast_refusal_schema(guard),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for guard in [
-        "level >= 2.7::int",
-        "level >= CAST(2.7 AS integer)",
-        "level = 2.5::bigint",
-        "level >= '07'::smallint",
-        "level >= '12.345'::numeric(4,1)",
-        "code = 'abc'::char(2)",
-        "code = 'ab'::char(4)",
-        "code IN ('abc'::char(2), 'x')",
-        "code = 'ab'::varchar(1)",
-        "flag = 'yes'::boolean",
-        "flag = 'on'::bool",
-        "level >= '7'::int2",
-        "level >= '7'::int4",
-        "level >= '7'::int8",
-        "level >= 12.345::dec(4,1)",
-        "level >= 12.345::decimal(4,1)",
-        "level >= 12.5::numeric(3)",
-        "code = 'ab'::char varying(1)",
-        "code = 'ab'::character varying(1)",
-        "code = 'abc'::character(2)",
-        "code = 'ab'::char",
-        "code = $$abc$$::char(2)",
-        "level >= '2.7'::numeric::int",
-        "level >= '07'::text::smallint",
-        "code = 'abc'::char(2)::text",
-        "code = 'x'::text",
-        "code = 'x'::varchar",
-        "code::text = 'x'",
-        "code IN ('x'::text, 'y'::text)",
-        "expires_at > now()::timestamptz",
-        "expires_at > CURRENT_TIMESTAMP::timestamp with time zone",
-        "expires_at > (now() - interval '1 hour')::timestamptz",
-    ] {
-        add(
-            format!("cast_guard/{guard}"),
-            cast_guard_schema(guard),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for guard in [
-        "'2026-01-01' < day_on",
-        "day_on > '2026-01-01'",
-        "(day_on) > '2026-01-01'",
-        "starts_on > '2026-01-01 09:00'",
-        "starts_on > '2026-01-01 09:00'::timestamp",
-        "starts_whole > '2026-01-01 09:00:00.6'",
-        "starts_whole > '2026-01-01 09:00:00.6'::timestamp",
-        "expires_at > '2026-01-01 00:00:00+02'",
-        "expires_at IN ('2026-01-01 00:00:00+00', '2026-02-01 00:00:00+00')",
-        "expires_at BETWEEN '2026-01-01 00:00:00+00' AND '2026-02-01 00:00:00+00'",
-        "day_on IS DISTINCT FROM '2026-01-01'",
-        "starts_on > '2026-01-01 09:00:00+00'::timestamptz",
-        "day_on > '2026-01-01 09:00:00+00'::timestamptz",
-    ] {
-        add(
-            format!("temporal_guard/{guard}"),
-            temporal_guard_schema(guard),
-            translator(ConfidenceLevel::B),
-        );
-    }
-    for clause in [
-        format!("team_id IN (SELECT {CLAIM})"),
-        format!("team_id = ANY (ARRAY(SELECT {CLAIM}))"),
-    ] {
-        add(
-            format!("claim/{clause}"),
-            carried_set_schema(&clause, ""),
-            setting_translator(
-                json_setting("request.jwt.claims", [(&["teams"], json_array())]),
-                ConfidenceLevel::B,
-            ),
-        );
-    }
-    for clause in [
-        "team_id IN (SELECT user_teams())",
-        "team_id = ANY (ARRAY(SELECT user_teams()))",
-    ] {
-        add(
-            format!("wrapper/{clause}"),
-            carried_set_schema(clause, WRAPPER),
-            setting_translator(delimited_set("app.teams", ","), ConfidenceLevel::B),
-        );
-    }
-    add(
-        "refused_containment".to_string(),
-        refused_set_schema(
-            "",
-            "current_setting('request.jwt.claims')::jsonb -> 'teams' ? team_id",
-        ),
-        setting_translator(
-            json_setting("request.jwt.claims", [(&["teams"], json_array())]),
-            ConfidenceLevel::D,
-        ),
-    );
-    add(
-        "refused_table_set".to_string(),
-        refused_set_schema(TABLE_SET, "team_id IN (SELECT user_teams())"),
-        setting_translator(delimited_set("app.teams", ","), ConfidenceLevel::D),
-    );
-    add(
-        "list_source".to_string(),
-        LIST_SOURCE.to_string(),
-        setting_translator(
-            json_setting("request.jwt.claims", [(&["teams"], json_array())]),
-            ConfidenceLevel::B,
-        ),
-    );
-    cases
-}
-
-const TABLE_SET: &str = "CREATE FUNCTION user_teams() RETURNS SETOF TEXT LANGUAGE sql STABLE\n\
-    AS 'SELECT team_id FROM members WHERE user_id = current_setting(''app.teams'', true)';\n";
-
 fn invalid_restriction_schema(restriction: &str) -> String {
     format!(
             "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, deleted_at TIMESTAMP, \
@@ -2643,8 +2206,6 @@ fn invalid_restriction_schema(restriction: &str) -> String {
              CREATE POLICY docs_bar ON docs AS RESTRICTIVE FOR SELECT USING ({restriction});\n"
         )
 }
-
-const PATTERN_MATCH_OPERATORS: [(&str, &str); 2] = [("LIKE", "~~"), ("ILIKE", "~~*")];
 
 fn pattern_restrictions(operator: &str, pattern: &str) -> [String; 3] {
     let barrier = format!("title {operator} {pattern}");
@@ -2671,21 +2232,8 @@ const INVALID_PLAIN_ATTRIBUTE_GUARD: &str =
          CREATE POLICY docs_hybrid ON docs FOR SELECT
            USING (owner_id = current_setting('app.user_id', true) AND status = 'published');";
 
-const PLAIN_ATTRIBUTE_GUARD: &str =
-    "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, data JSONB, tags TEXT[], status TEXT);
-         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY docs_hybrid ON docs FOR SELECT
-           USING (owner_id = current_setting('app.user_id', true) AND status = 'published');";
-
 const INVALID_JSON_ATTRIBUTE_GUARD: &str = r"
 CREATE TABLE docs(id UUID PRIMARY KEY, owner_id UUID, data JSONB);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY docs_hybrid ON docs FOR SELECT
-  USING (owner_id = current_setting('app.user_id', true) AND data ->> 'status' = 'published');
-";
-
-const JSON_ATTRIBUTE_GUARD: &str = r"
-CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, data JSONB);
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY docs_hybrid ON docs FOR SELECT
   USING (owner_id = current_setting('app.user_id', true) AND data ->> 'status' = 'published');
@@ -2700,26 +2248,17 @@ fn invalid_document_guard_schema(guard: &str) -> String {
     )
 }
 
-fn document_guard_schema(guard: &str) -> String {
-    format!(
-            "CREATE TABLE docs(id UUID PRIMARY KEY, owner_id TEXT, data JSONB, tags TEXT[], status TEXT);
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY docs_hybrid ON docs FOR SELECT
-               USING (owner_id = current_setting('app.user_id', true) AND {guard});"
-    )
-}
-
 #[test]
 fn invalid_policy_schemas_are_rejected() {
     for schema in [INVALID_PLAIN_ATTRIBUTE_GUARD, INVALID_JSON_ATTRIBUTE_GUARD] {
         assert!(matches!(
-            rls2fga::parser::sql_parser::parse_schema(&format!(
+            crate::support::catalog::rejected(&format!(
                 "{}{schema}",
                 crate::support::deployment::ROLES
             )),
-            Err(rls2fga::parser::sql_parser::SchemaError::Schema(
+            rls2fga::parser::sql_parser::SchemaError::Schema(
                 sql_traits::errors::Error::UnresolvedOperator { .. }
-            ))
+            )
         ));
     }
 }

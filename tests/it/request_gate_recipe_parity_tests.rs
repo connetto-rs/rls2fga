@@ -5,7 +5,7 @@
 
 use core::time::Duration;
 
-use rls2fga::types::{ActionStatement, ConfidenceLevel};
+use rls2fga::types::ActionStatement;
 
 use crate::support;
 
@@ -84,35 +84,6 @@ fn callers() -> Vec<Principal> {
             Some(&["orders:read", "capped:read", "notes:read", "flagged:read"]),
         ),
     ]
-}
-
-fn recipe_deployment() -> rls2fga::parser::sql_parser::Deployment {
-    deployment::caller_deployment_acting_as(
-        &["app_reader"],
-        [deployment::delimited_set("app.bot_list", ",")],
-    )
-}
-
-fn recipe_case(
-    schema: &str,
-    deployment: rls2fga::parser::sql_parser::Deployment,
-) -> support::catalog::CatalogCase {
-    support::catalog::CatalogCase {
-        name: "request_gate_recipe/local_recipe".into(),
-        schema: format!(
-            "{}CREATE ROLE app_reader LOGIN;\n{schema}\n\
-             GRANT SELECT, INSERT, UPDATE, DELETE ON orders, capped, notes, flagged TO app_reader;",
-            deployment::ROLES,
-        ),
-        translator: rls2fga::translator::TranslatorBuilder::new(deployment)
-            .with_min_confidence(ConfidenceLevel::B)
-            .build(),
-        session_time_zone: None,
-    }
-}
-
-pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
-    vec![recipe_case(&schema(), recipe_deployment())]
 }
 
 #[tokio::test]

@@ -49,8 +49,8 @@ CREATE POLICY p ON public.docs FOR SELECT USING (
 /// The SQL of every query that loads the `doc_members` tuples for the membership above.
 fn member_query_sql(conjunct: &str) -> String {
     let db = db_of(&membership_with(conjunct));
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let mut sql = String::new();
@@ -73,22 +73,18 @@ fn member_query_sql(conjunct: &str) -> String {
     sql
 }
 
-fn role_gate_schema() -> String {
-    format!(
-        "CREATE ROLE editor;\nGRANT editor TO app_user;\n{}",
-        membership_with("pg_has_role(current_user, 'editor', 'MEMBER')")
-    )
-}
-
 /// `pg_has_role` asks about the role a request acts as and the memberships the schema
 /// grants it, and the loader running as itself may substitute neither, so a membership
 /// carrying the gate never carries it into the query that loads the tuples.
 #[test]
 fn a_role_gate_never_reaches_the_loader() {
-    let schema = role_gate_schema();
+    let schema = format!(
+        "CREATE ROLE editor;\nGRANT editor TO app_user;\n{}",
+        membership_with("pg_has_role(current_user, 'editor', 'MEMBER')")
+    );
     let db = db_of(&schema);
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let tuples = format_tuples(outputs.tuple_queries());
@@ -123,10 +119,13 @@ fn a_wrapped_clock_reading_never_reaches_the_loader() {
 /// behalf, so a membership carrying it keeps no query that would evaluate it.
 #[test]
 fn an_undeclared_function_never_reaches_the_loader() {
-    let schema = opaque_membership_schema();
+    let schema = format!(
+        "CREATE FUNCTION public.mine(flag BOOLEAN) RETURNS BOOLEAN LANGUAGE sql STABLE AS\n'SELECT flag AND random() > 0.5';\n{}",
+        membership_with("public.mine(m.active)")
+    );
     let db = db_of(&schema);
-    let outputs = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let outputs = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let tuples = format_tuples(outputs.tuple_queries());
@@ -182,8 +181,8 @@ fn a_local_literal_on_an_instant_column_rides_the_membership_as_a_threshold() {
         "m.granted_at < '2030-01-01'::date",
         "m.granted_at < '2030-01-01 00:00:00'::timestamp",
     ] {
-        let dsl = translator(ConfidenceLevel::B)
-            .translate(&db_of(&membership_with(predicate)))
+        let dsl = db_of(&membership_with(predicate))
+            .translate(&translator(ConfidenceLevel::B))
             .expect("translation should plan")
             .outputs_accepting_gaps()
             .model();
@@ -296,8 +295,8 @@ fn a_bare_clock_comparison_still_becomes_a_condition() {
 
 /// The `doc_members` query of the membership whose extra conjunct is `conjunct`.
 fn member_query(conjunct: &str) -> rls2fga::generator::tuple_generator::TupleQuery {
-    translator(ConfidenceLevel::B)
-        .translate(&db_of(&membership_with(conjunct)))
+    db_of(&membership_with(conjunct))
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .tuple_queries()
@@ -364,8 +363,8 @@ fn an_unfolded_cast_keeps_the_conjunct_in_sql() {
 #[test]
 fn a_clock_cast_to_a_date_falls_closed_in_a_membership() {
     let db = db_of(&membership_with("m.expires_at > now()::date"));
-    let dsl = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let dsl = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
@@ -373,74 +372,4 @@ fn a_clock_cast_to_a_date_falls_closed_in_a_membership() {
         dsl.contains("define can_select: no_access"),
         "the session's midnight is no request clock:\n{dsl}"
     );
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    let mut cases = Vec::new();
-    cases.push(crate::support::catalog::CatalogCase {
-        name: "residual_purity/opaque_function".to_string(),
-        schema: format!(
-            "{}{}",
-            crate::support::deployment::ROLES,
-            opaque_membership_schema()
-        ),
-        translator: translator(ConfidenceLevel::B),
-        session_time_zone: None,
-    });
-    for conjunct in [
-        "m.tenant = current_setting('app.tenant', true)",
-        "date_trunc('day', m.granted_at) < date_trunc('day', now())",
-        "m.active",
-        "m.role = 'admin'",
-        "m.granted_at < '2030-01-01 00:00:00'::timestamptz",
-        "m.granted_at < '2030-01-01 00:00:00'",
-        "m.starts_at < '09:00:00'::timetz",
-        "m.granted_at IS DISTINCT FROM '2030-01-01'::date",
-        "m.local_at < '2030-01-01 00:00:00+00'::timestamptz",
-        "m.granted_at < '2030-01-01'::date",
-        "m.granted_at < '2030-01-01 00:00:00'::timestamp",
-        "m.qualified_at < '2030-01-01 00:00:00'",
-        "m.qualified_starts_at < '09:00:00'",
-        "m.granted_at < TIMESTAMP '2030-01-01 00:00:00'",
-        "m.granted_at < '2030-01-01 00:00:00+02:00'::timestamptz",
-        "m.starts_at < '09:00:00+02:00'::timetz",
-        "m.local_at < TIMESTAMP '2030-01-01 00:00:00'",
-        "m.score > 3",
-        "m.expires_at IS NOT NULL",
-        "lower(m.role) = 'admin'",
-        "m.expires_at > now()",
-        "m.score = 2.7::int",
-        "m.local_at < '2030-01-01 12:00'::date",
-        "m.expires_at > now()::date",
-    ] {
-        cases.push(crate::support::catalog::CatalogCase {
-            name: format!("residual_purity/{conjunct}"),
-            schema: format!(
-                "{}{}",
-                crate::support::deployment::ROLES,
-                membership_with(conjunct)
-            ),
-            translator: translator(ConfidenceLevel::B),
-            session_time_zone: None,
-        });
-    }
-    cases.push(crate::support::catalog::CatalogCase {
-        name: "residual_purity/role_gate".to_string(),
-        schema: format!(
-            "{}{}",
-            crate::support::deployment::ROLES,
-            role_gate_schema()
-        ),
-        translator: translator(ConfidenceLevel::B),
-        session_time_zone: None,
-    });
-    cases
-}
-
-fn opaque_membership_schema() -> String {
-    format!(
-        "CREATE FUNCTION public.mine(flag BOOLEAN) RETURNS BOOLEAN LANGUAGE sql STABLE AS\n'SELECT flag AND random() > 0.5';\n{}",
-        membership_with("public.mine(m.active)")
-    )
 }

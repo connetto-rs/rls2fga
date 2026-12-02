@@ -62,7 +62,7 @@ fn translator(may_be_unset: bool) -> Translator {
 
 /// The policies `schema` classifies into.
 fn classified(translator: &Translator, schema: &str) -> Vec<ClassifiedPolicy> {
-    translator.classify(&db_of(schema))
+    db_of(schema).classify(translator)
 }
 
 /// The `USING` classification of the policy named `policy`.
@@ -118,8 +118,8 @@ fn an_accessor_reads_as_the_nullif_read_it_returns() {
 /// through the accessor is named as one the `''` reading makes true.
 #[test]
 fn an_accessor_through_nullif_has_no_empty_reading() {
-    let translation = translator(true)
-        .translate(&db_of(ACCESSORS))
+    let translation = db_of(ACCESSORS)
+        .translate(&translator(true))
         .expect("the schema should plan");
     let named: Vec<&TranslationNote> = translation
         .notes()
@@ -272,8 +272,8 @@ fn an_accessor_returning_a_lowered_read_reads_as_the_lowered_read() {
     }
 
     let translated = |using: &str| {
-        let translation = translator
-            .translate(&db_of(&lowered_schema(&[("email_read", using)])))
+        let translation = db_of(&lowered_schema(&[("email_read", using)]))
+            .translate(&translator)
             .expect("the schema should plan");
         let outputs = translation.outputs().expect("the clause should translate");
         (outputs.model().clone(), outputs.notes().to_vec())

@@ -23,8 +23,8 @@ fn schema(clause: &str) -> String {
 }
 
 fn translated(clause: &str) -> Translation {
-    translator(ConfidenceLevel::B)
-        .translate(&db_of(&schema(clause)))
+    db_of(&schema(clause))
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan")
 }
 
@@ -260,9 +260,18 @@ fn a_calendar_window_compares_the_row_with_its_threshold_parameter() {
 /// month and thirty days are equal intervals in `PostgreSQL` and different thresholds.
 #[test]
 fn every_distinct_threshold_is_one_parameter_shared_across_the_model() {
-    let db = db_of(SHARED_THRESHOLDS);
-    let translation = translator(ConfidenceLevel::B)
-        .translate(&db)
+    let db = db_of(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);\n\
+     CREATE TABLE notes(id UUID PRIMARY KEY, seen_at TIMESTAMPTZ, due_at TIMESTAMPTZ);\n\
+     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+     ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n\
+     CREATE POLICY docs_sel ON docs FOR SELECT USING (expires_at > now() - interval '1 mon');\n\
+     CREATE POLICY notes_sel ON notes FOR SELECT USING \
+     (seen_at > now() + interval '-1 mon' AND due_at > now() - interval '30 days' \
+      AND due_at < now());\n",
+    );
+    let translation = db
+        .translate(&translator(ConfidenceLevel::B))
         .expect("translation should plan");
     let parameters: Vec<(&str, ClockReading, ClockOffset)> = translation
         .clock_parameters()
@@ -447,16 +456,16 @@ fn a_fixed_length_window_still_rides_the_request_clock() {
 #[test]
 fn a_threshold_parameter_is_named_after_the_configured_clock() {
     let db = db_of(&schema("expires_at > now() - interval '1 day'"));
-    let dsl = named_clock_translator("as_of")
-        .translate(&db)
+    let dsl = db
+        .translate(&named_clock_translator("as_of"))
         .expect("translation should plan")
         .outputs_accepting_gaps()
         .model();
     assert!(dsl.contains("expires_at > as_of_minus_1_day"), "{dsl}");
 
     let long = "a".repeat(45);
-    let clamped = named_clock_translator(long.as_str())
-        .translate(&db)
+    let clamped = db
+        .translate(&named_clock_translator(long.as_str()))
         .expect("a clamped name keeps the translation within the bound");
     let [parameter] = clamped.clock_parameters() else {
         panic!("one threshold: {:?}", clamped.clock_parameters());
@@ -465,7 +474,12 @@ fn a_threshold_parameter_is_named_after_the_configured_clock() {
     assert_eq!(name.len(), 50, "{name}");
     assert!(name.starts_with(&long[..41]), "{name}");
 
-    let (dsl, tuples) = translation(COLLIDING_COLUMN);
+    let (dsl, tuples) = translation(
+        "CREATE TABLE docs(id UUID PRIMARY KEY, request_time_minus_1_day TIMESTAMPTZ);\n\
+     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
+     CREATE POLICY docs_sel ON docs FOR SELECT USING \
+     (request_time_minus_1_day > now() - interval '1 day');\n",
+    );
     let expression = dsl
         .lines()
         .find(|line| line.contains(" > request_time_minus_1_day"))
@@ -484,8 +498,8 @@ fn a_threshold_parameter_is_named_after_the_configured_clock() {
 /// keeps it, and the threshold takes that name with a hash after it.
 #[test]
 fn a_configured_request_parameter_keeps_the_name_a_threshold_would_take() {
-    let translation = colliding_setting_translator()
-        .translate(&db_of(&schema("expires_at > now() - interval '1 day'")))
+    let translation = db_of(&schema("expires_at > now() - interval '1 day'"))
+        .translate(&colliding_setting_translator())
         .expect("translation should plan");
     let [parameter] = translation.clock_parameters() else {
         panic!("one threshold: {:?}", translation.clock_parameters());
@@ -566,21 +580,6 @@ fn a_threshold_beyond_cel_timestamps_is_an_error() {
     );
 }
 
-const SHARED_THRESHOLDS: &str = "CREATE TABLE docs(id UUID PRIMARY KEY, expires_at TIMESTAMPTZ);\n\
-     CREATE TABLE notes(id UUID PRIMARY KEY, seen_at TIMESTAMPTZ, due_at TIMESTAMPTZ);\n\
-     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-     ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n\
-     CREATE POLICY docs_sel ON docs FOR SELECT USING (expires_at > now() - interval '1 mon');\n\
-     CREATE POLICY notes_sel ON notes FOR SELECT USING \
-     (seen_at > now() + interval '-1 mon' AND due_at > now() - interval '30 days' \
-      AND due_at < now());\n";
-
-const COLLIDING_COLUMN: &str =
-    "CREATE TABLE docs(id UUID PRIMARY KEY, request_time_minus_1_day TIMESTAMPTZ);\n\
-     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\n\
-     CREATE POLICY docs_sel ON docs FOR SELECT USING \
-     (request_time_minus_1_day > now() - interval '1 day');\n";
-
 fn named_clock_translator(name: &str) -> rls2fga::translator::Translator {
     rls2fga::translator::TranslatorBuilder::new(deployment::caller_deployment())
         .with_min_confidence(ConfidenceLevel::B)
@@ -595,114 +594,4 @@ fn colliding_setting_translator() -> rls2fga::translator::Translator {
     )]))
     .with_min_confidence(ConfidenceLevel::B)
     .build()
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<crate::support::catalog::CatalogCase> {
-    let mut cases = Vec::new();
-    for clause in [
-        "expires_at > now() - interval '1 day'",
-        "expires_at > now() - interval '1 month'",
-        "expires_at > now() - interval '1 day 2 hours'",
-        "expires_at > current_date",
-        "expires_at > current_date - interval '1 day'",
-        "expires_at > current_date + interval '3 hours'",
-        "expires_at > localtimestamp",
-        "expires_at > localtimestamp - interval '36 hours'",
-        "expires_at > now() + interval '-1 day'",
-        "expires_at > now() - interval '30 days'",
-        "expires_at > now() - interval '1 mon'",
-        "expires_at > now() - interval '1 year 2 mons'",
-        "expires_at > now() - '1 mon'::interval",
-        "expires_at > now() - interval '1.5 days'",
-        "expires_at > now() - interval '1 day ago'",
-        "expires_at > now() - interval '1 mon -1 day'",
-        "now() - interval '1 day' < expires_at",
-        "expires_at > interval '2 days' + now()",
-        "expires_at > now() - interval '36 hours'",
-        "expires_at > current_date::timestamptz + interval '3 hours'",
-        "expires_at > localtimestamp::timestamptz - interval '1 day'",
-        "expires_at > now() - interval '3000 years'",
-    ] {
-        cases.push(crate::support::catalog::CatalogCase {
-            name: format!("clock_threshold/{clause}"),
-            schema: format!("{}{}", deployment::ROLES, schema(clause)),
-            translator: translator(ConfidenceLevel::B),
-            session_time_zone: None,
-        });
-    }
-    for interval in [
-        "interval '1 day'",
-        "interval '30 days'",
-        "interval '1.5 days'",
-        "interval '30' day",
-        "interval 'P30D'",
-        "interval '1 day ago'",
-        "interval '1 week'",
-        "interval 'P1DT2H'",
-        "interval '1 mon'",
-        "interval '1 year'",
-        "interval '2' year",
-        "interval '3' month",
-        "interval '1-2' year to month",
-        "interval '1 2' day to hour",
-        "interval '1 2:03' day to minute",
-        "interval '1 2:03:04' day to second",
-        "interval '1 mon 2 days'",
-        "'30 days'::interval",
-        "CAST('1 mon' AS interval)",
-        "'2'::interval year",
-        "'3'::interval month",
-        "'4'::interval day",
-        "'1-2'::interval year to month",
-        "'1 2'::interval day to hour",
-        "'1 2:03'::interval day to minute",
-        "'1 2:03:04'::interval day to second",
-    ] {
-        cases.push(crate::support::catalog::CatalogCase {
-            name: format!("clock_threshold/interval/{interval}"),
-            schema: format!(
-                "{}{}",
-                deployment::ROLES,
-                schema(&format!("expires_at > now() - {interval}"))
-            ),
-            translator: translator(ConfidenceLevel::B),
-            session_time_zone: None,
-        });
-    }
-    for (name, sql, translator) in [
-        (
-            "shared",
-            SHARED_THRESHOLDS.to_string(),
-            translator(ConfidenceLevel::B),
-        ),
-        (
-            "column_collision",
-            COLLIDING_COLUMN.to_string(),
-            translator(ConfidenceLevel::B),
-        ),
-        (
-            "as_of",
-            schema("expires_at > now() - interval '1 day'"),
-            named_clock_translator("as_of"),
-        ),
-        (
-            "long_name",
-            schema("expires_at > now() - interval '1 day'"),
-            named_clock_translator(&"a".repeat(45)),
-        ),
-        (
-            "setting_collision",
-            schema("expires_at > now() - interval '1 day'"),
-            colliding_setting_translator(),
-        ),
-    ] {
-        cases.push(crate::support::catalog::CatalogCase {
-            name: format!("clock_threshold/{name}"),
-            schema: format!("{}{sql}", deployment::ROLES),
-            translator,
-            session_time_zone: None,
-        });
-    }
-    cases
 }

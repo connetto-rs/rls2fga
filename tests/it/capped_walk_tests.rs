@@ -5,7 +5,6 @@ use rls2fga::classifier::patterns::ClassifiedExpr;
 use rls2fga::types::ConfidenceLevel;
 
 use crate::row_cap_tests::installation_translator;
-use crate::support::catalog::CatalogCase;
 use crate::support::footgun::{db_of, relation_definition};
 
 pub(crate) const CAPPED_WALKS: &str = "
@@ -143,8 +142,8 @@ pub(crate) const CAPPED_WALK_HELPERS: &[&str] = &[
 
 /// The `USING` classification of `policy` in `schema`, `helpers` declared.
 fn using_with(schema: &str, helpers: &[&str], policy: &str) -> ClassifiedExpr {
-    installation_translator(helpers)
-        .classify(&db_of(schema))
+    db_of(schema)
+        .classify(&installation_translator(helpers))
         .into_iter()
         .find(|classified| classified.name() == policy)
         .unwrap_or_else(|| panic!("{policy} should classify"))
@@ -160,8 +159,8 @@ fn using_of(schema: &str, policy: &str) -> ClassifiedExpr {
 
 /// The model [`CAPPED_WALKS`] translates to.
 fn capped_model() -> String {
-    installation_translator(CAPPED_WALK_HELPERS)
-        .translate(&db_of(CAPPED_WALKS))
+    db_of(CAPPED_WALKS)
+        .translate(&installation_translator(CAPPED_WALK_HELPERS))
         .expect("the schema plans")
         .outputs()
         .expect("the schema translates")
@@ -299,29 +298,4 @@ CREATE TABLE resource_grants (",
             "SELECT child.child_id FROM reached JOIN public.resource_links child \
              ON child.parent_id = reached.id",
         )
-}
-
-pub(crate) fn catalog_cases() -> Vec<CatalogCase> {
-    let undeclared: Vec<&str> = CAPPED_WALK_HELPERS
-        .iter()
-        .copied()
-        .filter(|helper| *helper != "authz.capped_kinds")
-        .collect();
-    [
-        ("capped", CAPPED_WALKS.to_string(), CAPPED_WALK_HELPERS),
-        (
-            "undeclared_cap",
-            CAPPED_WALKS.to_string(),
-            undeclared.as_slice(),
-        ),
-        ("unkeyed_edges", unkeyed_walk(), CAPPED_WALK_HELPERS),
-    ]
-    .into_iter()
-    .map(|(name, schema, helpers)| CatalogCase {
-        name: format!("capped_walk::{name}"),
-        schema: format!("{}{schema}", crate::support::deployment::ROLES),
-        translator: installation_translator(helpers),
-        session_time_zone: None,
-    })
-    .collect()
 }

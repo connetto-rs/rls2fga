@@ -468,7 +468,10 @@ fn collect_conjuncts<'db, DB: DatabaseLike>(
                 if unequal.hides_null_rows()
                     && nullable_column(db, table, core::slice::from_ref(&unequal.column)).is_some()
                 {
-                    let (table, column) = (table.to_string(), unequal.column);
+                    let (table, column) = (
+                        crate::parser::names::displayed_table(db, table),
+                        unequal.column,
+                    );
                     return Err(if unequal.null_safe {
                         NullableExclusion::DistinctCaller { table, column }
                     } else {
@@ -682,7 +685,7 @@ fn excluded_flag<'db, DB: DatabaseLike>(
             }) => {
                 if let Some(column) = nullable_column(db, table, presence_columns) {
                     return Err(ExclusionError::NullableStrictArgument {
-                        table: table.to_string(),
+                        table: crate::parser::names::displayed_table(db, table),
                         column: column.clone(),
                     });
                 }

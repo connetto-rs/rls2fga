@@ -11,8 +11,8 @@ use diesel::sql_types::Text;
 use testcontainers::core::{CmdWaitFor, ExecCommand};
 use testcontainers::{ContainerAsync, GenericImage};
 
+use crate::support::catalog::Schema;
 use rls2fga::generator::tuple_generator::TupleQuery;
-use rls2fga::parser::sql_parser::{parse_schema, ParserDB};
 use rls2fga::types::ConfidenceLevel;
 
 use crate::support;
@@ -43,12 +43,13 @@ const DUMP_BLOCKED_ON_SQLPARSER: [(&str, &str); 3] = [
 ];
 
 /// The model and tuple queries planned with the fixture's registry.
-fn artifacts(db: &ParserDB, fixture: &str) -> (Value, Vec<TupleQuery>) {
-    let outputs = support::deployment::translator_builder()
+fn artifacts(db: &Schema, fixture: &str) -> (Value, Vec<TupleQuery>) {
+    let translator = support::deployment::translator_builder()
         .with_min_confidence(ConfidenceLevel::B)
         .with_registry(support::try_load_fixture_registry(fixture))
-        .build()
-        .translate(db)
+        .build();
+    let outputs = db
+        .translate(&translator)
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let tuples = outputs.tuple_queries().to_vec();
@@ -166,7 +167,7 @@ async fn every_fixture_round_trips_through_pg_dump() {
             strip_meta_commands(&dump_roles(&postgres).await),
             strip_meta_commands(&dump_schema(&postgres, &database).await)
         );
-        let parsed = parse_schema(&dump);
+        let parsed = Schema::parse(&dump);
         let verdict = if let Some((_, reason)) = DUMP_BLOCKED_ON_SQLPARSER
             .iter()
             .find(|(name, _)| *name == fixture)
@@ -182,7 +183,7 @@ async fn every_fixture_round_trips_through_pg_dump() {
             match parsed {
                 Err(error) => Some(format!("{fixture}: its dump does not parse: {error}")),
                 Ok(dumped_db) => {
-                    let fixture_db = parse_schema(&format!(
+                    let fixture_db = Schema::parse(&format!(
                         "{}{}",
                         support::fixture_bootstrap::declarations(fixture),
                         support::read_fixture_sql(fixture),

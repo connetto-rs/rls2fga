@@ -6,7 +6,7 @@
 
 use rls2fga::classifier::function_registry::FunctionRegistry;
 use rls2fga::generator::tuple_generator::format_tuples;
-use rls2fga::parser::sql_parser::{parse_schema, ColumnLike, ParserDB, SchemaError, TableLike};
+use rls2fga::parser::sql_parser::{ColumnLike, ParserDB, SchemaError, TableLike};
 use rls2fga::term::describe_membership_term;
 use rls2fga::translator::TranslatorBuilder;
 use rls2fga::types::ConfidenceLevel;
@@ -17,6 +17,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 use crate::support;
+use crate::support::catalog::{rejected, Schema};
 
 const CALLER: &str = "current_setting('app.user_id', true)";
 
@@ -30,19 +31,17 @@ fn policy_schema(schema: &str, using: &str) -> String {
     )
 }
 
-fn column_translator() -> rls2fga::translator::Translator {
-    TranslatorBuilder::new(support::deployment::deployment([
-        support::deployment::caller("app.user_id"),
-        support::deployment::caller("app.subjects"),
-    ]))
-    .with_min_confidence(ConfidenceLevel::B)
-    .build()
-}
-
 fn outputs_for(schema: &str, using: &str) -> (String, String, String) {
     let db = support::deployment::db(&policy_schema(schema, using));
-    let outputs = column_translator()
-        .translate(&db)
+    let outputs = db
+        .translate(&{
+            TranslatorBuilder::new(support::deployment::deployment([
+                support::deployment::caller("app.user_id"),
+                support::deployment::caller("app.subjects"),
+            ]))
+            .with_min_confidence(ConfidenceLevel::B)
+            .build()
+        })
         .expect("translation should plan")
         .outputs_accepting_gaps();
     (
@@ -62,14 +61,10 @@ fn column_clauses() -> [(String, &'static str); 5] {
     ]
 }
 
-fn declared_ghost_schema(column_type: &str) -> String {
-    format!("{DOCS}ALTER TABLE docs ADD COLUMN ghost {column_type};")
-}
-
 #[test]
 fn a_clause_naming_a_column_the_table_does_not_have_is_refused() {
     for (using, _) in column_clauses() {
-        let error = parse_schema(&policy_schema(DOCS, &using)).expect_err("ghost is absent");
+        let error = rejected(&policy_schema(DOCS, &using));
         assert!(matches!(
             error,
             SchemaError::Schema(sql_traits::errors::Error::UnknownColumn { .. })
@@ -84,7 +79,10 @@ fn a_clause_naming_a_column_the_table_does_not_have_is_refused() {
 #[test]
 fn a_clause_naming_a_declared_column_translates() {
     for (using, column_type) in column_clauses() {
-        let (model, tuples, _) = outputs_for(&declared_ghost_schema(column_type), &using);
+        let (model, tuples, _) = outputs_for(
+            &{ format!("{DOCS}ALTER TABLE docs ADD COLUMN ghost {column_type};") },
+            &using,
+        );
         assert!(tuples.contains("\"ghost\""), "{using}\n{tuples}");
         assert!(
             !model.contains("define can_select: no_access"),
@@ -96,7 +94,9 @@ fn a_clause_naming_a_declared_column_translates() {
 /// The shape the downstream report reproduced, through the term surface it used.
 #[test]
 fn a_membership_term_never_compiles_against_an_absent_inner_column() {
-    let db: ParserDB = parse_schema(PROJECTS).expect("the schema should parse");
+    let db: ParserDB = Schema::parse(PROJECTS)
+        .expect("the schema should parse")
+        .checked(&caller_translator());
     let mut registry = FunctionRegistry::new();
     registry.enrich_from_schema(
         &db,
@@ -136,14 +136,9 @@ fn inherited_clause() -> String {
     format!("project_id IN (SELECT id FROM projects WHERE nonexistent = {CALLER})")
 }
 
-fn declared_parent_column_schema() -> String {
-    format!("{PROJECTS}ALTER TABLE projects ADD COLUMN nonexistent TEXT;")
-}
-
 #[test]
 fn an_inherited_parent_rule_naming_an_absent_column_is_refused() {
-    let error = parse_schema(&policy_schema(PROJECTS, &inherited_clause()))
-        .expect_err("nonexistent is absent");
+    let error = rejected(&policy_schema(PROJECTS, &inherited_clause()));
     assert!(matches!(
         error,
         SchemaError::Schema(sql_traits::errors::Error::UnknownColumn { .. })
@@ -156,7 +151,10 @@ fn an_inherited_parent_rule_naming_an_absent_column_is_refused() {
 
 #[test]
 fn an_inherited_parent_rule_naming_a_declared_column_translates() {
-    let (model, tuples, _) = outputs_for(&declared_parent_column_schema(), &inherited_clause());
+    let (model, tuples, _) = outputs_for(
+        &{ format!("{PROJECTS}ALTER TABLE projects ADD COLUMN nonexistent TEXT;") },
+        &inherited_clause(),
+    );
     assert!(tuples.contains("\"nonexistent\""), "{tuples}");
     assert!(!model.contains("define can_select: no_access"), "{model}");
 }
@@ -165,10 +163,22 @@ fn an_inherited_parent_rule_naming_a_declared_column_translates() {
 /// the column against the subquery's own table, where the name happens to exist.
 #[test]
 fn a_column_borrowed_from_a_joined_relation_is_refused() {
-    let sql = joined_column_schema();
+    let sql = {
+        let sql = format!(
+            "CREATE TABLE customers (id TEXT PRIMARY KEY, org_id TEXT);
+         CREATE TABLE orders (id TEXT PRIMARY KEY, customer_id TEXT REFERENCES customers(id));
+         CREATE TABLE line_items (
+             id TEXT PRIMARY KEY, order_id TEXT REFERENCES orders(id), sku TEXT);
+         ALTER TABLE line_items ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p ON line_items FOR SELECT USING (
+             order_id IN (SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id
+                          WHERE c.id = {CALLER}));"
+        );
+        sql
+    };
     let db = support::deployment::db(&sql);
-    let outputs = caller_translator()
-        .translate(&db)
+    let outputs = db
+        .translate(&caller_translator())
         .expect("translation should plan")
         .outputs_accepting_gaps();
     let tuples = format_tuples(outputs.tuple_queries());
@@ -253,65 +263,10 @@ fn parse_expr(sql: &str) -> Expr {
 const PROJECTS: &str = "CREATE TABLE projects (id TEXT PRIMARY KEY, owner TEXT);
          CREATE TABLE docs (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id));";
 
-fn joined_column_schema() -> String {
-    let sql = format!(
-        "CREATE TABLE customers (id TEXT PRIMARY KEY, org_id TEXT);
-         CREATE TABLE orders (id TEXT PRIMARY KEY, customer_id TEXT REFERENCES customers(id));
-         CREATE TABLE line_items (
-             id TEXT PRIMARY KEY, order_id TEXT REFERENCES orders(id), sku TEXT);
-         ALTER TABLE line_items ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY p ON line_items FOR SELECT USING (
-             order_id IN (SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id
-                          WHERE c.id = {CALLER}));"
-    );
-    sql
-}
-
 fn caller_translator() -> rls2fga::translator::Translator {
     TranslatorBuilder::new(support::deployment::deployment([
         support::deployment::caller("app.user_id"),
     ]))
     .with_min_confidence(ConfidenceLevel::B)
     .build()
-}
-
-#[cfg(all(not(target_os = "windows"), feature = "client"))]
-pub(crate) fn catalog_cases() -> Vec<support::catalog::CatalogCase> {
-    let mut cases = vec![
-        support::catalog::CatalogCase {
-            name: "absent_column::term_catalog".to_string(),
-            schema: PROJECTS.to_string(),
-            translator: caller_translator(),
-            session_time_zone: None,
-        },
-        support::catalog::CatalogCase {
-            name: "absent_column::joined_column".to_string(),
-            schema: format!("{}{}", support::deployment::ROLES, joined_column_schema()),
-            translator: caller_translator(),
-            session_time_zone: None,
-        },
-    ];
-    for (index, (using, column_type)) in column_clauses().into_iter().enumerate() {
-        cases.push(support::catalog::CatalogCase {
-            name: format!("absent_column::declared_ghost_{index}"),
-            schema: format!(
-                "{}{}",
-                support::deployment::ROLES,
-                policy_schema(&declared_ghost_schema(column_type), &using)
-            ),
-            translator: column_translator(),
-            session_time_zone: None,
-        });
-    }
-    cases.push(support::catalog::CatalogCase {
-        name: "absent_column::declared_parent_column".to_string(),
-        schema: format!(
-            "{}{}",
-            support::deployment::ROLES,
-            policy_schema(&declared_parent_column_schema(), &inherited_clause())
-        ),
-        translator: column_translator(),
-        session_time_zone: None,
-    });
-    cases
 }
