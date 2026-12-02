@@ -1,11 +1,12 @@
 //! What one `PostgreSQL` request contributes to every `OpenFGA` check answering it, and the
 //! checks deciding one row of a statement it runs.
 //!
-//! [`Translation::request`] turns the role a session acts as and the text of every setting
-//! it sets into the subject, contextual tuples and context each check carries.
-//! [`Translation::judgement`] names the checks deciding one statement on one row, and
-//! [`RowChecks::verdict`] folds their answers into the [`Verdict`] `PostgreSQL` reaches on
-//! that row.
+//! [`Translation::request`](crate::translator::Translation::request) turns the role a session
+//! acts as and the text of every setting it sets into the subject, contextual tuples and
+//! context each check carries. [`Translation::judgement`](crate::translator::Translation::judgement)
+//! names the checks deciding one statement on one row, and
+//! [`RowChecks::verdict`](crate::request::RowChecks::verdict) folds their answers into the
+//! [`Verdict`](crate::request::Verdict) `PostgreSQL` reaches on that row.
 //!
 //! ```
 //! use rls2fga::parser::sql_parser::{parse_schema, Deployment};

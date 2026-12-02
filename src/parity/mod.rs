@@ -1,14 +1,14 @@
 //! Replaying `sql-traits`' recorded row-level security cases on the model.
 //!
 //! A case's `schema.sql` and `seed.sql` load into a fresh PostgreSQL database, a
-//! [`Database`], which stays the source of the model's tuples
-//! and of each probe's rows. [`replay`] translates the schema,
+//! [`Database`](crate::parity::Database), which stays the source of the model's tuples
+//! and of each probe's rows. [`replay`](crate::parity::replay) translates the schema,
 //! loads the model and the seeded rows' records into a store of their own on a running
 //! `OpenFGA`, and answers each probe the way `sql_traits::parity::Fixture::judge`
 //! compares with PostgreSQL's recorded answer.
 //!
 //! A statement the caller's acting role lacks a privilege for fails before any row, as
-//! [`Translation::acting_privileges`]
+//! [`Translation::acting_privileges`](crate::translator::Translation::acting_privileges)
 //! answers, a read with `PostgreSQL`'s `permission denied for table <t>` and a write with
 //! SQLSTATE 42501. Otherwise a write's verdict is split the way PostgreSQL acts on a row.
 //! A row whose stored row fails a judgement is denied alone, as a `USING` clause skips it.
@@ -16,7 +16,7 @@
 //! fails aborts the whole statement, so every row of that statement is denied.
 //!
 //! A statement naming a view running with its owner's rights is answered by the table the
-//! view writes, as [`Translation::view_paths`]
+//! view writes, as [`Translation::view_paths`](crate::translator::Translation::view_paths)
 //! routes it, and the owner's run producing its row writes that table, where the view's
 //! check option cannot refuse the row the model judges.
 
