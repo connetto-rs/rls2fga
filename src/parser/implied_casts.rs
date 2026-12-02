@@ -919,144 +919,142 @@ fn with_typed_operands<DB: DatabaseLike>(
     ) {
         let mut view = proofs.view();
         // Inner expressions come first, so an enclosing rewrite is built over theirs.
-        let _ = crate::visit::walk(
-            &expression,
-            &mut PostOrder(|occurrence: &Expr| {
-                let proved = match occurrence {
-                    Expr::Like { any: false, .. } | Expr::ILike { any: false, .. } => view
-                        .pattern_coercions(occurrence)
-                        .ok()
-                        .flatten()
-                        .filter(|coercions| {
-                            coercions.subject.is_some()
-                                || coercions.pattern.is_some()
-                                || coercions.escape.is_some()
-                        })
-                        .map(Proved::Pattern),
-                    Expr::BinaryOp { .. } => view
-                        .operator_coercions(occurrence)
-                        .ok()
-                        .flatten()
-                        .filter(|coercions| coercions.left.is_some() || coercions.right.is_some())
-                        .map(Proved::Operator),
-                    Expr::Between { .. } => view
-                        .range_coercions(occurrence)
-                        .ok()
-                        .flatten()
-                        .map(Proved::Range),
-                    Expr::In {
-                        target: InTarget::List(_),
-                        global: false,
-                        ..
-                    } => view
-                        .membership_coercions(occurrence)
-                        .ok()
-                        .flatten()
-                        .map(Proved::Membership),
-                    Expr::AnyOp { .. } | Expr::AllOp { .. } => view
-                        .quantified_coercions(occurrence)
-                        .ok()
-                        .flatten()
-                        .filter(|coercions| match coercions {
-                            QuantifiedCoercions::Scalar {
-                                comparison,
-                                elements,
-                                array,
-                            } => {
-                                comparison.left.is_some()
-                                    || array.is_some()
-                                    || match elements {
-                                        QuantifiedElements::Whole => false,
-                                        QuantifiedElements::Constructor(conversions) => {
-                                            conversions.iter().any(Option::is_some)
-                                        }
-                                        QuantifiedElements::PushedCast(_) => true,
+        let mut post_order = PostOrder(|occurrence: &Expr| {
+            let proved = match occurrence {
+                Expr::Like { any: false, .. } | Expr::ILike { any: false, .. } => view
+                    .pattern_coercions(occurrence)
+                    .ok()
+                    .flatten()
+                    .filter(|coercions| {
+                        coercions.subject.is_some()
+                            || coercions.pattern.is_some()
+                            || coercions.escape.is_some()
+                    })
+                    .map(Proved::Pattern),
+                Expr::BinaryOp { .. } => view
+                    .operator_coercions(occurrence)
+                    .ok()
+                    .flatten()
+                    .filter(|coercions| coercions.left.is_some() || coercions.right.is_some())
+                    .map(Proved::Operator),
+                Expr::Between { .. } => view
+                    .range_coercions(occurrence)
+                    .ok()
+                    .flatten()
+                    .map(Proved::Range),
+                Expr::In {
+                    target: InTarget::List(_),
+                    global: false,
+                    ..
+                } => view
+                    .membership_coercions(occurrence)
+                    .ok()
+                    .flatten()
+                    .map(Proved::Membership),
+                Expr::AnyOp { .. } | Expr::AllOp { .. } => view
+                    .quantified_coercions(occurrence)
+                    .ok()
+                    .flatten()
+                    .filter(|coercions| match coercions {
+                        QuantifiedCoercions::Scalar {
+                            comparison,
+                            elements,
+                            array,
+                        } => {
+                            comparison.left.is_some()
+                                || array.is_some()
+                                || match elements {
+                                    QuantifiedElements::Whole => false,
+                                    QuantifiedElements::Constructor(conversions) => {
+                                        conversions.iter().any(Option::is_some)
                                     }
-                            }
-                            QuantifiedCoercions::Row(_) => true,
-                        })
-                        .map(Proved::Quantified),
-                    Expr::Function(Function {
-                        args: FunctionArguments::List(list),
-                        ..
-                    }) => {
-                        if let Ok(Some(sqlparser_expr_eval::CallResolution::Function(coercions))) =
-                            view.call_resolution(occurrence)
-                        {
-                            let passed: Vec<&Expr> = passed_expressions(&list.args).collect();
-                            if passed.len() == list.args.len()
-                                && passed.len() == coercions.arguments.len()
-                            {
-                                for (argument, conversion) in
-                                    passed.into_iter().zip(&coercions.arguments)
-                                {
-                                    record_conversion(
-                                        &mut view,
-                                        &mut replacements,
-                                        argument,
-                                        conversion.as_ref(),
-                                    );
+                                    QuantifiedElements::PushedCast(_) => true,
                                 }
-                            }
                         }
-                        if let Ok(Some(coercions)) = view.operator_coercions(occurrence) {
-                            let mut passed = passed_expressions(&list.args);
-                            if let (Some(left), Some(right), None) =
-                                (passed.next(), passed.next(), passed.next())
+                        QuantifiedCoercions::Row(_) => true,
+                    })
+                    .map(Proved::Quantified),
+                Expr::Function(Function {
+                    args: FunctionArguments::List(list),
+                    ..
+                }) => {
+                    if let Ok(Some(sqlparser_expr_eval::CallResolution::Function(coercions))) =
+                        view.call_resolution(occurrence)
+                    {
+                        let passed: Vec<&Expr> = passed_expressions(&list.args).collect();
+                        if passed.len() == list.args.len()
+                            && passed.len() == coercions.arguments.len()
+                        {
+                            for (argument, conversion) in
+                                passed.into_iter().zip(&coercions.arguments)
                             {
                                 record_conversion(
                                     &mut view,
                                     &mut replacements,
-                                    left,
-                                    coercions.left.as_ref(),
-                                );
-                                record_conversion(
-                                    &mut view,
-                                    &mut replacements,
-                                    right,
-                                    coercions.right.as_ref(),
+                                    argument,
+                                    conversion.as_ref(),
                                 );
                             }
                         }
-                        None
                     }
-                    // Only the tested value is converted, so rewrites inside the subquery stand.
-                    Expr::In {
-                        expr,
-                        target: InTarget::Subquery(_),
-                        ..
-                    } => {
-                        match view.quantified_coercions(occurrence).ok().flatten() {
-                            Some(QuantifiedCoercions::Scalar {
-                                comparison: comparison @ OperatorCoercions { left: Some(_), .. },
-                                elements: QuantifiedElements::Whole,
-                                array: None,
-                            }) => record_conversion(
+                    if let Ok(Some(coercions)) = view.operator_coercions(occurrence) {
+                        let mut passed = passed_expressions(&list.args);
+                        if let (Some(left), Some(right), None) =
+                            (passed.next(), passed.next(), passed.next())
+                        {
+                            record_conversion(
                                 &mut view,
                                 &mut replacements,
-                                expr,
-                                comparison.left.as_ref(),
-                            ),
-                            Some(QuantifiedCoercions::Row(fields)) => {
-                                if let Some(converted) =
-                                    converted_row(&mut view, expr, &fields, &replacements)
-                                {
-                                    replacements.insert(core::ptr::from_ref(&**expr), converted);
-                                }
-                            }
-                            _ => {}
+                                left,
+                                coercions.left.as_ref(),
+                            );
+                            record_conversion(
+                                &mut view,
+                                &mut replacements,
+                                right,
+                                coercions.right.as_ref(),
+                            );
                         }
-                        None
                     }
-                    _ => None,
-                };
-                if let Some(replacement) =
-                    proved.and_then(|proved| rebuilt(&mut view, occurrence, proved, &replacements))
-                {
-                    replacements.insert(core::ptr::from_ref(occurrence), replacement);
+                    None
                 }
-            }),
-        );
+                // Only the tested value is converted, so rewrites inside the subquery stand.
+                Expr::In {
+                    expr,
+                    target: InTarget::Subquery(_),
+                    ..
+                } => {
+                    match view.quantified_coercions(occurrence).ok().flatten() {
+                        Some(QuantifiedCoercions::Scalar {
+                            comparison: comparison @ OperatorCoercions { left: Some(_), .. },
+                            elements: QuantifiedElements::Whole,
+                            array: None,
+                        }) => record_conversion(
+                            &mut view,
+                            &mut replacements,
+                            expr,
+                            comparison.left.as_ref(),
+                        ),
+                        Some(QuantifiedCoercions::Row(fields)) => {
+                            if let Some(converted) =
+                                converted_row(&mut view, expr, &fields, &replacements)
+                            {
+                                replacements.insert(core::ptr::from_ref(&**expr), converted);
+                            }
+                        }
+                        _ => {}
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(replacement) =
+                proved.and_then(|proved| rebuilt(&mut view, occurrence, proved, &replacements))
+            {
+                replacements.insert(core::ptr::from_ref(occurrence), replacement);
+            }
+        });
+        let _ = crate::visit::walk(&expression, &mut post_order);
     }
     let _ = crate::visit::walk_mut(&mut expression, &mut Replace(replacements));
     expression

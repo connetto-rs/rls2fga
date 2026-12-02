@@ -41,14 +41,6 @@ pub(crate) fn visit_expressions_mut<T: VisitMut + ?Sized, B>(
     walk_mut(node, &mut ExpressionsMut(&mut f))
 }
 
-/// Calls `f` on every relation name of `node`, as `sqlparser::ast::visit_relations` does.
-pub(crate) fn visit_relations<T: Visit + ?Sized, B>(
-    node: &T,
-    mut f: impl FnMut(&ObjectName) -> ControlFlow<B>,
-) -> ControlFlow<B> {
-    walk(node, &mut Relations(&mut f))
-}
-
 struct Expressions<'a, B>(&'a mut dyn FnMut(&Expr) -> ControlFlow<B>);
 
 impl<B> Visitor for Expressions<'_, B> {
@@ -66,16 +58,6 @@ impl<B> VisitorMut for ExpressionsMut<'_, B> {
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<B> {
         (self.0)(expr)
-    }
-}
-
-struct Relations<'a, B>(&'a mut dyn FnMut(&ObjectName) -> ControlFlow<B>);
-
-impl<B> Visitor for Relations<'_, B> {
-    type Break = B;
-
-    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<B> {
-        (self.0)(relation)
     }
 }
 
