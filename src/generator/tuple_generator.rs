@@ -13,7 +13,7 @@ use crate::generator::ir::{
     GranteeSubject, MembershipGate, ShareComparison, TupleSource, TupleSourceKey,
     SINGLETON_OBJECT_KEY,
 };
-use crate::generator::model_generator::{DirectSubject, SchemaPlan};
+use crate::generator::model_generator::{ConditionSpec, DirectSubject, SchemaPlan};
 pub use crate::generator::notes::SkippedTuples;
 use crate::generator::well_known::{
     deny_relation, WellKnownTypes, ARRAY_ELEMENT_ALIAS, HOLDER_OBJECT_ID,
@@ -149,7 +149,8 @@ pub enum TupleRowError {
     MalformedObject(String),
     /// The subject is not a `type:key` name.
     MalformedSubject(String),
-    /// The context is not a non-empty object of scalars.
+    /// The context is not an object of scalars, or is empty where the condition stores
+    /// values in its tuples.
     MalformedContext(String),
     /// The relation is the one the model denies with. Nothing populates it, so a row
     /// naming it is a mistake, and reading it back would hand the caller a fact the
@@ -190,9 +191,11 @@ impl core::fmt::Display for TupleRowError {
             ),
             Self::MalformedObject(name) => write!(f, "the object {name} is not a type:key name"),
             Self::MalformedSubject(name) => write!(f, "the subject {name} is not a type:key name"),
-            Self::MalformedContext(text) => {
-                write!(f, "the context {text} is not a non-empty object of scalars")
-            }
+            Self::MalformedContext(text) => write!(
+                f,
+                "the context {text} is not an object of scalars, or is empty where the \
+                 condition stores values"
+            ),
             Self::RelationGrantsNobody {
                 type_name,
                 relation,
@@ -269,13 +272,14 @@ pub(crate) fn record_from_tuple_row(
         object: row.object.to_string(),
         relation: relation.clone(),
         subject: row.subject.to_string(),
-        context: row_context(&row, &type_plan.type_name, relation, subjects)?,
+        context: row_context(&row, plan, &type_plan.type_name, relation, subjects)?,
     })
 }
 
 /// The context the row carries, once the relation is known to accept it.
 fn row_context(
     row: &TupleRow<'_>,
+    plan: &SchemaPlan,
     object_type: &TypeName,
     relation: &RelationName,
     subjects: &[DirectSubject],
@@ -311,7 +315,13 @@ fn row_context(
     }) else {
         return Err(mismatch(Some(condition.name)));
     };
+    // A condition reading only the request leaves its tuple nothing to store.
+    let stores_values = plan
+        .conditions
+        .get(named)
+        .is_none_or(ConditionSpec::stores_values);
     let values = context_entries(condition.context)
+        .filter(|values| !values.is_empty() || !stores_values)
         .ok_or_else(|| TupleRowError::MalformedContext(condition.context.to_string()))?;
     Ok(Some(RecordContextValue {
         condition: named.clone(),
@@ -320,8 +330,7 @@ fn row_context(
 }
 
 /// Every key and scalar a conditional tuple's context holds, rendered as the tuple
-/// SQL renders it. [`None`] for an empty or non-scalar context, which no conditional
-/// tuple should carry.
+/// SQL renders it. [`None`] for a context that is not an object of scalars.
 fn context_entries(context: &str) -> Option<BTreeMap<String, String>> {
     let parsed: serde_json::Value = serde_json::from_str(context).ok()?;
     let object = parsed.as_object()?;
@@ -335,7 +344,7 @@ fn context_entries(context: &str) -> Option<BTreeMap<String, String>> {
         };
         values.insert(key.clone(), text);
     }
-    (!values.is_empty()).then_some(values)
+    Some(values)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

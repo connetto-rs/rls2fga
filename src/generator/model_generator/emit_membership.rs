@@ -4231,7 +4231,7 @@ impl RequestShares<'_> {
                 spec.parameters.extend([
                     (
                         gate.parameter.to_string(),
-                        ConditionParameter::Scalar(TIMESTAMP_PARAMETER_TYPE),
+                        ConditionParameter::Stored(TIMESTAMP_PARAMETER_TYPE),
                     ),
                     gate.clock.declaration(),
                 ]);

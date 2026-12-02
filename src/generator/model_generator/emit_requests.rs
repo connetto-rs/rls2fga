@@ -104,7 +104,7 @@ pub(super) fn request_comparison_spec(
         parameters: [
             (
                 row_parameter.to_string(),
-                ConditionParameter::Scalar(STRING_PARAMETER_TYPE),
+                ConditionParameter::Stored(STRING_PARAMETER_TYPE),
             ),
             (request_name, request_type),
         ]
@@ -162,7 +162,7 @@ fn fallback_comparison_spec(
         parameters: [
             (
                 row_parameter.to_string(),
-                ConditionParameter::Scalar(STRING_PARAMETER_TYPE),
+                ConditionParameter::Stored(STRING_PARAMETER_TYPE),
             ),
             (
                 SETTINGS_PARAMETER.to_string(),
@@ -474,7 +474,7 @@ pub(crate) fn conditional_gate_expr<DB: DatabaseLike>(
             parameters: [
                 (
                     row_parameter.to_string(),
-                    ConditionParameter::Scalar(parameter_type),
+                    ConditionParameter::Stored(parameter_type),
                 ),
                 clock.declaration(),
             ]
@@ -612,7 +612,7 @@ pub(crate) fn declare_temporal_condition<DB: DatabaseLike>(
             [
                 (
                     gate.parameter.to_string(),
-                    ConditionParameter::Scalar(TIMESTAMP_PARAMETER_TYPE),
+                    ConditionParameter::Stored(TIMESTAMP_PARAMETER_TYPE),
                 ),
                 gate.clock.declaration(),
             ]
@@ -737,7 +737,7 @@ pub(crate) fn emit_membership_in_caller_set<DB: DatabaseLike>(
     let mut parameters = vec![
         (
             row_parameter.to_string(),
-            ConditionParameter::Scalar(STRING_PARAMETER_TYPE),
+            ConditionParameter::Stored(STRING_PARAMETER_TYPE),
         ),
         (
             request_parameter.to_string(),
@@ -748,7 +748,7 @@ pub(crate) fn emit_membership_in_caller_set<DB: DatabaseLike>(
         expression = format!("{expression} && {}", gate.fragment);
         parameters.push((
             gate.parameter.to_string(),
-            ConditionParameter::Scalar(TIMESTAMP_PARAMETER_TYPE),
+            ConditionParameter::Stored(TIMESTAMP_PARAMETER_TYPE),
         ));
         parameters.push(gate.clock.declaration());
     }
@@ -908,7 +908,7 @@ mod tests {
                 parameters: [
                     (
                         "required_value".to_string(),
-                        ConditionParameter::Scalar(STRING_PARAMETER_TYPE),
+                        ConditionParameter::Stored(STRING_PARAMETER_TYPE),
                     ),
                     (
                         SETTINGS_PARAMETER.to_string(),

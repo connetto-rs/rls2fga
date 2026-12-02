@@ -53,7 +53,7 @@ pub struct ConditionParamType {
 /// generic, a single value names none.
 fn condition_param_type(kind: &ConditionParameter) -> ConditionParamType {
     match kind {
-        ConditionParameter::Scalar(type_name) => ConditionParamType {
+        ConditionParameter::Stored(type_name) => ConditionParamType {
             parameter_type: (*type_name).to_string(),
             generic_types: None,
         },

@@ -246,7 +246,7 @@ impl ConditionSpec {
         let mut key = self.expression.clone();
         for (parameter, kind) in &self.parameters {
             let (shape, element) = match kind {
-                ConditionParameter::Scalar(element) => ("scalar", *element),
+                ConditionParameter::Stored(element) => ("scalar", *element),
                 ConditionParameter::ListOf(element) => ("list", *element),
                 ConditionParameter::MapOf(element) => ("map", *element),
                 ConditionParameter::Clock(_) => ("scalar", TIMESTAMP_PARAMETER_TYPE),
@@ -262,13 +262,22 @@ impl ConditionSpec {
             stable_hex_suffix(&key)
         ))
     }
+
+    /// Whether its tuples store a value of their own, which a condition reading only the
+    /// request does not.
+    pub(crate) fn stores_values(&self) -> bool {
+        self.parameters
+            .values()
+            .any(|kind| matches!(kind, ConditionParameter::Stored(_)))
+    }
 }
 
-/// A condition parameter's type.
+/// A condition parameter's type, and who supplies its value. The tuple stores a
+/// [`Stored`](Self::Stored) value, and the request carries every other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConditionParameter {
-    /// One value, named as the API names it.
-    Scalar(&'static str),
+    /// One value of the named type, which the tuple stores in its context.
+    Stored(&'static str),
     /// A list of values of the named element type.
     ListOf(&'static str),
     /// A map of values of the named value type, keyed by text.
@@ -2168,7 +2177,7 @@ fn clock_parameters(
         .flat_map(|spec| spec.parameters.values())
         .filter_map(|kind| match kind {
             ConditionParameter::Clock(clock) => Some(clock),
-            ConditionParameter::Scalar(_)
+            ConditionParameter::Stored(_)
             | ConditionParameter::ListOf(_)
             | ConditionParameter::MapOf(_) => None,
         })

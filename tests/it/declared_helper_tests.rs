@@ -6,12 +6,13 @@ use core::fmt::Write as _;
 use rls2fga::classifier::patterns::{
     ClassifiedExpr, GrantRows, HelperGrantee, HelperSetArm, PatternClass, UnclassifiedExpr,
 };
-use rls2fga::generator::tuple_generator::SkippedTuples;
+use rls2fga::generator::tuple_generator::{SkippedTuples, TupleCondition, TupleRow};
 use rls2fga::parser::sql_parser::SessionSetting;
 use rls2fga::translator::{Translator, TranslatorBuilder};
 use rls2fga::types::{AttributeLiteral, AttributePredicate, AttributeTest, ConfidenceLevel};
 use rls2fga::types::{
-    ColumnName, RequestNormalization, RequestPredicate, RowDecision, TranslationNote,
+    ColumnName, RecordDerivation, RequestNormalization, RequestPredicate, RowDecision,
+    TranslationNote,
 };
 use sqlparser::ast::DataType;
 
@@ -2855,6 +2856,54 @@ fn an_audience_arm_kept_while_a_caller_is_unset_holds_while_the_request_omits_on
         "{:#?}",
         outputs.notes()
     );
+}
+
+/// The one row a presence gate's tuple query returns reads back as the fact its
+/// description states, for a gate holding while the request carries the caller and for
+/// one holding while it omits it. The condition reads only the request, so the row's
+/// context stores no value.
+#[test]
+fn a_presence_gate_row_reads_back_as_the_fact_its_description_states() {
+    for (sql, state) in [
+        (SIGNED_IN.to_string(), "_carried_"),
+        (anonymous_audience(), "_absent_"),
+    ] {
+        let outputs = db_of(&sql)
+            .translate(&signed_in_translator())
+            .expect("the schema should plan")
+            .outputs()
+            .expect("every clause should translate");
+        let mut gates = 0usize;
+        for query in outputs.tuple_queries() {
+            let Some(RecordDerivation::Constant { record }) = query
+                .description
+                .as_ref()
+                .map(|description| &description.derivation)
+            else {
+                continue;
+            };
+            if !record.relation.as_str().contains(state) {
+                continue;
+            }
+            let context = record
+                .context
+                .as_ref()
+                .expect("a presence gate's fact names its condition");
+            let stored = serde_json::to_string(&context.values).expect("text maps serialize");
+            let back = outputs.record_from_tuple_row(TupleRow {
+                object: &record.object,
+                relation: record.relation.as_str(),
+                subject: &record.subject,
+                condition: Some(TupleCondition {
+                    name: context.condition.as_str(),
+                    context: &stored,
+                }),
+            });
+            assert_eq!(back.as_ref(), Ok(record), "{}", query.sql);
+            gates += 1;
+        }
+        assert_eq!(gates, 1, "{state} gate rows read back");
+    }
 }
 
 /// An arm kept only while the request leaves unset a caller every request sets is
