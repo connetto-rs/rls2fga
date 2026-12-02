@@ -169,7 +169,7 @@ pub enum JudgementError {
     /// The row does not render its object or its records.
     #[error(transparent)]
     Record(#[from] RecordError),
-    /// An answer or a row version this judgement does not read.
+    /// An answer nested where this judgement does not read it.
     #[error("unsupported answer {0}")]
     Unsupported(String),
     /// [`RowChecks::verdict`] was given another number of answers than it has checks.
@@ -565,14 +565,8 @@ impl<'t> Judgement<'t> {
         let produced_start = checks.len();
         for judgement in judgements
             .iter()
-            .filter(|judgement| judgement.version != RowVersion::Existing)
+            .filter(|judgement| judgement.version == RowVersion::Resulting)
         {
-            if judgement.version != RowVersion::Resulting {
-                return Err(JudgementError::Unsupported(format!(
-                    "{:?}",
-                    judgement.version
-                )));
-            }
             let row = resulting.ok_or(JudgementError::NoResultingRow)?;
             let naming = self
                 .translation

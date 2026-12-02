@@ -97,6 +97,7 @@ mod policy_oracle_tests;
 mod policy_reads_tests;
 mod relation_shapes_tests;
 mod request_api_parity_tests;
+mod request_api_tests;
 mod request_gate_parity_tests;
 mod request_gate_recipe_parity_tests;
 mod request_gate_tests;
