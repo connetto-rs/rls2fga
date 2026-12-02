@@ -205,6 +205,92 @@ fn grants_nothing_reads_only_the_base_of_an_exclusion() {
     );
 }
 
+fn plan_with_denied_operands(relations: [(&str, UsersetExpr); 4]) -> TypePlan {
+    let mut plan = TypePlan::new(TypeName::canonicalized("docs"));
+    plan.ensure_direct(
+        deny_relation(),
+        vec![DirectSubject::Type(TypeName::canonicalized("nobody"))],
+    );
+    plan.ensure_direct(
+        "owner",
+        vec![DirectSubject::Type(TypeName::canonicalized(USER_TYPE))],
+    );
+    plan.ensure_direct(
+        "public_viewer",
+        vec![DirectSubject::Wildcard(TypeName::canonicalized(USER_TYPE))],
+    );
+    for (relation, expr) in relations {
+        plan.set_computed(relation, expr);
+    }
+    plan
+}
+
+/// `OpenFGA`'s weighted graph refuses an `and` whose operands resolve to different types,
+/// and `no_access` resolves to the placeholder type beside `user`. An `or` or `but not`
+/// arm that grants nothing builds, so it stays.
+#[test]
+fn an_and_beside_an_operand_that_grants_nothing_collapses_to_the_denial() {
+    let relation = |name: &str| UsersetExpr::Computed(RelationName::canonicalized(name));
+    let denied = || UsersetExpr::Computed(deny_relation());
+    let excluding = |base: UsersetExpr, subtract: UsersetExpr| UsersetExpr::Exclusion {
+        base: Box::new(base),
+        subtract: Box::new(subtract),
+    };
+    let plan = plan_with_denied_operands([
+        (
+            "can_select",
+            UsersetExpr::Intersection(vec![relation("public_viewer"), denied()]),
+        ),
+        ("can_update", excluding(relation("owner"), denied())),
+        ("can_delete", excluding(denied(), relation("owner"))),
+        (
+            "can_insert",
+            UsersetExpr::Union(vec![
+                relation("owner"),
+                UsersetExpr::Intersection(vec![relation("public_viewer"), relation("can_delete")]),
+            ]),
+        ),
+    ]);
+    let mut all_types = BTreeMap::from([(plan.type_name.clone(), plan)]);
+
+    collapse_denied_operands(&mut all_types);
+
+    let plan = all_types.values().next().expect("one type");
+    for (relation_name, expected) in [
+        ("can_select", denied()),
+        ("can_update", excluding(relation("owner"), denied())),
+        ("can_delete", excluding(denied(), relation("owner"))),
+        (
+            "can_insert",
+            UsersetExpr::Union(vec![relation("owner"), denied()]),
+        ),
+    ] {
+        assert_eq!(
+            plan.computed_relations.get(relation_name),
+            Some(&expected),
+            "{relation_name}"
+        );
+    }
+}
+
+#[test]
+fn an_and_whose_operands_all_may_grant_is_kept() {
+    let relation = |name: &str| UsersetExpr::Computed(RelationName::canonicalized(name));
+    let kept = UsersetExpr::Intersection(vec![relation("public_viewer"), relation("owner")]);
+    let plan = plan_with_denied_operands([
+        ("can_select", kept.clone()),
+        ("can_update", relation("owner")),
+        ("can_delete", relation("owner")),
+        ("can_insert", relation("owner")),
+    ]);
+    let mut all_types = BTreeMap::from([(plan.type_name.clone(), plan)]);
+
+    collapse_denied_operands(&mut all_types);
+
+    let plan = all_types.values().next().expect("one type");
+    assert_eq!(plan.computed_relations.get("can_select"), Some(&kept));
+}
+
 #[test]
 fn a_computed_cycle_is_neither_a_denial_nor_a_local_grant() {
     let (_, mut owner) = plan_from_policy_sql(

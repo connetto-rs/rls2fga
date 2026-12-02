@@ -250,21 +250,24 @@ CREATE POLICY docs_admin ON docs FOR DELETE
     USING (pg_has_role(current_user, 'editor', 'MEMBER WITH ADMIN OPTION'));
 ",
     );
-    let dsl = database
+    let outputs = database
         .translate(&generation_translator())
         .expect("translation plans")
-        .outputs_accepting_gaps()
-        .model();
+        .outputs_accepting_gaps();
+    let answer =
+        |statement| support::footgun::action_answer(outputs.translation(), "docs", statement);
 
     assert_eq!(
-        support::footgun::relation_definition(&dsl, "docs", "can_select").as_deref(),
-        Some("public_viewer and acting_app_user from request_gate"),
-        "the acting role's membership admits the read:\n{dsl}"
+        answer(ActionStatement::Select),
+        Some(&ActionAnswer::Unrestricted),
+        "the acting role's membership admits the read:\n{}",
+        outputs.model()
     );
     assert_eq!(
-        support::footgun::relation_definition(&dsl, "docs", "can_delete").as_deref(),
-        Some("no_access and acting_app_user from request_gate and can_select"),
-        "the acting role holds no admin option on the role:\n{dsl}"
+        answer(ActionStatement::Delete),
+        Some(&ActionAnswer::Denied),
+        "the acting role holds no admin option on the role:\n{}",
+        outputs.model()
     );
 }
 

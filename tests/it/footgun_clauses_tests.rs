@@ -211,9 +211,9 @@ CREATE POLICY docs_del ON docs FOR DELETE USING (editor_id = current_setting('ap
         .model();
     let can_delete =
         relation_definition(&dsl, "docs", "can_delete").expect("docs should define can_delete");
-    assert!(
-        can_delete.contains("can_select"),
-        "can_delete = '{can_delete}' must require reading the row:\n{dsl}"
+    assert_eq!(
+        can_delete, "no_access",
+        "the delete requires reading the row, and no row is readable:\n{dsl}"
     );
     assert_eq!(
         relation_definition(&dsl, "docs", "can_select").as_deref(),

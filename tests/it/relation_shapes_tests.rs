@@ -2157,8 +2157,8 @@ CREATE POLICY docs_upd ON docs FOR UPDATE USING (owner_id = auth_current_user_id
 
     let model = outputs.model();
     assert!(
-        model.contains("define can_update_check: no_access and can_select"),
-        "the check half falls to the denial beside the read it still guards:\n{model}"
+        model.contains("define can_update_check: no_access\n"),
+        "the check half falls to the denial:\n{model}"
     );
     assert!(
         model.contains("define can_select_for_update: can_update_using"),

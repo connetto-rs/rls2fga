@@ -113,9 +113,9 @@ pub(crate) use paths::PlannedPath;
 use paths::{fold_path_answers, PathBuild};
 use role_threshold::{populate_role_threshold_sources, RoleThresholdTables};
 use simplify::{
-    drop_implied_insert_readback, grants_nothing, inline_synthetic_rule_aliases,
-    narrow_grant_sources_to_declared, prune_unreferenced_relations, reach_column_relations,
-    reach_userset, requires_read_access, simplify_redundant_select_gates,
+    collapse_denied_operands, drop_implied_insert_readback, grants_nothing,
+    inline_synthetic_rule_aliases, narrow_grant_sources_to_declared, prune_unreferenced_relations,
+    reach_column_relations, reach_userset, requires_read_access, simplify_redundant_select_gates,
 };
 pub(crate) use simplify::{relation_grants_every_actor, relation_grants_nothing};
 
@@ -1574,6 +1574,7 @@ pub(crate) fn build_plan_typing<DB: DatabaseLike>(
     define_locking_read_relations(&mut all_types);
     define_blanket_update_relations(&mut all_types);
     prune_plain_subjects_fed_only_by_gated_sources(&mut all_types, &settings.well_known);
+    collapse_denied_operands(&mut all_types);
     // Settled before pruning, which drops the relations only local answers read.
     let mut answers = action_answers(
         all_types.values(),

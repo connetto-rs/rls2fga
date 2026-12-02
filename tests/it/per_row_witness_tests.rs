@@ -308,7 +308,7 @@ CREATE POLICY p ON memos FOR SELECT USING (EXISTS (
     let can_select =
         relation_definition(&dsl, "memos", "can_select").expect("memos defines can_select");
     assert_eq!(
-        can_select, "no_access and acting_app_user from request_gate",
+        can_select, "no_access",
         "no sound compression exists, so the command denies:\n{dsl}"
     );
 }
