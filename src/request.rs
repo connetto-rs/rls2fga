@@ -9,9 +9,10 @@
 //! [`Verdict`](crate::request::Verdict) `PostgreSQL` reaches on that row.
 //!
 //! ```
+//! use rls2fga::parser::names::stored_identifier;
 //! use rls2fga::parser::sql_parser::{parse_schema, Deployment};
 //! use rls2fga::translator::TranslatorBuilder;
-//! use rls2fga::types::ActionStatement;
+//! use rls2fga::types::{ActionStatement, ColumnCommand, ColumnName, TableId};
 //! use sql_values::postgres::{InputContext, PgTimeZone, PgTimestampTz};
 //!
 //! let db = parse_schema(
@@ -32,10 +33,12 @@
 //!     .unwrap();
 //! assert_eq!(request.contextual.len(), 1, "the acting role alone");
 //!
-//! let columns = Default::default();
-//! let docs = &translation.row_naming()[0].table;
+//! // `SELECT "public" FROM Docs`, its names folded as `PostgreSQL` stores them.
+//! let docs = TableId::from_stored(None, stored_identifier("Docs", false).into_owned());
+//! let read = ColumnName::from_stored(stored_identifier("public", true));
+//! let columns = [(ColumnCommand::Select, vec![read])].into();
 //! let judgement = translation
-//!     .judgement(docs, ActionStatement::Select, &columns)
+//!     .judgement(&docs, ActionStatement::Select, &columns)
 //!     .unwrap();
 //! assert!(judgement.privileged("web_user").unwrap());
 //! let row = serde_json::json!({"id": "6f1c1d1e-0000-4000-8000-000000000001", "public": true});
