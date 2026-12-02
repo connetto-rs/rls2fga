@@ -225,20 +225,12 @@ fn user(subject: &str, settings: &[(&str, &str)]) -> Principal {
             .iter()
             .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
     );
-    holding_links(principal, &[])
+    principal
 }
 
 /// A caller identified by nothing but the role it acts as.
 fn role(subject: &str, login_role: &str) -> Principal {
-    holding_links(Principal::as_role(subject, login_role), &[])
-}
-
-/// The caller, its checks carrying the links it holds as a list, empty where it set none,
-/// and the request clock the expiries are compared against.
-fn holding_links(principal: Principal, links: &[&str]) -> Principal {
-    principal
-        .with_context(serde_json::json!({ "app_link_ids": links }))
-        .with_clock()
+    Principal::as_role(subject, login_role)
 }
 
 /// The schema with its deployment, registry and attribute columns, and an update on every
@@ -354,10 +346,7 @@ fn committed_principals() -> Vec<Principal> {
         user(OSCAR, &[]),
         user(PAUL, &[]),
         user(QUINN, &[]),
-        holding_links(
-            Principal::with_setting("link-holder", "app", "app.link_ids", &links),
-            &[L1, L2],
-        ),
+        Principal::with_setting("link-holder", "app", "app.link_ids", &links),
         role("anonymous", "app"),
         role("identity-writer", "identity_writer"),
     ]
@@ -441,8 +430,7 @@ fn accepting_an_invitation() -> ParityCase {
             "memberships",
             &["organization_id", "user_id", "state", "invitation_id"],
         );
-    let mut through_blocked =
-        Principal::with_setting("grace-via-in2", "app", "app.user_id", GRACE).acting_for(GRACE);
+    let mut through_blocked = Principal::with_setting("grace-via-in2", "app", "app.user_id", GRACE);
     through_blocked.session.extend([
         (
             "app.verified_email".to_string(),
@@ -450,7 +438,7 @@ fn accepting_an_invitation() -> ParityCase {
         ),
         ("app.installation_id".to_string(), IN2.to_string()),
     ]);
-    case.principals = vec![grace(), holding_links(through_blocked, &[])];
+    case.principals = vec![grace(), through_blocked];
     case.name = "core-schema-invitation".to_string();
     case
 }

@@ -230,7 +230,7 @@ mod parity {
                      (5, 'x', 'x', 'x', now() - interval '1 day')",
                 "CREATE ROLE reader; GRANT SELECT ON docs TO reader",
             ],
-            vec![Principal::as_role("dave", "reader").with_clock()],
+            vec![Principal::as_role("dave", "reader")],
         );
         let run = support::parity::run(&cluster, &case).await;
         for (object, visible) in [

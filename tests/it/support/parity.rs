@@ -23,13 +23,15 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use testcontainers::{ContainerAsync, GenericImage};
 
-use rls2fga::classifier::function_registry::{DeclaredSource, DeclaredSources};
 use rls2fga::json_row;
 use rls2fga::parser::sql_parser::SessionSetting;
+use rls2fga::request::{JudgementError, Request, Verdict};
+use rls2fga::translator::Translation;
 use rls2fga::types::{
     records_from_row, ActionAnswer, ActionRelations, ActionStatement, ColumnCommand, ColumnName,
     NoteSeverity, Record, RecordDescription, RecordError, RequestAtom, RequestComparison,
-    RequestPredicate, RowDecision, RowNaming, RowVersion, TableId, TranslationNote, ValueSource,
+    RequestNormalization, RequestPredicate, RowDecision, RowNaming, RowVersion, TableId,
+    TranslationNote, ValueSource,
 };
 
 use super::openfga;
@@ -39,6 +41,11 @@ diesel::define_sql_function! {
     fn current_setting(setting: diesel::sql_types::Text) -> diesel::sql_types::Text;
 }
 
+diesel::define_sql_function! {
+    /// `PostgreSQL`'s `lower(text)`, under the database's own collation.
+    fn lower(value: diesel::sql_types::Text) -> diesel::sql_types::Text;
+}
+
 /// One caller, on both sides.
 ///
 /// Nothing in the translation says which database role a subject is, which session values
@@ -46,17 +53,11 @@ diesel::define_sql_function! {
 pub(crate) struct Principal {
     /// Subject key, naming the caller in every answer and unique within a case.
     pub(crate) subject: String,
-    /// The user the caller acts for, asked about as `user:<user>`, its subject unless one
-    /// user acts as two callers.
-    pub(crate) user: String,
     /// Role the reading transaction switches to.
     pub(crate) login_role: String,
-    /// `set_config` values the policies read, applied local to the transaction.
+    /// `set_config` values the policies read, applied local to the transaction, and the
+    /// settings every check's request is built from.
     pub(crate) session: Vec<(String, String)>,
-    /// Request context every check carries.
-    pub(crate) context: serde_json::Value,
-    /// Whether every check carries the database's clock as `request_time`.
-    pub(crate) carries_request_time: bool,
     /// Whether a policy raises on a setting this caller never set.
     ///
     /// A caller holding no token is in that state and reads nothing, so the raise is a
@@ -76,21 +77,17 @@ impl Principal {
     pub(crate) fn with_setting(subject: &str, login_role: &str, key: &str, value: &str) -> Self {
         Self {
             subject: subject.to_string(),
-            user: subject.to_string(),
             login_role: login_role.to_string(),
             session: vec![(key.to_string(), value.to_string())],
-            context: serde_json::json!({}),
-            carries_request_time: false,
             reads_an_unset_setting: false,
             reads_a_non_json_document: false,
         }
     }
 
     /// An `app_reader` caller identified by `app.user_id`, whose `app.bot_list` holds
-    /// `keys`, or who set none. The request context carries the same list.
+    /// `keys`, or who set none.
     pub(crate) fn with_bot_list(subject: &str, keys: Option<&[&str]>) -> Self {
-        let mut principal = Self::with_setting(subject, "app_reader", "app.user_id", subject)
-            .with_context(serde_json::json!({ "app_bot_list": keys.unwrap_or_default() }));
+        let mut principal = Self::with_setting(subject, "app_reader", "app.user_id", subject);
         if let Some(keys) = keys {
             principal
                 .session
@@ -103,39 +100,16 @@ impl Principal {
     pub(crate) fn as_role(subject: &str, login_role: &str) -> Self {
         Self {
             subject: subject.to_string(),
-            user: subject.to_string(),
             login_role: login_role.to_string(),
             session: Vec::new(),
-            context: serde_json::json!({}),
-            carries_request_time: false,
             reads_an_unset_setting: false,
             reads_a_non_json_document: false,
         }
     }
 
-    /// The same caller, whose checks carry `context`.
-    ///
-    /// A condition the caller fills reads it, and only the case knows which parameter the
-    /// deployment declared.
-    pub(crate) fn with_context(mut self, context: serde_json::Value) -> Self {
-        self.context = context;
-        self
-    }
-
-    /// The same caller, asked about as `user:<user>`, for one user acting as two callers
-    /// such as directly and through an installation.
-    pub(crate) fn acting_for(mut self, user: &str) -> Self {
-        self.user = user.to_string();
-        self
-    }
-
-    /// The same caller, whose checks carry the database's clock.
-    ///
-    /// A condition against the request clock needs it, and reading it from the same
-    /// database the rows came from is what keeps the two sides asking about one instant.
-    pub(crate) fn with_clock(mut self) -> Self {
-        self.carries_request_time = true;
-        self
+    /// The settings the caller sets, keyed by name.
+    pub(crate) fn settings(&self) -> BTreeMap<String, String> {
+        self.session.iter().cloned().collect()
     }
 
     /// The same caller, whose read raises because a policy reads a setting it never set.
@@ -271,8 +245,8 @@ pub(crate) struct ParityCase {
     /// whole table, so the two loaders have to state the same facts. Declared by the case
     /// because a description that cannot be answered from one row is a gap, not a bug.
     pub(crate) loading_from_rows: bool,
-    /// A second instant to compare at, where the case names the oracle.
-    pub(crate) future: Option<FutureInstant>,
+    /// Further instants to compare at, each with the oracle the case names.
+    pub(crate) instants: Vec<OtherInstant>,
     /// The `TimeZone` the schema is created in, which `PostgreSQL` reads the policies'
     /// date and time literals in. `None` leaves the server's and tells rls2fga no zone.
     pub(crate) session_time_zone: Option<String>,
@@ -284,12 +258,13 @@ pub(crate) struct ParityCase {
 /// A moment the database cannot be asked about, and what it would answer there.
 ///
 /// A guard against the clock becomes a condition rather than tuples, and at `now()` alone
-/// a model that baked the clock in while loading answers correctly. Comparing at a second
+/// a model that baked the clock in while loading answers correctly. Comparing at another
 /// instant is what separates the two, and `PostgreSQL` has no way to be asked what a read
-/// would return later, so the case supplies the policy's own predicate at that instant.
-pub(crate) struct FutureInstant {
-    /// Interval past `now()`, such as `1 year`.
-    pub(crate) offset: String,
+/// would return at another time, so the case supplies the policy's own predicate there.
+pub(crate) struct OtherInstant {
+    /// The instant, as an expression the database evaluates at `now()`, such as
+    /// `now() + interval '1 year'`.
+    pub(crate) at: String,
     /// Rows visible at the instant, as `(subject, object)` text pairs.
     ///
     /// Bound with the instant as `$1`. The object is spelled as the model names it, so a
@@ -320,7 +295,7 @@ impl ParityCase {
             not_read_directly: Vec::new(),
             set_together: Vec::new(),
             loading_from_rows: false,
-            future: None,
+            instants: Vec::new(),
             session_time_zone: None,
             monetary_locale: None,
         }
@@ -333,9 +308,15 @@ impl ParityCase {
     }
 
     /// The same case, also compared `offset` past `now()` against `visible`.
-    pub(crate) fn also_at(mut self, offset: &str, visible: &str) -> Self {
-        self.future = Some(FutureInstant {
-            offset: offset.to_string(),
+    pub(crate) fn also_at(self, offset: &str, visible: &str) -> Self {
+        self.also_when(&format!("now() + interval '{offset}'"), visible)
+    }
+
+    /// The same case, also compared at the instant the expression `at` evaluates to
+    /// against `visible`.
+    pub(crate) fn also_when(mut self, at: &str, visible: &str) -> Self {
+        self.instants.push(OtherInstant {
+            at: at.to_string(),
             visible: visible.to_string(),
         });
         self
@@ -1150,36 +1131,61 @@ struct Model<'run> {
     client: &'run openfga::Client,
     answers: &'run [ActionRelations],
     /// The translation whose clock parameters a check carries.
-    translation: &'run rls2fga::translator::Translation,
+    translation: &'run Translation,
     /// For the case's name, which every refusal reports.
     case: &'run ParityCase,
-    /// The `settings` map each principal's checks carry, by subject.
-    settings: &'run BTreeMap<String, serde_json::Value>,
+    /// The value of every normalization each principal's settings need, by subject.
+    normalized: &'run BTreeMap<String, BTreeMap<String, String>>,
 }
 
-/// The clock parameters a check at `instant` carries, computed as a checker computes them
-/// in the `TimeZone` `conn`'s session runs in.
-fn clock_context(
-    conn: &mut PgConnection,
-    model: &Model<'_>,
-    instant: &Instant,
-) -> serde_json::Map<String, serde_json::Value> {
-    let name = &model.case.name;
-    let zone: String = diesel::select(current_setting("TimeZone"))
-        .get_result(conn)
-        .unwrap_or_else(|error| panic!("{name}: reading the session zone: {error}"));
-    let zone = PgTimeZone::parse(&zone)
-        .unwrap_or_else(|error| panic!("{name}: the session zone {zone}: {error}"));
-    let at = PgTimestampTz::parse(&instant.instant, InputContext::new())
-        .unwrap_or_else(|error| panic!("{name}: the instant {}: {error}", instant.instant));
-    model
-        .translation
-        .clock_context(at, &zone)
-        .unwrap_or_else(|error| panic!("{name}: the clock context: {error}"))
+/// The instant a request runs at and the `TimeZone` its session runs in.
+pub(crate) struct Clock {
+    at: PgTimestampTz,
+    zone: PgTimeZone,
 }
 
-/// Whether `decision` grants `user` on `row` for a check carrying `context` and acting as
-/// `acting_role`, [`None`] where a shape cannot read the row.
+impl Clock {
+    /// `instant` in the `TimeZone` `conn`'s session runs in.
+    fn of_session(conn: &mut PgConnection, case: &ParityCase, instant: &Instant) -> Self {
+        let name = &case.name;
+        let zone: String = diesel::select(current_setting("TimeZone"))
+            .get_result(conn)
+            .unwrap_or_else(|error| panic!("{name}: reading the session zone: {error}"));
+        Self::at(&instant.instant, &zone)
+    }
+
+    /// `instant` in `zone`, both as `PostgreSQL` spells them.
+    pub(crate) fn at(instant: &str, zone: &str) -> Self {
+        Self {
+            at: PgTimestampTz::parse(instant, InputContext::new())
+                .unwrap_or_else(|error| panic!("the instant {instant}: {error}")),
+            zone: PgTimeZone::parse(zone)
+                .unwrap_or_else(|error| panic!("the zone {zone}: {error}")),
+        }
+    }
+}
+
+/// The request `principal` makes at `clock` under `translation`, `normalized` holding the
+/// value of every normalization its settings need.
+pub(crate) fn principal_request(
+    translation: &Translation,
+    principal: &Principal,
+    normalized: &BTreeMap<String, String>,
+    clock: &Clock,
+) -> Request {
+    translation
+        .request(
+            &principal.login_role,
+            &principal.settings(),
+            normalized,
+            clock.at,
+            &clock.zone,
+        )
+        .unwrap_or_else(|error| panic!("{}'s request: {error}", principal.subject))
+}
+
+/// Whether `decision` grants the subject `user` on `row` for a check carrying `context` and
+/// acting as `acting_role`, [`None`] where a shape cannot read the row.
 ///
 /// The consumer's whole evaluation, written from the contract alone.
 pub(crate) fn decision_grants(
@@ -1203,9 +1209,9 @@ pub(crate) fn decision_grants(
             .collect()
     };
     Some(match decision {
-        RowDecision::Leaf { shapes, .. } => records(shapes)?
-            .iter()
-            .any(|record| record.subject == format!("user:{user}")),
+        RowDecision::Leaf { shapes, .. } => {
+            records(shapes)?.iter().any(|record| record.subject == user)
+        }
         RowDecision::Everyone { shapes, .. } => !records(shapes)?.is_empty(),
         // A record grants only where every comparison it carries holds.
         RowDecision::RequestGated { shapes, gates, .. } => records(shapes)?.iter().any(|record| {
@@ -1256,6 +1262,7 @@ pub(crate) fn decision_grants(
 fn local_allows(
     model: &Model<'_>,
     principal: &Principal,
+    request: &Request,
     context: &serde_json::Value,
     object: &Object,
     statement: ActionStatement,
@@ -1296,13 +1303,7 @@ fn local_allows(
                 })?
                 .decision
                 .as_ref()?;
-            decision_grants(
-                decision,
-                row,
-                &principal.user,
-                context,
-                &principal.login_role,
-            )
+            decision_grants(decision, row, &request.user, context, &principal.login_role)
         });
         match granted {
             Some(false) => return Some(false),
@@ -1317,7 +1318,7 @@ fn local_allows(
     }
 }
 
-/// Whether the model grants `principal` the statement on `object`.
+/// Whether the model grants `principal`, making `request`, the statement on `object`.
 ///
 /// `produced` is the row the write produces, which a `Resulting` judgement asks about
 /// under the type the translation names for it, carrying that row's facts. A pair the
@@ -1326,7 +1327,7 @@ fn local_allows(
 async fn openfga_allows(
     model: &Model<'_>,
     principal: &Principal,
-    context: &serde_json::Value,
+    request: &Request,
     object: &Object,
     statement: ActionStatement,
     produced: Option<&serde_json::Value>,
@@ -1338,7 +1339,6 @@ async fn openfga_allows(
         case,
         ..
     } = model;
-    let principals = translation.request_principals();
     let type_name = object
         .name
         .split_once(':')
@@ -1354,118 +1354,67 @@ async fn openfga_allows(
                 case.name
             )
         });
-    let user = format!("user:{}", principal.user);
-    let rows = match &entry.answer {
-        ActionAnswer::ByColumn(answer) => {
-            let touched = touched_columns(object, statement).unwrap_or_else(|| {
+    let asks_columns = match &entry.answer {
+        ActionAnswer::ByColumn(_) => true,
+        ActionAnswer::AnyOf(paths) => paths
+            .iter()
+            .any(|path| matches!(path, ActionAnswer::ByColumn(_))),
+        _ => false,
+    };
+    let columns = if asks_columns {
+        touched_columns(object, statement)
+            .unwrap_or_else(|| {
                 panic!(
                     "{}: the database answered {statement:?} on {}, which the runner names \
                      no columns for",
                     case.name, object.name
                 )
-            });
-            for relations in &answer.commands {
-                for column in touched.of(relations.command) {
-                    let granted = openfga::check_as(
-                        client,
-                        &principal.login_role,
-                        principals,
-                        &user,
-                        relations.relation(column).as_str(),
-                        &answer.gate,
-                        context.clone(),
-                        Vec::new(),
-                    )
-                    .await;
-                    if !granted {
-                        return false;
-                    }
-                }
-            }
-            answer.rows.as_ref()
-        }
-        answer => answer,
+            })
+            .by_command()
+    } else {
+        BTreeMap::new()
     };
-    match rows {
-        ActionAnswer::Unrestricted => true,
-        ActionAnswer::Denied => false,
-        ActionAnswer::Judged(judgements) => {
-            for judgement in judgements {
-                let (name, carried) = if judgement.version == RowVersion::Resulting {
-                    let Some(row) = produced else {
-                        panic!(
-                            "{}: {statement:?} on {} as {} judges the row the write produces, \
-                             and the table's own integrity refuses that row even to its \
-                             owner, so the probe tests no policy",
-                            case.name, object.name, principal.subject
-                        )
-                    };
-                    let Some(resulting) = translation
-                        .resulting_rows()
-                        .iter()
-                        .find(|resulting| resulting.type_name == judgement.type_name)
-                    else {
-                        panic!(
-                            "{}: {statement:?} on '{type_name}' judges the written row on \
-                             '{}', which the translation gives no way to name",
-                            case.name, judgement.type_name
-                        )
-                    };
-                    let values = json_row::JsonRow(row);
-                    let name = match resulting.object(&values) {
-                        Ok(Some(name)) => name,
-                        Ok(None) => panic!(
-                            "{}: the row {statement:?} writes on '{type_name}' names no object",
-                            case.name
-                        ),
-                        // A checker that cannot name the written row cannot ask about it,
-                        // so it refuses the write.
-                        Err(RecordError::RowCannotBeNamed(_)) => return false,
-                        Err(error) => panic!(
-                            "{}: naming the row {statement:?} writes on '{type_name}': {error}",
-                            case.name
-                        ),
-                    };
-                    let carried = resulting
-                        .records(&values)
-                        .unwrap_or_else(|error| {
-                            panic!(
-                                "{}: the facts of the row {statement:?} writes on \
-                                 '{type_name}': {error:?}",
-                                case.name
-                            )
-                        })
-                        .iter()
-                        .map(openfga::record_tuple)
-                        .collect();
-                    (name, carried)
-                } else {
-                    (object.name.clone(), Vec::new())
-                };
-                let granted = openfga::check_as(
-                    client,
-                    &principal.login_role,
-                    principals,
-                    &user,
-                    judgement.relation.as_str(),
-                    &name,
-                    context.clone(),
-                    carried,
-                )
-                .await;
-                if !granted {
-                    return false;
-                }
-            }
-            true
-        }
-        // Reading an unknown answer as no answer would drop the pair uncompared.
-        other => panic!(
-            "{}: the model answered {other:?} for {statement:?} on '{type_name}', which this \
-             runner does not read yet",
-            case.name
+    let naming = translation
+        .row_naming()
+        .iter()
+        .find(|naming| naming.type_name == *type_name)
+        .unwrap_or_else(|| panic!("{}: no table is named as '{type_name}'", case.name));
+    let judgement = translation
+        .judgement(&naming.table, statement, &columns)
+        .unwrap_or_else(|error| {
+            panic!(
+                "{}: judging {statement:?} on '{type_name}': {error}",
+                case.name
+            )
+        })
+        .answered_by(&entry.answer);
+    let checks = match judgement.checks(
+        Some(&json_row::JsonRow(&object.row)),
+        produced.map(json_row::JsonRow).as_ref(),
+    ) {
+        Ok(checks) => checks,
+        // A checker that cannot name the written row cannot ask about it, so it refuses
+        // the write.
+        Err(JudgementError::Record(RecordError::RowCannotBeNamed(_))) => return false,
+        Err(JudgementError::NoResultingRow) => panic!(
+            "{}: {statement:?} on {} as {} judges the row the write produces, and the \
+             table's own integrity refuses that row even to its owner, so the probe tests \
+             no policy",
+            case.name, object.name, principal.subject
         ),
+        Err(error) => panic!(
+            "{}: the checks of {statement:?} on {}: {error}",
+            case.name, object.name
+        ),
+    };
+    let mut answers = Vec::with_capacity(checks.checks().len());
+    for check in checks.checks() {
+        answers.push(openfga::check_requested(client, request, check).await);
     }
+    checks
+        .verdict(&answers)
+        .unwrap_or_else(|error| panic!("{}: {error}", case.name))
+        == Verdict::Changed
 }
 
 /// The columns one probe statement touches, per command `PostgreSQL` checks on them.
@@ -1477,13 +1426,13 @@ struct Touched {
 }
 
 impl Touched {
-    /// The columns `command` is checked on.
-    fn of(&self, command: ColumnCommand) -> &BTreeSet<ColumnName> {
-        match command {
-            ColumnCommand::Select => &self.select,
-            ColumnCommand::Insert => &self.insert,
-            ColumnCommand::Update => &self.update,
-        }
+    /// The columns under each command, as a judgement takes them.
+    fn by_command(self) -> BTreeMap<ColumnCommand, Vec<ColumnName>> {
+        BTreeMap::from([
+            (ColumnCommand::Select, self.select.into_iter().collect()),
+            (ColumnCommand::Insert, self.insert.into_iter().collect()),
+            (ColumnCommand::Update, self.update.into_iter().collect()),
+        ])
     }
 }
 
@@ -1799,8 +1748,6 @@ async fn run_in(
     let (planned, disclosed, translator) = plan_case(case, expectation);
     crate::support::catalog::compare_catalog_outputs(conn, database, &translator, &planned)
         .unwrap_or_else(|error| panic!("{} live catalog differential\n{error:#?}", case.name));
-    let sources = DeclaredSources::of(translator.deployment());
-
     let answers = doctor(planned.translation().action_relations().to_vec());
     let naming = planned.translation().row_naming().to_vec();
     let inserting = resolved_declarations(case, &case.inserting, &naming);
@@ -1823,19 +1770,19 @@ async fn run_in(
         diesel::sql_query("SELECT to_char(now(), 'YYYY-MM-DD\"T\"HH24:MI:SSOF:00') AS instant")
             .get_result(&mut *conn)
             .expect("reading now() should succeed");
-    let settings = settings_maps(conn, case, planned.translation(), &sources);
+    let normalized = normalizations(conn, case, planned.translation());
     let model = Model {
         client: &client,
         answers: &answers,
         translation: planned.translation(),
         case,
-        settings: &settings,
+        normalized: &normalized,
     };
     let mut observations = compare_every_pair(cluster, database, &model, &objects, &clock).await;
     assert_recipes_agree(case, &observations);
     let coverage = clause_coverage(cluster, database, case, &objects, &observations, decided);
     observations
-        .extend(compare_at_future_instant(conn, case, &model, &objects, &observations).await);
+        .extend(compare_at_other_instants(conn, case, &model, &objects, &observations).await);
     Run {
         observations,
         disclosures: disclosed,
@@ -2041,7 +1988,14 @@ async fn compare_every_pair(
     for principal in &case.principals {
         let mut owned = caller_connection(cluster, database, case);
         let conn = &mut owned;
-        let clock = clock_context(conn, model, instant);
+        let clock = Clock::of_session(conn, case, instant);
+        let request = principal_request(
+            model.translation,
+            principal,
+            &model.normalized[&principal.subject],
+            &clock,
+        );
+        let context = serde_json::Value::Object(request.context.clone());
         let mut raised = false;
         for object in objects {
             for statement in COMPARED {
@@ -2050,11 +2004,12 @@ async fn compare_every_pair(
                 else {
                     continue;
                 };
-                let context = asked_context(principal, &clock, &model.settings[&principal.subject]);
                 let produced = answer.produced.as_ref();
-                let local = local_allows(model, principal, &context, object, statement, produced);
+                let local = local_allows(
+                    model, principal, &request, &context, object, statement, produced,
+                );
                 let openfga =
-                    openfga_allows(model, principal, &context, object, statement, produced).await;
+                    openfga_allows(model, principal, &request, object, statement, produced).await;
                 observations.push(Mismatch {
                     subject: principal.subject.clone(),
                     object: object.name.clone(),
@@ -2442,90 +2397,31 @@ fn ablation_changes_an_answer(
     }
 }
 
-/// The context a check carries, with the clock parameters where the caller needs them
-/// and the `settings` map beside them.
-fn asked_context(
-    principal: &Principal,
-    clock: &serde_json::Map<String, serde_json::Value>,
-    settings: &serde_json::Value,
-) -> serde_json::Value {
-    let mut context = principal.context.clone();
-    if let Some(entries) = context.as_object_mut() {
-        if principal.carries_request_time {
-            entries.extend(clock.clone());
-        }
-        entries.insert("settings".to_string(), settings.clone());
-    }
-    context
-}
-
-/// The `settings` map a check carries, each declared value that travels there and that the
-/// caller set under its parameter name, absent where the caller set nothing so it reads as
-/// `PostgreSQL`'s `NULL`.
-pub(crate) fn settings_map(sources: &DeclaredSources, principal: &Principal) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    for source in sources.iter().filter(|source| source.travels_in_settings()) {
-        if let Some(text) = session_text(source, principal) {
-            map.insert(
-                source.request_parameter().to_string(),
-                serde_json::Value::String(text),
-            );
-        }
-    }
-    serde_json::Value::Object(map)
-}
-
-/// The `settings` map of every principal by subject, holding beside [`settings_map`] what
-/// each normalization a note asks for makes of a value the principal set, computed by the
-/// database `conn` reaches, as a checker asks the database the policies run in.
-fn settings_maps(
+/// The value of every normalization each principal's settings need, by subject, computed
+/// by the database `conn` reaches, as a checker asks the database the policies run in.
+fn normalizations(
     conn: &mut PgConnection,
     case: &ParityCase,
-    translation: &rls2fga::translator::Translation,
-    sources: &DeclaredSources,
-) -> BTreeMap<String, serde_json::Value> {
-    let normalized: Vec<_> = translation
-        .notes()
-        .iter()
-        .filter_map(|note| match note {
-            TranslationNote::CallerSuppliesConditionParameter {
-                parameter,
-                normalization: Some(normalization),
-                ..
-            } => sources
-                .iter()
-                .filter_map(|source| sources.normalized(source, *normalization))
-                .find(|normalized| normalized.request_parameter() == parameter),
-            _ => None,
-        })
-        .collect();
+    translation: &Translation,
+) -> BTreeMap<String, BTreeMap<String, String>> {
     let mut maps = BTreeMap::new();
     for principal in &case.principals {
-        let mut map = settings_map(sources, principal);
-        for source in &normalized {
-            let Some(text) = session_text(source, principal) else {
-                continue;
-            };
-            let function = source
-                .normalization()
-                .expect("a normalized source")
-                .function_name();
-            let value: String = diesel::select(
-                diesel::dsl::sql::<diesel::sql_types::Text>(&format!("{function}("))
-                    .bind::<diesel::sql_types::Text, _>(&text)
-                    .sql(")"),
-            )
+        let mut normalized = BTreeMap::new();
+        for normalization in translation.request_normalizations(&principal.settings()) {
+            let value: String = match normalization.function {
+                RequestNormalization::Lower => diesel::select(lower(&normalization.text)),
+            }
             .get_result(conn)
-            .unwrap_or_else(|error| panic!("{}: {function} of {text:?}: {error}", case.name));
-            map.as_object_mut()
-                .expect("the settings map is an object")
-                .insert(
-                    source.request_parameter().to_string(),
-                    serde_json::Value::String(value),
-                );
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{}: normalizing {:?}: {error}",
+                    case.name, normalization.text
+                )
+            });
+            normalized.insert(normalization.parameter, value);
         }
         assert!(
-            maps.insert(principal.subject.clone(), map).is_none(),
+            maps.insert(principal.subject.clone(), normalized).is_none(),
             "{}: two principals share the subject {}",
             case.name,
             principal.subject
@@ -2534,34 +2430,9 @@ fn settings_maps(
     maps
 }
 
-/// The text `principal` set for `source`, the whole setting or the field the source
-/// takes out of it, absent where it set none.
-fn session_text(source: &DeclaredSource, principal: &Principal) -> Option<String> {
-    let value = principal
-        .session
-        .iter()
-        .find(|(name, _)| name.trim().to_ascii_lowercase() == source.setting_key())
-        .map(|(_, value)| value.as_str())?;
-    if source.path().is_empty() {
-        Some(value.to_string())
-    } else {
-        jsonb_text(value, source.path())
-    }
-}
-
-/// `document` read at `path` rendered as `->>` would, so the map holds the same text
-/// `PostgreSQL` compares, and `null` leaves the key absent.
-fn jsonb_text(document: &str, path: &[String]) -> Option<String> {
-    let document = serde_json::from_str::<serde_json::Value>(document).ok()?;
-    let mut node = &document;
-    for segment in path {
-        node = node.get(segment)?;
-    }
-    match node {
-        serde_json::Value::String(text) => Some(text.clone()),
-        serde_json::Value::Null => None,
-        other => Some(other.to_string()),
-    }
+/// The translation the runner checks `case` with.
+pub(crate) fn planned_translation(case: &ParityCase) -> Translation {
+    plan_case(case, Class::Exact).0.translation().clone()
 }
 
 /// Apply the case and compare every pair, taking the translation's answers as they are.
@@ -2753,7 +2624,7 @@ pub(crate) fn assert_discloses(case: &ParityCase, run: &Run, named: &[&str]) {
     }
 }
 
-/// One pair the case's own oracle says is visible at the future instant.
+/// One pair the case's own oracle says is visible at another instant.
 #[derive(QueryableByName)]
 struct VisiblePair {
     #[diesel(sql_type = diesel::sql_types::Text)]
@@ -2762,58 +2633,90 @@ struct VisiblePair {
     object: String,
 }
 
-/// Compare every pair again at the case's future instant, if it declared one.
+/// Compare every pair again at each further instant the case declares.
 ///
 /// A model that resolved the clock while loading tuples answers correctly at `now()` and
-/// keeps granting afterwards, so the second instant is what catches it. The case supplies
-/// the oracle because the database cannot be asked what a read would return later, and the
-/// clock has to take something away or the comparison proves nothing.
-async fn compare_at_future_instant(
+/// keeps its answers at every other instant, so the other instants are what catch it. The
+/// case supplies the oracle because the database cannot be asked what a read would return
+/// at another time, and the clock has to change some answer or the comparison proves
+/// nothing.
+async fn compare_at_other_instants(
     conn: &mut PgConnection,
     case: &ParityCase,
     model: &Model<'_>,
     objects: &[Object],
     at_now: &[Mismatch],
 ) -> Vec<Mismatch> {
-    let Some(future) = case.future.as_ref() else {
+    if case.instants.is_empty() {
         return Vec::new();
-    };
+    }
+    let mut observations = Vec::new();
+    for other in &case.instants {
+        compare_at_instant(conn, case, model, objects, other, &mut observations).await;
+    }
+    let changed = observations.iter().any(|later| {
+        at_now.iter().any(|now| {
+            now.subject == later.subject
+                && now.object == later.object
+                && now.statement == ActionStatement::Select
+                && now.postgres != later.postgres
+        })
+    });
+    let instants: Vec<&str> = case
+        .instants
+        .iter()
+        .map(|other| other.at.as_str())
+        .collect();
+    assert!(
+        changed,
+        "{}: no answer changes at {instants:?}, so the clock condition proves nothing",
+        case.name
+    );
+    observations
+}
+
+/// Compare every `SELECT` pair at `other`, adding each to `observations`.
+async fn compare_at_instant(
+    conn: &mut PgConnection,
+    case: &ParityCase,
+    model: &Model<'_>,
+    objects: &[Object],
+    other: &OtherInstant,
+    observations: &mut Vec<Mismatch>,
+) {
     let instant: Instant = diesel::sql_query(format!(
-        "SELECT to_char(now() + interval '{}', 'YYYY-MM-DD\"T\"HH24:MI:SSOF:00') AS instant",
-        future.offset
+        "SELECT to_char({}, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF:00') AS instant",
+        other.at
     ))
     .get_result(&mut *conn)
-    .unwrap_or_else(|error| panic!("{}: reading the future instant: {error}", case.name));
+    .unwrap_or_else(|error| panic!("{}: reading the instant {}: {error}", case.name, other.at));
 
-    let visible: Vec<VisiblePair> = diesel::sql_query(&future.visible)
+    let visible: Vec<VisiblePair> = diesel::sql_query(&other.visible)
         .bind::<diesel::sql_types::Text, _>(&instant.instant)
         .load(&mut *conn)
         .unwrap_or_else(|error| {
             panic!(
                 "{}: the case's oracle at {} failed: {error}",
-                case.name, future.offset
+                case.name, other.at
             )
         });
 
-    let clock = clock_context(conn, model, &instant);
-    let mut observations = Vec::new();
+    let clock = Clock::of_session(conn, case, &instant);
     for principal in &case.principals {
+        let request = principal_request(
+            model.translation,
+            principal,
+            &model.normalized[&principal.subject],
+            &clock,
+        );
         for object in objects {
             let postgres = visible
                 .iter()
                 .any(|pair| pair.subject == principal.subject && pair.object == object.name);
-            let mut context = principal.context.clone();
-            if let Some(entries) = context.as_object_mut() {
-                entries.extend(clock.clone());
-                entries.insert(
-                    "settings".to_string(),
-                    model.settings[&principal.subject].clone(),
-                );
-            }
             let openfga = openfga_allows(
                 model,
                 principal,
-                &context,
+                &request,
                 object,
                 ActionStatement::Select,
                 None,
@@ -2830,21 +2733,6 @@ async fn compare_at_future_instant(
             });
         }
     }
-    let took_away = observations.iter().any(|later| {
-        at_now.iter().any(|now| {
-            now.subject == later.subject
-                && now.object == later.object
-                && now.statement == ActionStatement::Select
-                && now.postgres
-                && !later.postgres
-        })
-    });
-    assert!(
-        took_away,
-        "{}: nothing loses its grant by {}, so the clock condition proves nothing",
-        case.name, future.offset
-    );
-    observations
 }
 
 /// Load a query that one row can answer by evaluating the row, and the rest by its SQL.

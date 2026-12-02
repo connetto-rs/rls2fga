@@ -333,8 +333,7 @@ async fn a_membership_read_cap_some_caller_roles_run_under_keeps_the_table_guard
     use rls2fga::types::ActionStatement;
 
     let cluster = Cluster::start().await;
-    let mut permitted = Principal::with_setting("carol", "anon", "app.user_id", "carol")
-        .with_context(serde_json::json!({"app_read_caps": ["members:read"]}));
+    let mut permitted = Principal::with_setting("carol", "anon", "app.user_id", "carol");
     permitted
         .session
         .push(("app.read_caps".into(), "members:read".into()));
@@ -346,10 +345,8 @@ async fn a_membership_read_cap_some_caller_roles_run_under_keeps_the_table_guard
              INSERT INTO docs VALUES ('d1'), ('d2');
              INSERT INTO members VALUES ('d1', 'alice'), ('d2', 'alice'), ('d1', 'bob'), ('d1', 'carol')"],
         vec![
-            Principal::with_setting("alice", "anon", "app.user_id", "alice")
-                .with_context(serde_json::json!({"app_read_caps": []})),
-            Principal::with_setting("bob", "authenticated", "app.user_id", "bob")
-                .with_context(serde_json::json!({"app_read_caps": []})),
+            Principal::with_setting("alice", "anon", "app.user_id", "alice"),
+            Principal::with_setting("bob", "authenticated", "app.user_id", "bob"),
             permitted,
         ],
     )

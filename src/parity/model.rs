@@ -5,7 +5,7 @@ use alloc::{
     boxed::Box,
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     format,
-    string::{String, ToString},
+    string::String,
     vec::Vec,
 };
 
@@ -16,69 +16,52 @@ use openfga_client::client::{
 };
 use openfga_client::prost_wkt_types::Struct;
 use openfga_client::tonic::transport::Channel;
-use serde_json::{json, Map, Value};
-use sql_traits::parity::Caller;
-use sql_traits::prelude::{Deployment, SetPacking, SettingContent, SettingValue};
+use serde_json::{json, Value};
 
 use super::database::{Database, JsonbRow};
 use super::{ParityError, ProbeError};
 use crate::generator::tuple_generator::{TupleCondition, TupleRow};
-use crate::generator::well_known::{PG_ROLE_TYPE, USER_TYPE};
 use crate::json_row::JsonRow;
+use crate::request::{Judgement, Request, Verdict};
 use crate::translator::Outputs;
-use crate::types::{
-    records_from_row, ActionAnswer, ActionStatement, ColumnCommand, ColumnName,
-    ConditionParameterName, Record, RowNaming, RowVersion, TypeName,
-};
+use crate::types::{records_from_row, Record};
 
 const MAX_TUPLES_PER_WRITE: usize = 100;
 
-/// The rows and columns one check about one statement names.
+/// The rows one check about one statement names.
 pub(super) struct RowProbe<'a> {
     /// The stored row the statement reaches, absent for an insert.
     pub(super) existing: Option<&'a Value>,
     /// The row the statement produces, absent for a read or a delete.
     pub(super) resulting: Option<&'a Value>,
-    /// The columns the statement touches under each column command.
-    pub(super) columns: &'a BTreeMap<ColumnCommand, Vec<ColumnName>>,
-}
-
-/// What `OpenFGA` answers for one row of a statement, split the way PostgreSQL acts on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Verdict {
-    /// Every judgement holds, so the statement changes or reads the row.
-    Changed,
-    /// A judgement about the stored row fails, so the statement leaves the row alone,
-    /// as a `USING` clause filters it.
-    Skipped,
-    /// The stored row passes but a judgement about the row the statement produces, or a
-    /// column relation, fails, so PostgreSQL aborts the whole statement.
-    Aborted,
-}
-
-/// A delimited set setting and the condition parameter its values travel under.
-struct SetParameter {
-    setting: String,
-    parameter: String,
-    delimiter: String,
 }
 
 /// The translated model in a store of its own, which [`Model::delete`] removes.
 pub(super) struct Model {
     client: OpenFgaClient<Channel>,
     outputs: Outputs,
-    /// The setting carrying the caller's identity.
-    caller_setting: Option<String>,
-    /// Every delimited set setting the deployment declares, sent split in each check.
-    sets: Vec<SetParameter>,
 }
 
-/// The rows a statement naming one relation reaches, and where its privileges are checked.
-struct Reach<'a> {
-    /// How the translation names the rows, whose type's answers decide the statement.
-    naming: &'a RowNaming,
-    /// The type whose acting privileges `PostgreSQL` checks for the statement.
-    privileges: &'a TypeName,
+/// A [`Request`] as every check of it carries it.
+pub(super) struct Asking {
+    user: String,
+    contextual: Vec<TupleKey>,
+    context: Struct,
+}
+
+impl Asking {
+    /// The check parts `request` states.
+    pub(super) fn new(request: Request) -> Result<Self, ProbeError> {
+        Ok(Self {
+            user: request.user,
+            contextual: request
+                .contextual
+                .iter()
+                .map(tuple)
+                .collect::<Result<_, _>>()?,
+            context: serde_json::from_value(Value::Object(request.context))?,
+        })
+    }
 }
 
 impl Model {
@@ -87,7 +70,6 @@ impl Model {
     pub(super) async fn create(
         service: &mut OpenFgaServiceClient<Channel>,
         case: &str,
-        deployment: &Deployment,
         outputs: Outputs,
         database: &mut Database,
     ) -> Result<Self, ParityError> {
@@ -99,7 +81,7 @@ impl Model {
             .map_err(|status| ParityError::Openfga(Box::new(status)))?
             .into_inner()
             .id;
-        let filled = Self::fill(service, &store_id, deployment, outputs, database).await;
+        let filled = Self::fill(service, &store_id, outputs, database).await;
         if filled.is_err() {
             // The failure filling the store is the one reported, and the store goes with it.
             let _ = delete_store(service, store_id).await;
@@ -112,7 +94,6 @@ impl Model {
     async fn fill(
         service: &mut OpenFgaServiceClient<Channel>,
         store_id: &str,
-        deployment: &Deployment,
         outputs: Outputs,
         database: &mut Database,
     ) -> Result<Self, ParityError> {
@@ -132,12 +113,7 @@ impl Model {
                 .await
                 .map_err(|error| ParityError::Tuples(Box::new(error)))?;
         }
-        Ok(Self {
-            client,
-            outputs,
-            caller_setting: caller_setting(deployment),
-            sets: set_parameters(deployment),
-        })
+        Ok(Self { client, outputs })
     }
 
     /// Delete the store.
@@ -148,241 +124,47 @@ impl Model {
         delete_store(service, self.client.store_id().to_owned()).await
     }
 
-    /// Whether the role `caller` acts as holds every privilege `action` needs on `table`
-    /// where it touches `columns`, as `PostgreSQL` checks before any row.
-    pub(super) fn privileged(
-        &self,
-        table: &str,
-        caller: &Caller,
-        action: ActionStatement,
-        columns: &BTreeMap<ColumnCommand, Vec<ColumnName>>,
-    ) -> Result<bool, ProbeError> {
-        let reach = self.reach(table)?;
-        let privileges = self
-            .outputs
-            .translation()
-            .acting_privileges()
-            .iter()
-            .find(|held| &held.type_name == reach.privileges && held.role == caller.role)
-            .ok_or_else(|| ProbeError::NoPrivileges(caller.role.clone()))?;
-        Ok(privileges.permits(action, columns))
+    /// The translation the store holds the model of.
+    pub(super) fn outputs(&self) -> &Outputs {
+        &self.outputs
     }
 
-    /// The rows a statement naming `table` reaches, and where `PostgreSQL` checks its
-    /// privileges.
-    ///
-    /// A view running with its owner's rights reaches the rows of the table it writes,
-    /// answered by that table's answers, while its privileges are checked on the view.
-    fn reach(&self, table: &str) -> Result<Reach<'_>, ProbeError> {
-        let translation = self.outputs.translation();
-        let namings = translation.row_naming();
-        if let Some(naming) = namings.iter().find(|naming| naming.table.name() == table) {
-            return Ok(Reach {
-                naming,
-                privileges: &naming.type_name,
-            });
-        }
-        let unnamed = || ProbeError::NoRowNaming(table.to_owned());
-        let path = translation
-            .view_paths()
-            .iter()
-            .find(|path| path.view.name() == table)
-            .ok_or_else(unnamed)?;
-        let naming = namings
-            .iter()
-            .find(|naming| naming.table == path.table)
-            .ok_or_else(unnamed)?;
-        Ok(Reach {
-            naming,
-            privileges: &path.type_name,
-        })
-    }
-
-    /// Ask the emitted answer for `action` on `table` about the rows and columns `probe` names.
-    ///
-    /// An answer with several paths changes the row where any path does, and otherwise
-    /// leaves it alone where any path only filters it.
+    /// Ask `judgement`'s checks about the rows `probe` names as `asking`.
     pub(super) async fn permits(
         &self,
-        table: &str,
-        caller: &Caller,
-        action: ActionStatement,
+        judgement: &Judgement<'_>,
+        asking: &Asking,
         probe: &RowProbe<'_>,
     ) -> Result<Verdict, ProbeError> {
-        let naming = self.reach(table)?.naming;
-        let entry = self
-            .outputs
-            .translation()
-            .action_relations()
-            .iter()
-            .find(|entry| entry.type_name == naming.type_name && entry.statement == action)
-            .ok_or(ProbeError::NoAnswer(action))?;
-        let caller = self.request(caller)?;
-        let ActionAnswer::AnyOf(paths) = &entry.answer else {
-            return self.path(&entry.answer, naming, probe, &caller).await;
-        };
-        let mut verdict = Verdict::Aborted;
-        for path in paths {
-            match self.path(path, naming, probe, &caller).await? {
-                Verdict::Changed => return Ok(Verdict::Changed),
-                Verdict::Skipped => verdict = Verdict::Skipped,
-                Verdict::Aborted => {}
-            }
-        }
-        Ok(verdict)
-    }
-
-    /// Ask one path of an answer about the rows and columns `probe` names.
-    async fn path(
-        &self,
-        answer: &ActionAnswer,
-        naming: &RowNaming,
-        probe: &RowProbe<'_>,
-        caller: &Request,
-    ) -> Result<Verdict, ProbeError> {
-        let ActionAnswer::ByColumn(columns) = answer else {
-            return self.rows(answer, naming, probe, caller).await;
-        };
-        let rows = self.rows(&columns.rows, naming, probe, caller).await?;
-        if rows != Verdict::Changed {
-            return Ok(rows);
-        }
-        for command in &columns.commands {
-            let touched = probe
-                .columns
-                .get(&command.command)
-                .ok_or(ProbeError::NoColumns(command.command))?;
-            for column in touched {
-                if !self
-                    .check(
-                        command.relation(column).as_str(),
-                        &columns.gate,
-                        caller,
-                        Vec::new(),
-                    )
-                    .await?
-                {
-                    return Ok(Verdict::Aborted);
-                }
-            }
-        }
-        Ok(Verdict::Changed)
-    }
-
-    /// Interpret the answer about the rows without inferring relations. The stored row's
-    /// judgements are asked first, since a row they filter is never checked further.
-    ///
-    /// The stored row is named under each judgement's own type by the table's key, since
-    /// a path through a view asks about the table's rows on a type of its own.
-    async fn rows(
-        &self,
-        answer: &ActionAnswer,
-        naming: &RowNaming,
-        probe: &RowProbe<'_>,
-        caller: &Request,
-    ) -> Result<Verdict, ProbeError> {
-        let judgements = match answer {
-            ActionAnswer::Unrestricted => return Ok(Verdict::Changed),
-            ActionAnswer::Denied => return Ok(Verdict::Skipped),
-            ActionAnswer::Judged(judgements) => judgements,
-            other => return Err(ProbeError::Unsupported(format!("{other:?}"))),
-        };
-        let (stored, produced): (Vec<_>, Vec<_>) = judgements
-            .iter()
-            .partition(|judgement| judgement.version == RowVersion::Existing);
-        for judgement in stored {
-            let row = probe.existing.ok_or(ProbeError::NoStoredRow)?;
-            let object = naming
-                .render_as(&judgement.type_name, &JsonRow(row))?
-                .ok_or(ProbeError::Unnamed)?;
-            if !self
-                .check(judgement.relation.as_str(), &object, caller, Vec::new())
-                .await?
-            {
-                return Ok(Verdict::Skipped);
-            }
-        }
-        for judgement in produced {
-            if judgement.version != RowVersion::Resulting {
-                return Err(ProbeError::Unsupported(format!("{:?}", judgement.version)));
-            }
-            let row = probe.resulting.ok_or(ProbeError::NoResultingRow)?;
-            let resulting = self
-                .outputs
-                .translation()
-                .resulting_rows()
-                .iter()
-                .find(|resulting| resulting.type_name == judgement.type_name)
-                .ok_or(ProbeError::NoResultingNaming)?;
-            let object = resulting
-                .object(&JsonRow(row))?
-                .ok_or(ProbeError::Unnamed)?;
-            let records = resulting
-                .records(&JsonRow(row))?
+        let checks = judgement.checks(
+            probe.existing.map(JsonRow).as_ref(),
+            probe.resulting.map(JsonRow).as_ref(),
+        )?;
+        let mut answers = Vec::with_capacity(checks.checks().len());
+        for check in checks.checks() {
+            let mut contextual = check
+                .contextual
                 .iter()
                 .map(tuple)
                 .collect::<Result<Vec<_>, _>>()?;
-            if !self
-                .check(judgement.relation.as_str(), &object, caller, records)
-                .await?
-            {
-                return Ok(Verdict::Aborted);
-            }
+            contextual.extend(asking.contextual.iter().cloned());
+            answers.push(
+                self.client
+                    .check(
+                        TupleKeyWithoutCondition {
+                            user: asking.user.clone(),
+                            relation: check.relation.as_str().to_owned(),
+                            object: check.object.clone(),
+                        },
+                        contextual,
+                        asking.context.clone(),
+                        false,
+                    )
+                    .await
+                    .map_err(|error| ProbeError::Check(Box::new(error)))?,
+            );
         }
-        Ok(Verdict::Changed)
-    }
-
-    /// The user, acting role and context every check of `caller` carries.
-    fn request(&self, caller: &Caller) -> Result<Request, ProbeError> {
-        let setting = self
-            .caller_setting
-            .as_deref()
-            .ok_or(ProbeError::NoCallerSetting)?;
-        let identity = setting_value(caller, setting)?;
-        let user = format!("{USER_TYPE}:{identity}");
-        let mut context = Map::new();
-        context.insert("settings".into(), json!(caller.settings));
-        for set in &self.sets {
-            let values: Vec<&str> = setting_value(caller, &set.setting)?
-                .split(set.delimiter.as_str())
-                .filter(|item| !item.is_empty())
-                .collect();
-            context.insert(set.parameter.clone(), json!(values));
-        }
-        Ok(Request {
-            acting: TupleKey {
-                user: user.clone(),
-                relation: "usage".into(),
-                object: format!("{PG_ROLE_TYPE}:{}", caller.role),
-                condition: None,
-            },
-            user,
-            context: serde_json::from_value(Value::Object(context))?,
-        })
-    }
-
-    /// Carry the acting role and `records` as contextual tuples on the check.
-    async fn check(
-        &self,
-        relation: &str,
-        object: &str,
-        caller: &Request,
-        mut records: Vec<TupleKey>,
-    ) -> Result<bool, ProbeError> {
-        records.push(caller.acting.clone());
-        self.client
-            .check(
-                TupleKeyWithoutCondition {
-                    user: caller.user.clone(),
-                    relation: relation.to_owned(),
-                    object: object.to_owned(),
-                },
-                records,
-                caller.context.clone(),
-                false,
-            )
-            .await
-            .map_err(|error| ProbeError::Check(Box::new(error)))
+        Ok(checks.verdict(&answers)?)
     }
 }
 
@@ -396,61 +178,6 @@ async fn delete_store(
         .await
         .map_err(|status| ParityError::Openfga(Box::new(status)))?;
     Ok(())
-}
-
-/// What every check one caller makes carries.
-struct Request {
-    user: String,
-    acting: TupleKey,
-    context: Struct,
-}
-
-/// The value `caller` sets for `setting`.
-fn setting_value<'caller>(
-    caller: &'caller Caller,
-    setting: &str,
-) -> Result<&'caller str, ProbeError> {
-    caller
-        .settings
-        .get(setting)
-        .map(String::as_str)
-        .ok_or_else(|| ProbeError::UnsetSetting {
-            caller: caller.name.clone(),
-            setting: setting.to_owned(),
-        })
-}
-
-/// The setting the deployment declares as the caller's identity.
-fn caller_setting(deployment: &Deployment) -> Option<String> {
-    deployment
-        .settings()
-        .iter()
-        .find(|setting| {
-            matches!(
-                setting.content(),
-                SettingContent::Value(SettingValue::Caller(_))
-            )
-        })
-        .map(|setting| setting.name().to_owned())
-}
-
-/// Every delimited set setting the deployment declares.
-fn set_parameters(deployment: &Deployment) -> Vec<SetParameter> {
-    deployment
-        .settings()
-        .iter()
-        .filter_map(|setting| match setting.content() {
-            SettingContent::Value(SettingValue::Set {
-                packing: SetPacking::Delimited(delimiter),
-                ..
-            }) => Some(SetParameter {
-                setting: setting.name().to_owned(),
-                parameter: ConditionParameterName::derived(setting.name()).into(),
-                delimiter: delimiter.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
 }
 
 /// A store name the service accepts, which caps them at 64 characters.

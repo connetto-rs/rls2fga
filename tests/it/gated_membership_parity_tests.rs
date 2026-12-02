@@ -243,7 +243,6 @@ async fn gated_membership_parity() {
         principal
             .session
             .push(("app.members".into(), members.join(",")));
-        principal.context["app_members"] = serde_json::json!(members);
         principal
     };
     assert_exact(
@@ -296,10 +295,10 @@ async fn gated_membership_parity() {
                 "CREATE ROLE app_reader LOGIN; GRANT SELECT ON memos, staff TO app_reader",
             ],
             vec![
-                Principal::with_bot_list("token", Some(&["staff:read"])).with_clock(),
-                Principal::with_bot_list("missing", Some(&["docs:read"])).with_clock(),
-                Principal::with_bot_list("expired", Some(&["staff:read"])).with_clock(),
-                Principal::with_bot_list("nonmember", Some(&["staff:read"])).with_clock(),
+                Principal::with_bot_list("token", Some(&["staff:read"])),
+                Principal::with_bot_list("missing", Some(&["docs:read"])),
+                Principal::with_bot_list("expired", Some(&["staff:read"])),
+                Principal::with_bot_list("nonmember", Some(&["staff:read"])),
             ],
         ).with_settings(gate_settings());
         assert_exact(
@@ -450,7 +449,7 @@ async fn gated_membership_parity() {
                 } else {
                     &["members:read"]
                 };
-                let mut principal = Principal::with_bot_list(user, Some(keys)).with_clock();
+                let mut principal = Principal::with_bot_list(user, Some(keys));
                 // The mode travels in the `settings` map the harness builds from the session.
                 principal.session.push(("app.mode".into(), "other".into()));
                 principal
@@ -525,12 +524,7 @@ async fn gated_membership_parity() {
                 } else {
                     &["members:read"]
                 };
-                let mut principal = Principal::with_bot_list(user, Some(keys))
-                    .with_clock()
-                    .with_context(serde_json::json!({
-                        "app_bot_list": keys,
-                        "app_members": [user]
-                    }));
+                let mut principal = Principal::with_bot_list(user, Some(keys));
                 principal.session.extend([
                     ("app.mode".into(), "approved".into()),
                     ("app.members".into(), user.into()),

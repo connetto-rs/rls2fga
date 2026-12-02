@@ -7,8 +7,10 @@
 use core::fmt::Write;
 use core::time::Duration;
 
-use rls2fga::classifier::function_registry::DeclaredSources;
+use std::collections::BTreeMap;
+
 use rls2fga::parser::sql_parser::SettingValue;
+use rls2fga::translator::Translation;
 use rls2fga::types::{records_from_row, ActionStatement, ConfidenceLevel, RowDecision};
 use sqlparser::ast::DataType;
 
@@ -17,8 +19,8 @@ use crate::support;
 use crate::support::deployment;
 use crate::support::footgun::{gated_tables, OPEN_PLUS_CAP_BOT_LIST_GATES};
 use crate::support::parity::{
-    assert_agrees, assert_postgres, request_predicate_holds, settings_map, ClauseKind, Cluster,
-    ParityCase, Principal, Side,
+    assert_agrees, assert_postgres, principal_request, request_predicate_holds, ClauseKind, Clock,
+    Cluster, ParityCase, Principal, Side,
 };
 use rls2fga::json_row::JsonRow;
 
@@ -29,8 +31,7 @@ const TABLES: usize = 30;
 /// A caller owning one row of every table, holding `entries` in its list or no list at
 /// all.
 fn caller(subject: &str, entries: Option<&[&str]>) -> Principal {
-    let mut principal = Principal::with_setting(subject, "app_rw", "app.user_id", subject)
-        .with_context(serde_json::json!({ "app_bot_list": entries.unwrap_or_default() }));
+    let mut principal = Principal::with_setting(subject, "app_rw", "app.user_id", subject);
     if let Some(entries) = entries {
         principal
             .session
@@ -138,19 +139,8 @@ fn gate_deployment() -> rls2fga::parser::sql_parser::Deployment {
     )
 }
 
-/// A snapshot of the caller's check context with the harness' `settings` map merged in,
-/// the value the local recipe reads the gates from.
-fn with_settings_map(sources: &DeclaredSources, principal: &Principal) -> serde_json::Value {
-    let mut context = principal.context.clone();
-    if let Some(entries) = context.as_object_mut() {
-        entries.insert("settings".to_string(), settings_map(sources, principal));
-    }
-    context
-}
-
-/// The recipe `t0#can_select` reports, read without a round trip, for the deployment the
-/// harness checks with: acting as the caller's login role.
-fn select_recipe() -> RowDecision {
+/// The translation the harness checks the gates with, acting as the caller's login role.
+fn gate_translation() -> Translation {
     let grant_targets = (0..TABLES)
         .map(|index| format!("t{index}"))
         .collect::<Vec<_>>()
@@ -165,12 +155,17 @@ fn select_recipe() -> RowDecision {
     let translator = rls2fga::translator::TranslatorBuilder::new(gate_deployment())
         .with_min_confidence(ConfidenceLevel::B)
         .build();
-    let planned = database
+    database
         .translate(&translator)
         .expect("translation plans")
-        .outputs_accepting_gaps();
-    planned
+        .outputs_accepting_gaps()
         .translation()
+        .clone()
+}
+
+/// The recipe `t0#can_select` reports in `translation`, read without a round trip.
+fn select_recipe(translation: &Translation) -> RowDecision {
+    translation
         .relations()
         .iter()
         .find(|entry| entry.type_name.as_str() == "t0" && entry.relation.as_str() == "can_select")
@@ -206,10 +201,12 @@ async fn request_gate_parity() {
         }
         // `assert_agrees` holds `OpenFGA` to `PostgreSQL`, so a recipe answering as
         // `PostgreSQL` does answers as `OpenFGA` too.
-        let recipe = select_recipe();
-        let sources = DeclaredSources::of(&gate_deployment());
+        let translation = gate_translation();
+        let recipe = select_recipe(&translation);
+        let clock = Clock::at("2026-01-01 00:00:00+00", "UTC");
         for principal in callers() {
-            let context = with_settings_map(&sources, &principal);
+            let request = principal_request(&translation, &principal, &BTreeMap::new(), &clock);
+            let context = serde_json::Value::Object(request.context);
             for owner in ["entry", "star", "neither", "unset", "reader"] {
                 let row = serde_json::json!({ "id": owner, "owner": owner });
                 assert_postgres(

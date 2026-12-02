@@ -5,7 +5,7 @@ use std::path::Path;
 
 use alloc::sync::Arc;
 
-use crate::classifier::function_registry::{FunctionRegistry, RegistryLoadError};
+use crate::classifier::function_registry::{DeclaredSources, FunctionRegistry, RegistryLoadError};
 use crate::classifier::patterns::{ClassifiedPolicy, ConfidenceLevel};
 use crate::classifier::policy_classifier::classify_policies_with_effective_registry;
 use crate::clock::{ClockContextError, ClockParameter};
@@ -248,6 +248,8 @@ pub struct Translation {
     derived: Arc<DerivedOutputs>,
     policies: Vec<ClassifiedPolicy>,
     min_confidence: ConfidenceLevel,
+    /// The deployment's request values, which a request is read against.
+    sources: DeclaredSources,
 }
 
 impl Translation {
@@ -280,7 +282,18 @@ impl Translation {
             derived,
             policies,
             min_confidence,
+            sources: registry.sources().clone(),
         })
+    }
+
+    /// Every request value the deployment declares.
+    pub(crate) fn declared_sources(&self) -> &DeclaredSources {
+        &self.sources
+    }
+
+    /// The type names the model's own vocabulary uses.
+    pub(crate) fn well_known(&self) -> &WellKnownTypes {
+        &self.plan.well_known
     }
 
     /// Everything the translation has to say about itself.

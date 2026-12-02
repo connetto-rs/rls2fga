@@ -69,7 +69,7 @@ fn templates_case(loading_from_rows: bool) -> ParityCase {
         ],
         ["alice", "bob", "carol", "dave", "erin"]
             .into_iter()
-            .map(|subject| caller(subject).with_clock())
+            .map(caller)
             .collect(),
     )
     .with_settings([support::deployment::caller("app.user_id")])

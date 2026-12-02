@@ -87,7 +87,7 @@ fn namespace_case(loading_from_rows: bool) -> ParityCase {
         ],
         vec![
             acting("alice", Some("alice"), &[]),
-            acting("alice_via_i1", Some("alice"), &installation).acting_for("alice"),
+            acting("alice_via_i1", Some("alice"), &installation),
             acting("carol", Some("carol"), &installation),
             acting("i1", None, &installation),
             acting("i1_alone", None, &installation[1..]),

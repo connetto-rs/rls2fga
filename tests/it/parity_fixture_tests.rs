@@ -205,7 +205,7 @@ async fn probes_outside_the_case() {
 }
 
 /// A case naming what its database does not hold is no replay, and a caller missing the
-/// identity setting answers an error rather than a verdict.
+/// identity setting is asked as a subject owning no row.
 #[tokio::test]
 #[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
 async fn a_case_its_database_contradicts_is_not_replayed() {
@@ -256,7 +256,7 @@ async fn a_case_its_database_contradicts_is_not_replayed() {
     let mut anonymous = case;
     anonymous.config.callers[0].settings.remove("app.user_id");
     let answered = replayed(&cluster, &anonymous, vec![probe("alice", "docs:1", id)]).await;
-    assert!(error_text(&answered.answers[0].answer).contains("does not set app.user_id"));
+    assert_eq!(answered.answers[0].answer, Answer::Hidden);
 }
 
 /// Resources moved through a view running with its owner's rights. The table's own

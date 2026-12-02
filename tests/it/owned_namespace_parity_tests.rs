@@ -154,7 +154,7 @@ fn owned_case(
         ],
         vec![
             acting("alice", Some("alice"), &[]),
-            acting("alice_via_i1", Some("alice"), &installation("apps", "i1")).acting_for("alice"),
+            acting("alice_via_i1", Some("alice"), &installation("apps", "i1")),
             acting("carol", Some("carol"), &installation("apps", "i1")),
             acting("i1", None, &installation("apps", "i1")),
             acting("i1_elsewhere", None, &installation("others", "i1")),
