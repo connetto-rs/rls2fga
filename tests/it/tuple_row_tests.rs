@@ -54,7 +54,8 @@ fn qualified_tenant_setting() -> (Vec<ClassifiedPolicy>, ParserDB, FunctionRegis
 fn malformed_context_display_names_scalar_object_requirement() {
     assert_eq!(
         TupleRowError::MalformedContext("{}".to_string()).to_string(),
-        "the context {} is not a non-empty object of scalars"
+        "the context {} is not an object of scalars, or is empty where the condition stores \
+         values"
     );
 }
 
