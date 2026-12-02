@@ -106,19 +106,21 @@ jobs:
         run: cargo doc --all-features --no-deps
 
   coverage:
-    name: Coverage and runtime parity (${{ matrix.suite }})
+    name: Coverage and runtime parity (${{ matrix.label }})
     runs-on: ubuntu-26.04
     # The container suites run on an instrumented build.
     timeout-minutes: 60
     permissions:
       contents: read
       id-token: write
-    # The two suites share no state, so each runs on its own runner and uploads its own
-    # report, which Codecov merges once both arrived (`after_n_builds` in codecov.yml).
+    # Codecov merges every job's upload once all have arrived (`after_n_builds` in codecov.yml).
     strategy:
       fail-fast: false
       matrix:
-        suite: [in-process, containers]
+        include:
+          - { suite: in-process, label: in-process 1 of 2, shard: 0, shards: 2 }
+          - { suite: in-process, label: in-process 2 of 2, shard: 1, shards: 2 }
+          - { suite: containers, label: containers }
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -139,9 +141,7 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      # A server checks one schema at a time, so the in-process suite starts one per test
-      # thread. Every schema it translates through `Schema` is then checked against the
-      # catalog PostgreSQL builds from it, connected as the server's bootstrap superuser.
+      # One server per test thread, since a server checks one schema at a time.
       - name: Start the live catalog servers
         if: matrix.suite == 'in-process'
         run: |
@@ -160,19 +160,35 @@ jobs:
           done
           echo "RLS2FGA_LIVE_CATALOG=${urls[*]}" >> "$GITHUB_ENV"
 
-      # The server-backed modules of the `it` test binary are gated on `client`, and the
-      # parity fixture replay on `parity`, which implies it, so without the feature they
-      # would neither run nor count.
-      - name: Collect in-process coverage for both workspace packages
+      # One `it` process per shard keeps the in-process server pool and comparison memo.
+      - name: Collect in-process coverage for this shard
         if: matrix.suite == 'in-process'
-        run: cargo llvm-cov -p rls2fga -p rls2fga-types --no-report --features parity --lib --tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ matrix.shards }}
+        run: |
+          if [ "$SHARD" -eq 0 ]; then
+            cargo llvm-cov -p rls2fga -p rls2fga-types --no-report --features parity --lib --test flat_contract
+          fi
+          mapfile -t names < <(cargo llvm-cov -p rls2fga --no-report --features parity --test it -- --list --format terse | sed -n 's/: test$//p' | LC_ALL=C sort)
+          slice=()
+          for index in "${!names[@]}"; do
+            if (( index % SHARDS == SHARD )); then
+              slice+=("${names[index]}")
+            fi
+          done
+          if [ "${#slice[@]}" -eq 0 ]; then
+            echo "Shard $SHARD of $SHARDS selected no test from ${#names[@]} listed" >&2
+            exit 1
+          fi
+          echo "Shard $SHARD of $SHARDS runs ${#slice[@]} of ${#names[@]} tests"
+          cargo llvm-cov -p rls2fga --no-report --features parity --test it -- --exact "${slice[@]}"
 
       - name: Verify Docker availability
         if: matrix.suite == 'containers'
         run: docker version
 
-      # Pulled up front, so no test spends its startup deadline on a cold pull and the
-      # suites can run side by side.
+      # Pulled up front, so no test spends its startup deadline on a cold pull.
       - name: Pull the container images
         if: matrix.suite == 'containers'
         run: |
