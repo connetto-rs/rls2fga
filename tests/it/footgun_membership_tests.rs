@@ -153,7 +153,7 @@ CREATE POLICY projects_sel ON projects FOR SELECT USING (
     );
     assert_eq!(
         relation_definition(&model.model(), "projects", "can_select").as_deref(),
-        Some("no_access and acting_app_user from request_gate"),
+        Some("no_access"),
         "an unconfirmable parent link must deny, not guess:\n{}",
         model.model()
     );
@@ -230,7 +230,7 @@ CREATE POLICY orders_sel ON orders FOR SELECT USING (
 
     assert_eq!(
         relation_definition(&model.model(), "orders", "can_select").as_deref(),
-        Some("no_access and acting_app_user from request_gate"),
+        Some("no_access"),
         "a join the model cannot express must deny, not drop the condition:\n{}",
         model.model()
     );
@@ -316,7 +316,7 @@ CREATE POLICY docs_member ON docs FOR SELECT USING (
         .outputs_accepting_gaps();
     assert_eq!(
         relation_definition(&model.model(), "docs", "can_select").as_deref(),
-        Some("no_access and acting_app_user from request_gate"),
+        Some("no_access"),
         "no membership row is readable, so the policy grants nothing:\n{}",
         model.model()
     );

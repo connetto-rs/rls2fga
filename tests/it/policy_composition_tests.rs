@@ -78,6 +78,8 @@ CREATE FUNCTION get_owner_role(user_uuid UUID, target_owner_id UUID) RETURNS INT
   LANGUAGE sql STABLE
   AS 'SELECT 0';
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY docs_read ON docs FOR SELECT TO PUBLIC
+  USING (get_owner_role(auth_current_user_id(), owner_id) >= 1);
 CREATE POLICY docs_update ON docs FOR UPDATE TO PUBLIC
   USING (get_owner_role(auth_current_user_id(), owner_id) >= 2)
   WITH CHECK (get_owner_role(auth_current_user_id(), owner_id) >= 3);
@@ -225,8 +227,8 @@ CREATE POLICY p_off ON docs AS RESTRICTIVE FOR SELECT TO PUBLIC
     let select = support::footgun::relation_definition(&dsl, "docs", "can_select")
         .expect("docs defines can_select");
     assert!(
-        select == "owner and no_access and acting_app_user from request_gate",
-        "'on' = 'off' settles to false, so the read denies beside the grant, got \
+        select == "no_access",
+        "'on' = 'off' settles to false, so the read denies, got \
          'define can_select: {select}':\n{dsl}"
     );
 }

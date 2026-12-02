@@ -613,9 +613,9 @@ GRANT SELECT ON tasks TO app_user;
         .unwrap_or_else(|| panic!("expected an inherited walk, got '{can_select}':\n{dsl}"));
     let rule = relation_definition(&dsl, "projects", read)
         .unwrap_or_else(|| panic!("projects should define '{read}':\n{dsl}"));
-    assert!(
-        rule.contains("can_select"),
-        "the rule '{read}' = '{rule}' must be gated, which is what denies it here:\n{dsl}"
+    assert_eq!(
+        rule, "no_access",
+        "the rule '{read}' is gated on the parent's denied read, so it denies:\n{dsl}"
     );
     assert_model_is_internally_consistent(
         &db.translate(&translator(ConfidenceLevel::B))

@@ -771,7 +771,7 @@ GRANT SELECT ON doc_members TO auditor;
         "only the roles that may read memberships inherit the grant:\n{dsl}"
     );
     assert!(
-        can_select.contains("no_access and acting_plain from request_gate"),
+        !can_select.contains("acting_plain"),
         "a role that cannot read the membership table gets no grant through it: \
          {dsl}"
     );

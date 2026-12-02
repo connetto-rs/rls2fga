@@ -655,7 +655,7 @@ fn the_model_follows_a_policy_altered_after_creation() {
     let (after, tuples) = translation(&narrowed);
     assert_eq!(
         relation_definition(&after, "docs", "can_select").as_deref(),
-        Some("no_access and acting_app_user from request_gate"),
+        Some("no_access"),
         "the altered policy grants nobody, and the model has to say so:\n{after}"
     );
     assert!(

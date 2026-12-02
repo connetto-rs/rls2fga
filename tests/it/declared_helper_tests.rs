@@ -1120,7 +1120,7 @@ fn a_call_returning_nothing_denies() {
                     keyed,
                     "project_id = ANY (ARRAY(SELECT authz.projects_as('owner')))",
                 ),
-                "no_access and acting_app_user from request_gate",
+                "no_access",
             ),
             (
                 (

@@ -176,10 +176,8 @@ fn a_restrictive_clause_the_callers_threshold_dropped_refuses() {
         outputs.notes()
     );
     assert!(
-        outputs
-            .model()
-            .contains("define can_select: owner and no_access"),
-        "the barrier still denies, so the emitted model is unchanged:\n{}",
+        outputs.model().contains("define can_select: no_access\n"),
+        "the barrier still denies:\n{}",
         outputs.model()
     );
 }

@@ -1886,7 +1886,7 @@ fn a_walk_over_pairs_from_a_seed_returning_nothing_denies() {
         .model();
     assert_eq!(
         relation_definition(&model, "grantees", "can_select").as_deref(),
-        Some("no_access and acting_app_user from request_gate"),
+        Some("no_access"),
         "{model}"
     );
 }

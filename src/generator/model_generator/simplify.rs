@@ -161,6 +161,51 @@ pub(crate) fn drop_implied_insert_readback(all_types: &mut BTreeMap<TypeName, Ty
     }
 }
 
+/// Collapse every `and` beside an operand that can never grant to `no_access`.
+///
+/// `no_access` resolves to the placeholder type, and `OpenFGA`'s weighted graph refuses an
+/// `and` whose operands resolve to different types. An `or` or `but not` arm that grants
+/// nothing builds, and it still tells the row decisions that a clause was lost there.
+pub(crate) fn collapse_denied_operands(all_types: &mut BTreeMap<TypeName, TypePlan>) {
+    for plan in all_types.values_mut() {
+        let collapsed: Vec<(RelationName, UsersetExpr)> = plan
+            .computed_relations
+            .iter()
+            .filter_map(|(relation, expr)| {
+                let folded = without_denied_conjuncts(expr, plan);
+                (folded != *expr).then(|| (relation.clone(), folded))
+            })
+            .collect();
+        plan.computed_relations.extend(collapsed);
+    }
+}
+
+/// `expr` with every `and` holding an operand that grants nothing replaced by the denial.
+fn without_denied_conjuncts(expr: &UsersetExpr, plan: &TypePlan) -> UsersetExpr {
+    let fold_all = |children: &[UsersetExpr]| -> Vec<UsersetExpr> {
+        children
+            .iter()
+            .map(|child| without_denied_conjuncts(child, plan))
+            .collect()
+    };
+    match expr {
+        UsersetExpr::Intersection(children)
+            if children.iter().any(|child| grants_nothing(child, plan)) =>
+        {
+            UsersetExpr::Computed(deny_relation())
+        }
+        UsersetExpr::Intersection(children) => UsersetExpr::Intersection(fold_all(children)),
+        UsersetExpr::Union(children) => UsersetExpr::Union(fold_all(children)),
+        UsersetExpr::Exclusion { base, subtract } => UsersetExpr::Exclusion {
+            base: Box::new(without_denied_conjuncts(base, plan)),
+            subtract: Box::new(without_denied_conjuncts(subtract, plan)),
+        },
+        UsersetExpr::Computed(_)
+        | UsersetExpr::StoredRow(_)
+        | UsersetExpr::TupleToUserset { .. } => expr.clone(),
+    }
+}
+
 /// Inline a synthesized rule relation that is just another name for one relation on
 /// the same type. Only generated holders are disposable.
 pub(crate) fn inline_synthetic_rule_aliases(all_types: &mut BTreeMap<TypeName, TypePlan>) {
