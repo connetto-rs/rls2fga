@@ -3,7 +3,8 @@
 
 use rls2fga::types::ConfidenceLevel;
 
-use crate::declared_helper_tests::{model, using_of};
+use crate::declared_helper_blocklist_tests::BLOCKS;
+use crate::declared_helper_tests::{model, refusal_of, using_of};
 use crate::support::footgun::relation_definition;
 
 pub(crate) const VISIBLE: &str = "
@@ -88,4 +89,30 @@ fn each_item_of_one_helper_is_a_relation_of_its_own() {
     let orgs = relation_definition(&dsl, "resources", "visible_orgs");
     let owned = relation_definition(&dsl, "resources", "visible_owned");
     assert!(orgs.is_some() && owned.is_some() && orgs != owned, "{dsl}");
+}
+
+#[test]
+fn a_refused_item_is_named_with_the_helper_declaring_it() {
+    let sql = format!(
+        "{BLOCKS}
+         GRANT SELECT ON organizations TO authz_owner;
+         CREATE FUNCTION authz.open_organizations() RETURNS SETOF TEXT
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+           WITH blocked AS MATERIALIZED (
+             SELECT b.organization_id FROM public.organization_blocks b
+             WHERE b.principal_id = current_setting('app.user_id', true)
+           )
+           SELECT o.id FROM public.organizations o
+           WHERE o.id NOT IN (SELECT * FROM blocked)
+         $$;
+         ALTER FUNCTION authz.open_organizations() OWNER TO authz_owner;
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY docs_read ON docs FOR SELECT
+           USING (current_setting('app.tenant', true) IN (SELECT authz.open_organizations()));"
+    );
+    let reason = refusal_of(&sql, &["authz.open_organizations"], "docs_read");
+    assert!(
+        reason.contains("only outside the set 'blocked of authz.open_organizations' returns"),
+        "{reason}"
+    );
 }
