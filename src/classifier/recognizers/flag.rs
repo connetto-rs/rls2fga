@@ -10,7 +10,7 @@ use core::ops::ControlFlow;
 use sqlparser::ast::{
     BinaryOperator, Cte, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
     JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator,
-    SetQuantifier, TableAlias, TableFactor, Visit, VisitMut, Visitor, VisitorMut,
+    SetQuantifier, TableAlias, TableFactor, Visitor, VisitorMut,
 };
 
 use super::attribute::conjunct_reads_only_the_row;
@@ -609,7 +609,7 @@ impl<DB: DatabaseLike> Scope<'_, DB> {
             return None;
         }
         let mut bare = conjunct.clone();
-        let _ = VisitMut::visit(&mut bare, &mut StripQualifiers);
+        let _ = crate::visit::walk_mut(&mut bare, &mut StripQualifiers);
         let bare = unparenthesize(&bare);
         if !conjunct_reads_only_the_row(bare, &self.columns, &self.zoned_columns) {
             return None;
@@ -645,7 +645,7 @@ impl<DB: DatabaseLike> Scope<'_, DB> {
                 }
             }
         }
-        conjunct.visit(&mut OnlyFlagged(self)).is_continue()
+        crate::visit::walk(conjunct, &mut OnlyFlagged(self)).is_continue()
     }
 }
 

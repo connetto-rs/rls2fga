@@ -8,7 +8,7 @@
 use alloc::borrow::Cow;
 use core::ops::ControlFlow;
 
-use sqlparser::ast::{BinaryOperator, Expr, InTarget, Value, VisitMut, VisitorMut};
+use sqlparser::ast::{BinaryOperator, Expr, InTarget, Value, VisitorMut};
 
 use crate::parser::expr::CastChain;
 
@@ -80,7 +80,7 @@ fn constant_membership(expression: &Expr, list: &[Expr], negated: bool) -> Optio
 /// `expr` with every comparison between text constants replaced by its truth. Borrowed
 /// where none occurs.
 pub(crate) fn fold_constant_comparisons(expr: Cow<'_, Expr>) -> Cow<'_, Expr> {
-    let found = sqlparser::ast::visit_expressions(expr.as_ref(), |node| {
+    let found = crate::visit::visit_expressions(expr.as_ref(), |node| {
         if constant_truth(node).is_some() {
             ControlFlow::Break(())
         } else {
@@ -92,7 +92,7 @@ pub(crate) fn fold_constant_comparisons(expr: Cow<'_, Expr>) -> Cow<'_, Expr> {
         return expr;
     }
     let mut folded = expr.into_owned();
-    let _ = VisitMut::visit(&mut folded, &mut Fold);
+    let _ = crate::visit::walk_mut(&mut folded, &mut Fold);
     Cow::Owned(folded)
 }
 

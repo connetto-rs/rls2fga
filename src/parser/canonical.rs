@@ -7,9 +7,7 @@ use core::ops::ControlFlow;
 use sql_traits::prelude::*;
 use sql_traits::utils::identifier_resolution::stored_identifier;
 use sqlparser::{
-    ast::{
-        BinaryOperator, DataType, Expr, Function, Ident, ObjectName, Query, SetExpr, Visit, Visitor,
-    },
+    ast::{BinaryOperator, DataType, Expr, Function, Ident, ObjectName, Query, SetExpr, Visitor},
     dialect::PostgreSqlDialect,
 };
 use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer, SemanticContext, Site};
@@ -41,7 +39,7 @@ pub(crate) fn canonical_expression<Database: DatabaseLike>(
         query_boundaries: Vec::new(),
         columns: Vec::new(),
     };
-    if let ControlFlow::Break(error) = expression.visit(&mut references) {
+    if let ControlFlow::Break(error) = crate::visit::walk(expression, &mut references) {
         return Err(error);
     }
     references
@@ -462,7 +460,7 @@ mod tests {
             )
             .unwrap();
             let mut bindings = Vec::new();
-            let walked = sqlparser::ast::visit_expressions(expression, |occurrence| {
+            let walked = crate::visit::visit_expressions(expression, |occurrence| {
                 if matches!(
                     occurrence,
                     Expr::Identifier(_) | Expr::CompoundIdentifier(_)

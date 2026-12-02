@@ -221,10 +221,13 @@ impl<'db, DB: DatabaseLike> Reads<'db, DB> {
             }
         }
 
-        let _ = clause.visit(&mut Outermost {
-            reads: self,
-            depth: 0,
-        });
+        let _ = crate::visit::walk(
+            clause,
+            &mut Outermost {
+                reads: self,
+                depth: 0,
+            },
+        );
     }
 
     /// The guarded columns `clause`, a clause of a policy on `guarded`, reads, where the
@@ -359,18 +362,21 @@ impl<'db, DB: DatabaseLike> Reads<'db, DB> {
             exposed: &mut exposed,
             views: Vec::new(),
         };
-        let _ = root.visit(&mut relations);
+        let _ = crate::visit::walk(root, &mut relations);
         let views = relations.views;
         for &(_, table) in &exposed {
             for (below, _) in self.below(table) {
                 reached.insert(table_identity(below));
             }
         }
-        let _ = root.visit(&mut Columns {
-            reads: self,
-            context: &context,
-            exposed: &exposed,
-        });
+        let _ = crate::visit::walk(
+            root,
+            &mut Columns {
+                reads: self,
+                context: &context,
+                exposed: &exposed,
+            },
+        );
         for view in views {
             self.view_columns(view, reached);
         }

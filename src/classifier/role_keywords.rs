@@ -12,7 +12,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, FunctionArguments, Value, VisitMut, VisitorMut};
+use sqlparser::ast::{Expr, FunctionArguments, Value, VisitorMut};
 
 use crate::classifier::constant_fold::fold_constant_comparisons;
 use crate::classifier::function_registry::FunctionRegistry;
@@ -77,7 +77,7 @@ pub(crate) fn lower_role_keywords<'e>(
     registry: &FunctionRegistry,
 ) -> Result<Cow<'e, Expr>, RoleKeywordError> {
     let mut found = false;
-    let _ = sqlparser::ast::visit_expressions(expr, |node| {
+    let _ = crate::visit::visit_expressions(expr, |node| {
         if keyword_of(node, registry).is_some() {
             found = true;
             return ControlFlow::Break(());
@@ -93,7 +93,7 @@ pub(crate) fn lower_role_keywords<'e>(
         registry,
         refused: None,
     };
-    let _ = VisitMut::visit(&mut lowered, &mut lower);
+    let _ = crate::visit::walk_mut(&mut lowered, &mut lower);
     match lower.refused {
         Some(refused) => Err(refused),
         None => Ok(Cow::Owned(lowered)),

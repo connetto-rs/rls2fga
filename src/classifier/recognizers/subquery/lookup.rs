@@ -494,7 +494,7 @@ impl<'q, 'db, DB: DatabaseLike> Lookup<'q, 'db, DB> {
             let name = stored_ident_name(ident);
             name == self.qualifier || name == table_name
         };
-        sqlparser::ast::visit_expressions(expr, |node| {
+        crate::visit::visit_expressions(expr, |node| {
             let reads = match node {
                 Expr::Identifier(ident) => {
                     names_table(ident) || self.declares(&stored_ident_name(ident), db)

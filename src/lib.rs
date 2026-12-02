@@ -90,5 +90,7 @@ pub mod term;
 /// High-level builder/facade for classification and `OpenFGA` translation.
 pub mod translator;
 
+pub(crate) mod visit;
+
 #[cfg(test)]
 pub(crate) mod test_support;

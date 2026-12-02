@@ -97,7 +97,7 @@ fn temporal_request_side(expr: &Expr) -> Option<ClockThreshold> {
 /// every clock or shift no threshold follows.
 pub(crate) fn clock_refusals(expr: &Expr) -> Vec<String> {
     let mut reasons: Vec<String> = Vec::new();
-    let _ = ast::visit_expressions(expr, |node| {
+    let _ = crate::visit::visit_expressions(expr, |node| {
         if let Some(refusal) = clock_refusal(node) {
             reasons.push(refusal.to_string());
         }

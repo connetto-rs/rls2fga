@@ -19,7 +19,7 @@ use sqlparser::ast::{
     helpers::attached_token::AttachedToken, ArgMode, BinaryOperator, CastKind, DataType, Expr,
     Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget,
     ObjectName, Query, Select, SelectFlavor, SelectItem, SetExpr, TableFactor, TableWithJoins,
-    TimezoneInfo, TypedString, Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
+    TimezoneInfo, TypedString, Value, ValueWithSpan, Visitor, VisitorMut,
 };
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 use sqlparser_canonicalize::SemanticContext;
@@ -116,13 +116,13 @@ fn without_typed_literals<DB: DatabaseLike>(clause: Expr, table: &DB::Table, db:
                 db,
                 marked: BTreeMap::new(),
             };
-            let walk = Visit::visit(&query, &mut finder);
+            let walk = crate::visit::walk(&query, &mut finder);
             debug_assert!(walk.is_continue(), "the search never breaks");
             finder.marked
         },
     );
     if !marked.is_empty() {
-        let walk = VisitMut::visit(&mut query, &mut Uncast { marked: &marked });
+        let walk = crate::visit::walk_mut(&mut query, &mut Uncast { marked: &marked });
         debug_assert!(walk.is_continue(), "the rewrite never breaks");
     }
     wrapped_clause(query)
@@ -131,7 +131,7 @@ fn without_typed_literals<DB: DatabaseLike>(clause: Expr, table: &DB::Table, db:
 /// The clause [`wrapping_query`] wrapped `query` around.
 fn wrapped_clause(mut query: Query) -> Expr {
     let mut rewritten = Expr::Value(Value::Null.with_empty_span());
-    let walk = VisitMut::visit(
+    let walk = crate::visit::walk_mut(
         &mut query,
         &mut Restore {
             target: &mut rewritten,
@@ -159,14 +159,14 @@ fn deparsed_column_references<DB: DatabaseLike>(clause: Expr, table: &DB::Table,
                 depth: 0,
                 respelled: Respelled::default(),
             };
-            let walk = Visit::visit(&query, &mut references);
+            let walk = crate::visit::walk(&query, &mut references);
             debug_assert!(walk.is_continue(), "the search never breaks");
             references.respelled
         },
     );
     if !respelled.references.is_empty() || !respelled.projections.is_empty() {
         let mut respelled = respelled;
-        let walk = VisitMut::visit(&mut query, &mut respelled);
+        let walk = crate::visit::walk_mut(&mut query, &mut respelled);
         debug_assert!(walk.is_continue(), "the rewrite never breaks");
     }
     wrapped_clause(query)
@@ -190,7 +190,7 @@ fn names_columns_as_deparsed(clause: &Expr) -> bool {
             }
         }
     }
-    clause.visit(&mut Names).is_break()
+    crate::visit::walk(clause, &mut Names).is_break()
 }
 
 /// The spellings [`References`] found, each column reference under its address and each
@@ -761,7 +761,7 @@ fn folded_literal_casts<DB: DatabaseLike>(
         &path,
     ) {
         let mut view = proofs.view();
-        let _ = sqlparser::ast::visit_expressions(&expression, |occurrence| {
+        let _ = crate::visit::visit_expressions(&expression, |occurrence| {
             if matches!(
                 occurrence,
                 Expr::Cast { .. } | Expr::TypedString(_) | Expr::Interval(_)
@@ -793,7 +793,7 @@ fn folded_literal_casts<DB: DatabaseLike>(
         });
     }
     if !replacements.is_empty() {
-        let _ = VisitMut::visit(&mut expression, &mut Replace(replacements));
+        let _ = crate::visit::walk_mut(&mut expression, &mut Replace(replacements));
     }
     expression
 }
@@ -849,7 +849,7 @@ fn pushed_constructor_casts<DB: DatabaseLike>(
             &Guarantees::new(),
             EvaluationSettings::default(),
         ) {
-            let _ = sqlparser::ast::visit_expressions(&expression, |occurrence| {
+            let _ = crate::visit::visit_expressions(&expression, |occurrence| {
                 if let Expr::Cast { expr, .. } = occurrence {
                     let constructor_expression = unparenthesize(expr);
                     if let (Expr::Array(constructor), Some(conversions)) = (
@@ -879,8 +879,8 @@ fn pushed_constructor_casts<DB: DatabaseLike>(
         }
     }
     if !casts.is_empty() {
-        let _ = VisitMut::visit(&mut expression, &mut Replace(elements));
-        let _ = VisitMut::visit(&mut expression, &mut Uncasted(casts));
+        let _ = crate::visit::walk_mut(&mut expression, &mut Replace(elements));
+        let _ = crate::visit::walk_mut(&mut expression, &mut Uncasted(casts));
     }
     expression
 }
@@ -919,7 +919,7 @@ fn with_typed_operands<DB: DatabaseLike>(
     ) {
         let mut view = proofs.view();
         // Inner expressions come first, so an enclosing rewrite is built over theirs.
-        let _ = expression.visit(&mut PostOrder(|occurrence: &Expr| {
+        let mut post_order = PostOrder(|occurrence: &Expr| {
             let proved = match occurrence {
                 Expr::Like { any: false, .. } | Expr::ILike { any: false, .. } => view
                     .pattern_coercions(occurrence)
@@ -1053,9 +1053,10 @@ fn with_typed_operands<DB: DatabaseLike>(
             {
                 replacements.insert(core::ptr::from_ref(occurrence), replacement);
             }
-        }));
+        });
+        let _ = crate::visit::walk(&expression, &mut post_order);
     }
-    let _ = VisitMut::visit(&mut expression, &mut Replace(replacements));
+    let _ = crate::visit::walk_mut(&mut expression, &mut Replace(replacements));
     expression
 }
 
@@ -1314,10 +1315,13 @@ fn materialized(original: &Expr, replacements: &BTreeMap<*const Expr, Expr>) -> 
         return copy;
     }
     let mut order = Vec::new();
-    let _ = original.visit(&mut PostOrder(|expression: &Expr| {
-        order.push(core::ptr::from_ref(expression));
-    }));
-    let _ = VisitMut::visit(
+    let _ = crate::visit::walk(
+        original,
+        &mut PostOrder(|expression: &Expr| {
+            order.push(core::ptr::from_ref(expression));
+        }),
+    );
+    let _ = crate::visit::walk_mut(
         &mut copy,
         &mut Copied {
             order: order.iter(),
@@ -1463,7 +1467,7 @@ fn holds_typed_literal(clause: &Expr) -> bool {
             }
         }
     }
-    Visit::visit(clause, &mut Holds).is_break()
+    crate::visit::walk(clause, &mut Holds).is_break()
 }
 
 /// `SELECT FROM table WHERE clause`, the query whose scopes resolve the clause's columns.

@@ -702,7 +702,7 @@ pub fn extract_function_name(expr: &Expr) -> Option<String> {
 /// call either, so `ARRAY(subquery)` is left to [`subquery_set_constructors`].
 pub(crate) fn called_function_names(expr: &Expr, registry: &FunctionRegistry) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let _ = sqlparser::ast::visit_expressions(expr, |node| {
+    let _ = crate::visit::visit_expressions(expr, |node| {
         if let Expr::Function(func) = node {
             if !is_current_user_expr(node, registry) && !takes_a_subquery(func) {
                 let name = registry.resolved_name(&func.name.to_string());
@@ -724,7 +724,7 @@ pub(crate) fn called_function_names(expr: &Expr, registry: &FunctionRegistry) ->
 /// with a value is read as.
 pub(crate) fn unread_function_calls(expr: &Expr, registry: &FunctionRegistry) -> Vec<String> {
     let mut reasons: Vec<String> = Vec::new();
-    let _ = sqlparser::ast::visit_expressions(expr, |node| {
+    let _ = crate::visit::visit_expressions(expr, |node| {
         if let Expr::Function(func) = node {
             let name = func.name.to_string();
             let reason = if registry.is_undefined_role_accessor(&name) {
@@ -760,7 +760,7 @@ pub(crate) fn unread_function_calls(expr: &Expr, registry: &FunctionRegistry) ->
 /// entry an operator cannot create.
 pub(crate) fn subquery_set_constructors(expr: &Expr) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let _ = sqlparser::ast::visit_expressions(expr, |node| {
+    let _ = crate::visit::visit_expressions(expr, |node| {
         if let Expr::Function(func) = node {
             if takes_a_subquery(func) {
                 let name = folded_function_name(func)
@@ -821,7 +821,7 @@ pub(crate) fn column_holds_arrays<DB: DatabaseLike>(
 /// translates uses them too, so naming them would point at the wrong half.
 pub(crate) fn unrecognized_operators(expr: &Expr) -> Vec<String> {
     let mut ops: Vec<String> = Vec::new();
-    let _ = sqlparser::ast::visit_expressions(expr, |node| {
+    let _ = crate::visit::visit_expressions(expr, |node| {
         if let Expr::BinaryOp { op, .. } = node {
             if !operator_is_ordinary(op) {
                 let spelling = op.to_string();
