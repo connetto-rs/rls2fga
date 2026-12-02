@@ -1141,10 +1141,7 @@ fn a_fixed_temporal_offset_rides_the_request_clock_as_a_duration() {
     }
 }
 
-/// An interval no threshold follows falls closed: an infinite one, text `PostgreSQL` does
-/// not read, a qualifier it refuses, a cast this does not follow, and a fixed length
-/// beyond a CEL duration. The report names why, beside the value `PostgreSQL` 18.6 stores
-/// for the literal.
+/// Invalid or unrepresentable intervals fall closed with a reason.
 #[test]
 fn an_offset_no_threshold_follows_falls_closed_naming_why() {
     let mut mismatches = Vec::new();
@@ -1192,12 +1189,6 @@ fn an_offset_no_threshold_follows_falls_closed_naming_why() {
              (invalid input syntax for type interval)",
         ),
         (
-            "'1.75'::text::interval minute",
-            "00:00:00, where '1.75'::interval minute stores 00:01:00",
-            "'1.75'::TEXT::INTERVAL MINUTE casts through another type before the interval, \
-             which this does not follow, so it has no fixed CEL duration",
-        ),
-        (
             "now()::interval",
             "an error",
             "now()::INTERVAL is not a quoted string, so it has no fixed CEL duration",
@@ -1229,6 +1220,35 @@ fn an_offset_no_threshold_follows_falls_closed_naming_why() {
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+/// Constants fold exactly through interval input and length coercion.
+#[test]
+fn constant_interval_casts_keep_their_exact_duration() {
+    for (interval, boundary) in [
+        ("'1.75'::text::interval minute", "request_time"),
+        ("'1.75'::interval minute", "request_time - duration(\"1m\")"),
+    ] {
+        for (predicate, comparisons) in [
+            (
+                format!("expires_at > now() - {interval}"),
+                vec![format!("expires_at > {boundary}\n")],
+            ),
+            (
+                format!("expires_at BETWEEN now() - {interval} AND now()"),
+                vec![
+                    format!("expires_at >= {boundary}\n"),
+                    "expires_at <= request_time\n".to_string(),
+                ],
+            ),
+        ] {
+            let schema = clock_predicate_schema(&predicate);
+            let (model, _) = translation(&schema);
+            for comparison in comparisons {
+                assert!(model.contains(&comparison), "{predicate}\n{model}");
+            }
+        }
+    }
 }
 
 /// The offset carries across the spellings a policy may use: the interval leading the
@@ -1284,11 +1304,6 @@ fn a_cast_that_can_change_a_compared_value_falls_closed_naming_it() {
             "level = 'NaN'::numeric",
             "no bare SQL number, the cast being NaN",
             "numeric",
-        ),
-        (
-            "level >= true::int",
-            "every row as level >= 1, the uncast true not comparing with a number",
-            "integer",
         ),
         (
             "code = 'ab'::varchar(MAX)",
@@ -1366,6 +1381,7 @@ fn a_cast_that_can_change_a_compared_value_falls_closed_naming_it() {
 #[test]
 fn a_literal_cast_folds_into_the_value_postgresql_compares() {
     for (guard, stored, fragment) in [
+        ("level >= true::int", "1", "AND \"level\" >= 1;"),
         ("level >= 2.7::int", "3", "AND \"level\" >= 3;"),
         ("level >= CAST(2.7 AS integer)", "3", "AND \"level\" >= 3;"),
         ("level = 2.5::bigint", "3", "AND \"level\" = 3;"),

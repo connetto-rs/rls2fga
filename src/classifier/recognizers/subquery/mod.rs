@@ -1121,7 +1121,7 @@ fn membership_exists_from_in_subquery<DB: DatabaseLike>(
     if original_projection.len() != tested.len() {
         return None;
     }
-    let proofs = if original_projection
+    let mut proofs = if original_projection
         .iter()
         .any(|expression| matches!(unparenthesize(expression), Expr::Cast { .. }))
     {
@@ -1151,6 +1151,21 @@ fn membership_exists_from_in_subquery<DB: DatabaseLike>(
     }
     let mut projected = projected_columns(body)?;
     for (mut original, renamed) in original_projection.into_iter().zip(&mut projected) {
+        let facts = if matches!(unparenthesize(original), Expr::Cast { .. }) {
+            proofs.as_mut().and_then(|proofs| {
+                sqlparser_expr_eval::evaluate_with_facts(
+                    original,
+                    &sqlparser::dialect::PostgreSqlDialect {},
+                    &sqlparser_expr_eval::PostgreSqlOptions::default(),
+                    &mut proofs.view(),
+                    &sqlparser_expr_eval::Guarantees::new(),
+                    sqlparser_expr_eval::EvaluationSettings::default(),
+                )
+                .ok()
+            })
+        } else {
+            None
+        };
         loop {
             match (original, *renamed) {
                 (Expr::Nested(operand), Expr::Nested(renamed_operand)) => {
@@ -1163,13 +1178,10 @@ fn membership_exists_from_in_subquery<DB: DatabaseLike>(
                         expr: renamed_operand,
                         ..
                     },
-                ) if proofs.as_ref().is_some_and(|proofs| {
-                    proofs
-                        .identity_cast_operand(original)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                }) =>
+                ) if facts
+                    .as_ref()
+                    .and_then(|facts| facts.get(original))
+                    .is_some_and(sqlparser_expr_eval::NodeFacts::identity_cast) =>
                 {
                     original = operand;
                     *renamed = renamed_operand;

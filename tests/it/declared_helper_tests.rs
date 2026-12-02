@@ -575,11 +575,8 @@ fn every_unproven_call_is_refused() {
     for using in unnamed_unproven_calls() {
         case_refusal_of(&unproven_case("orders", using), "orders_read");
     }
-    // PostgreSQL has no equality operator for the TEXT project key and DATE elements.
-    case_refusal_of(
-        &unproven_case("orders", "project_id = ANY (ARRAY(SELECT current_date))"),
-        "orders_read",
-    );
+    let invalid = unproven_case("orders", "project_id = ANY (ARRAY(SELECT current_date))");
+    assert!(invalid.source().is_err());
 
     // A column whose foreign keys name two tables, or a non-key, names no one row.
     for case in ambiguous_key_cases() {
