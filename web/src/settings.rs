@@ -84,8 +84,7 @@ impl Settings {
     /// Returns an error naming the first setting that does not parse, or saying why the
     /// schema does not parse or plan.
     pub fn translate(&self, sql: &str) -> Result<Translation> {
-        let deployment: Deployment =
-            serde_json::from_str(&self.deployment).context("reading the deployment setting")?;
+        let deployment = self.deployment()?;
         let schema = format!("{}{sql}", role_statements(&deployment));
         let translator = self.translator(deployment)?;
         let database = parse_schema_in_time_zone(&schema, SESSION_TIME_ZONE)
@@ -95,7 +94,21 @@ impl Settings {
             .context("planning the authorization model")
     }
 
-    fn translator(&self, deployment: Deployment) -> Result<Translator> {
+    /// The deployment these settings describe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the deployment setting when it does not parse.
+    pub fn deployment(&self) -> Result<Deployment> {
+        serde_json::from_str(&self.deployment).context("reading the deployment setting")
+    }
+
+    /// The translator these settings describe, for `deployment`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the first other setting that does not parse.
+    pub fn translator(&self, deployment: Deployment) -> Result<Translator> {
         let [user, team, pg_role, request_gate, nobody] = &self.type_names;
         let type_names = WellKnownTypes::new(
             user.as_str(),
@@ -121,7 +134,7 @@ impl Settings {
 
 /// The statements creating the roles `deployment` runs as, so it resolves against any
 /// pasted schema.
-fn role_statements(deployment: &Deployment) -> String {
+pub fn role_statements(deployment: &Deployment) -> String {
     let login = quoted(deployment.login_role());
     let mut statements = format!("CREATE ROLE {login} LOGIN NOINHERIT;\n");
     for acting in deployment
@@ -147,8 +160,8 @@ fn quoted(name: &str) -> String {
 mod tests {
     use rls2fga::generator::well_known::USER_TYPE;
 
+    use super::super::examples::EXAMPLES;
     use super::Settings;
-    use crate::examples::EXAMPLES;
 
     /// Translates `sql` under `settings` and returns the notes that say the model and
     /// the database disagree.
@@ -182,7 +195,7 @@ mod tests {
             deployment: Settings::default().deployment.replace("uuid", "text"),
             ..Settings::default()
         };
-        assert!(!diverging(&settings, EXAMPLES[0].sql).is_empty());
+        assert_ne!(diverging(&settings, EXAMPLES[0].sql), Vec::<String>::new());
     }
 
     #[test]
