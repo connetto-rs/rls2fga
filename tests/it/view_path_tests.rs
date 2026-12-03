@@ -195,8 +195,14 @@ fn checked_moves_with(extra: &str) -> String {
 /// rows where `read` holds and one updating rows where `using` holds into rows where
 /// `check` holds.
 fn owner_moves(read: &str, using: &str, check: &str) -> String {
+    owner_moves_after("", read, using, check)
+}
+
+/// [`owner_moves`] with `declared` run before the owner's policies.
+fn owner_moves_after(declared: &str, read: &str, using: &str, check: &str) -> String {
     format!(
         "{}
+{declared}
 CREATE POLICY resources_move_read ON resources FOR SELECT TO authz_writer USING ({read});
 CREATE POLICY resources_move_update ON resources FOR UPDATE TO authz_writer
   USING ({using}) WITH CHECK ({check});",
@@ -323,15 +329,14 @@ fn the_owners_policies_read_other_tables_with_its_rights() {
          WHERE movers.resource_id = resources.id \
            AND movers.user_id = current_setting('app.user_id', true))";
     let sql = |reader: &str| {
-        format!(
+        let movers = format!(
             "CREATE TABLE movers (resource_id INTEGER NOT NULL, user_id TEXT NOT NULL,
   PRIMARY KEY (resource_id, user_id));
 ALTER TABLE movers ENABLE ROW LEVEL SECURITY;
 GRANT SELECT ON movers TO {reader};
-CREATE POLICY movers_read ON movers FOR SELECT TO {reader} USING (TRUE);
-{}",
-            owner_moves("TRUE", membership, "TRUE")
-        )
+CREATE POLICY movers_read ON movers FOR SELECT TO {reader} USING (TRUE);"
+        );
+        owner_moves_after(&movers, "TRUE", membership, "TRUE")
     };
     let moved = |reader: &str| {
         let deployment = caller_deployment_acting_as(&["app_user"], []);
