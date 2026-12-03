@@ -8,6 +8,7 @@
 
 #[cfg(not(feature = "std"))]
 use crate::no_std_prelude::*;
+use alloc::borrow::Cow;
 use core::cell::{Cell, RefCell};
 use core::ops::ControlFlow;
 
@@ -37,11 +38,11 @@ const EXPANSION_BUDGET: u32 = 32;
 /// What one classification has already expanded, beside the helper sets the
 /// classification run shares.
 ///
-/// The stack cuts call cycles by name, and it must survive the recognizer
-/// re-entries into classification, so it rides beside the depth counter rather
-/// than resetting with it.
+/// The stack cuts call cycles by the called function's identity, and it must survive
+/// the recognizer re-entries into classification, so it rides beside the depth counter
+/// rather than resetting with it.
 pub struct ExpansionState<'run, 'db, DB: DatabaseLike> {
-    in_flight: RefCell<Vec<String>>,
+    in_flight: RefCell<Vec<FunctionIdentity>>,
     /// Tables whose readability a walk of their policies is deciding, which a residual
     /// inside that walk cannot lean on.
     readability_in_flight: RefCell<Vec<TableId>>,
@@ -71,13 +72,13 @@ impl<'run, 'db, DB: DatabaseLike> ExpansionState<'run, 'db, DB> {
         self.helper_sets
     }
 
-    fn expanding(&self, name: &str) -> bool {
-        self.in_flight.borrow().iter().any(|held| held == name)
+    fn expanding(&self, function: &FunctionIdentity) -> bool {
+        self.in_flight.borrow().contains(function)
     }
 
-    /// Record that `name` is being expanded. Paired with [`ExpansionState::leave`].
-    pub(crate) fn enter(&self, name: String) {
-        self.in_flight.borrow_mut().push(name);
+    /// Record that `function` is being expanded. Paired with [`ExpansionState::leave`].
+    pub(crate) fn enter(&self, function: FunctionIdentity) {
+        self.in_flight.borrow_mut().push(function);
     }
 
     pub(crate) fn leave(&self) {
@@ -125,15 +126,40 @@ impl<'run, 'db, DB: DatabaseLike> ExpansionState<'run, 'db, DB> {
     }
 }
 
+/// The function a call resolves to, as `PostgreSQL` tells declarations apart: by its
+/// schema, its stored name and its argument types.
+///
+/// Two calls reach the same body only where all three agree, so a wrapper calling a
+/// namesake in another schema, or an overload, is no cycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FunctionIdentity {
+    schema: Option<String>,
+    name: String,
+    argument_types: Vec<String>,
+}
+
+impl FunctionIdentity {
+    fn of<DB: DatabaseLike>(function: &DB::Function, db: &DB) -> Self {
+        Self {
+            schema: effective_schema(function, db),
+            name: function.stored_name().into_owned(),
+            argument_types: function
+                .normalized_argument_type_names(db)
+                .into_iter()
+                .map(Cow::into_owned)
+                .collect(),
+        }
+    }
+}
+
 /// How a call to a declared function expands.
 pub(crate) enum Expansion {
     /// The substituted body, ready to classify in the call's place.
     Body {
         /// The called function, as spelled in its declaration.
         function: String,
-        /// The name `PostgreSQL` stores for it, which is what tells two declarations
-        /// differing only by quoting apart on the expansion stack.
-        identity: String,
+        /// The function the call resolves to, which tells it apart on the expansion stack.
+        identity: FunctionIdentity,
         /// The body's table reads run as an owner `PostgreSQL` lets past those
         /// tables' policies.
         reads_bypass_rls: bool,
@@ -245,7 +271,8 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
     };
     let body = call_body(function, db, &function_name, position)?;
 
-    if state.expanding(&terminal) {
+    let identity = FunctionIdentity::of(function, db);
+    if state.expanding(&identity) {
         return Some(refused(format!(
             "Expanding '{function_name}' reaches a call of itself, and the call cycle \
              is not translated"
@@ -523,7 +550,7 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
 
     Some(Expansion::Body {
         function: function_name,
-        identity: terminal,
+        identity,
         reads_bypass_rls,
         presence_columns,
         expr: Box::new(substituted),
@@ -1077,16 +1104,19 @@ pub(crate) fn call_matches_declared<DB: DatabaseLike>(
     let Some(call_schema) = call_parts.next() else {
         return true;
     };
+    effective_schema(declared, db)
+        .is_some_and(|declared_schema| stored_ident_name(call_schema) == declared_schema)
+}
+
+/// The stored name of the schema `declared` sits in: its own, or the first on the search
+/// path for a declaration stored without one. `None` when neither exists.
+fn effective_schema<DB: DatabaseLike>(declared: &DB::Function, db: &DB) -> Option<String> {
     let target = declared.target_name();
-    let declared_schema = if let Some(schema) = target.schema() {
-        stored_identifier(schema, target.schema_is_quoted())
-    } else {
-        let Some((schema, quoted)) = db.search_path().next() else {
-            return false;
-        };
-        stored_identifier(schema, quoted)
-    };
-    stored_ident_name(call_schema) == declared_schema
+    if let Some(schema) = target.schema() {
+        return Some(stored_identifier(schema, target.schema_is_quoted()).into_owned());
+    }
+    let (schema, quoted) = db.search_path().next()?;
+    Some(stored_identifier(schema, quoted).into_owned())
 }
 
 fn owner_identity<DB: DatabaseLike>(db: &DB, owner: &str) -> String {
