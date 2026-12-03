@@ -1183,6 +1183,7 @@ fn emit_blocked_set<DB: DatabaseLike>(
                 let Some(returned) = helper_call_relation(call, ctx, table_plan, all_types) else {
                     continue;
                 };
+                call_setting_sources(call, (ctx.source_table, column), ctx, table_plan, all_types);
                 reach_level_relation(
                     &call.level,
                     ctx.source_table,
@@ -1193,10 +1194,12 @@ fn emit_blocked_set<DB: DatabaseLike>(
                 )?
             }
             ExcludedSet::Pairs(pattern) => {
-                let Some(holder) = pairs_holder(&pattern.pairs, ctx, table_plan, all_types) else {
+                let holder = pairs_holder(&pattern.pairs, ctx, table_plan, all_types);
+                if holder.is_none() && pattern.pairs.settings.is_empty() {
                     continue;
-                };
+                }
                 rows_reaching_pairs(pattern, holder, ctx, table_plan, all_types)
+                    .unwrap_or_else(|| deny_expr(table_plan))
             }
             ExcludedSet::Flag(flag) => translate_pattern(
                 &flag.pattern,
@@ -1661,6 +1664,7 @@ pub(crate) fn emit_declared_helper<DB: DatabaseLike>(
     let Some(returned) = helper_call_relation(call, ctx, table_plan, all_types) else {
         return deny_expr(table_plan);
     };
+    call_setting_sources(call, (ctx.source_table, column), ctx, table_plan, all_types);
     reach_level_relation(
         &call.level,
         ctx.source_table,
@@ -1683,20 +1687,20 @@ pub(crate) fn emit_row_in_helper_pairs<DB: DatabaseLike>(
     table_plan: &mut TypePlan,
     all_types: &mut BTreeMap<TypeName, TypePlan>,
 ) -> UsersetExpr {
-    let Some(holder) = pairs_holder(&pattern.pairs, ctx, table_plan, all_types) else {
-        return deny_expr(table_plan);
-    };
+    let holder = pairs_holder(&pattern.pairs, ctx, table_plan, all_types);
     rows_reaching_pairs(pattern, holder, ctx, table_plan, all_types)
+        .unwrap_or_else(|| deny_expr(table_plan))
 }
 
-/// The guarded rows whose columns name a pair `holder` holds whoever the pair is returned to.
+/// The guarded rows whose columns name a pair `holder` holds whoever the pair is returned
+/// to, or a pair a set the request carries holds, `None` where neither holds one.
 fn rows_reaching_pairs<DB: DatabaseLike>(
     pattern: &RowInHelperPairs,
-    holder: RelationName,
+    holder: Option<RelationName>,
     ctx: &PatternCtx<'_, DB>,
     table_plan: &mut TypePlan,
     all_types: &mut BTreeMap<TypeName, TypePlan>,
-) -> UsersetExpr {
+) -> Option<UsersetExpr> {
     let RowInHelperPairs {
         columns,
         literals,
@@ -1705,7 +1709,7 @@ fn rows_reaching_pairs<DB: DatabaseLike>(
     let source_table = ctx.source_table;
     let Some(identity) = resolve_row_identity(source_table, ctx.db) else {
         skip_source_without_row_identity(table_plan, source_table, "helper pair links", ctx.db);
-        return deny_expr(table_plan);
+        return None;
     };
     let reach = CapReach::Rows {
         table: source_table,
@@ -1954,6 +1958,15 @@ fn helper_call_relation<DB: DatabaseLike>(
                 else {
                     continue;
                 };
+                if let [column] = parent.edges.parent_columns.as_slice() {
+                    call_setting_sources(
+                        &parent.call,
+                        (&parent.edges.table, column),
+                        ctx,
+                        table_plan,
+                        all_types,
+                    );
+                }
                 let parent_type = ctx.table_types.resolve(&parent.call.level);
                 parts.extend(parent_part(
                     parent,
@@ -1969,6 +1982,35 @@ fn helper_call_relation<DB: DatabaseLike>(
                 if let Some(returned) = helper_call_relation(called, ctx, table_plan, all_types) {
                     parts.push(UsersetExpr::Computed(returned));
                 }
+            }
+            // The level's rows name the values a request may present, as does every row
+            // reading the call.
+            HelperSetArm::Setting(setting) => {
+                if let Some(key) = single_identity_column(&call.level, ctx.db) {
+                    parts.push(UsersetExpr::Computed(setting_gate(
+                        setting,
+                        (&call.level, core::slice::from_ref(&key)),
+                        (&level_type, Some(&call.level)),
+                        ctx,
+                        table_plan,
+                        all_types,
+                    )));
+                }
+            }
+        }
+    }
+    // A walk starts from any value a request presents, which an edge names at either end.
+    for walk in &walked {
+        for setting in call_settings(call) {
+            for columns in [&walk.edges.child_columns, &walk.edges.parent_columns] {
+                setting_gate(
+                    setting,
+                    (&walk.edges.table, columns),
+                    (&level_type, Some(&call.level)),
+                    ctx,
+                    table_plan,
+                    all_types,
+                );
             }
         }
     }
@@ -2621,6 +2663,111 @@ fn helper_level_plan<'p>(
     plan
 }
 
+/// The relation on the objects of `target` holding every caller whose request presents
+/// the values naming an object among the ones `setting` returns, with the source loading
+/// it from the rows of `table`, each naming an object by `columns`.
+///
+/// The relation is one per type and setting, so every table whose rows name its objects
+/// loads it alike, and `table_plan`, the guarded type's, states the request's contract.
+fn setting_gate<DB: DatabaseLike>(
+    setting: &RequestSetting,
+    (table, columns): (&TableId, &[ColumnName]),
+    (target, level): (&TypeName, Option<&TableId>),
+    ctx: &PatternCtx<'_, DB>,
+    table_plan: &mut TypePlan,
+    all_types: &mut BTreeMap<TypeName, TypePlan>,
+) -> RelationName {
+    let request_parameter = setting.request_parameter();
+    let mut namespace = ctx
+        .condition_parameters
+        .namespace([setting.source.condition_parameter()]);
+    namespace.reserve(&request_parameter);
+    let row_parameter = namespace.allocate_row("value");
+    let spec = request_comparison_spec(
+        &row_parameter,
+        &request_parameter,
+        RequestComparison::CallerSetHolds,
+    );
+    let plan = helper_level_plan(target, level, table_plan, all_types);
+    let condition = declare_condition(plan, spec);
+    let subjects = vec![DirectSubject::ConditionalWildcard {
+        type_name: plan.well_known.user.clone(),
+        condition: condition.clone(),
+    }];
+    let relation = plan.gate_relation(
+        &format!("setting:{request_parameter}"),
+        format!("{request_parameter}_holds"),
+        subjects,
+    );
+    let source = TupleSource::RequestShareGate {
+        join_table: table.clone(),
+        identity_cols: columns.to_vec(),
+        shared: rows_share_links(table, columns, &[], ctx.db),
+        share_type: target.clone(),
+        relation: relation.clone(),
+        condition,
+        compared: vec![ShareComparison {
+            row_parameter: row_parameter.to_string(),
+            member_cols: columns.to_vec(),
+            row_fields: setting.row_fields(),
+            row_labels: setting.row_labels(),
+            request_parameter: request_parameter.to_string(),
+            setting_key: setting.source.setting_key().to_string(),
+            normalization: None,
+            separator: setting.source.separator().map(str::to_string),
+            comparison: RequestComparison::CallerSetHolds,
+        }],
+        extra_predicates: ResidualPredicates::default(),
+        temporal_context: Vec::new(),
+    };
+    if table_plan.type_name != *target {
+        table_plan.add_source(source.clone());
+    }
+    helper_level_plan(target, level, table_plan, all_types).add_source(source);
+    relation
+}
+
+/// Each set the request carries that `call` returns, itself or through the calls it reads
+/// at the same level.
+fn call_settings(call: &HelperCall) -> Vec<&RequestSetting> {
+    let mut settings = Vec::new();
+    for arm in &call.arms {
+        match arm {
+            HelperSetArm::Setting(setting) => settings.push(setting),
+            HelperSetArm::Called(called) => settings.extend(call_settings(called)),
+            HelperSetArm::Grant(_) | HelperSetArm::Parent(_) | HelperSetArm::Walk(_) => {}
+        }
+    }
+    settings
+}
+
+/// Loads the gate of each set the request carries that `call` returns on the rows of its
+/// level `column` of each row of `table` names, since only the rows read name the values a
+/// request may present.
+fn call_setting_sources<DB: DatabaseLike>(
+    call: &HelperCall,
+    (table, column): (&TableId, &ColumnName),
+    ctx: &PatternCtx<'_, DB>,
+    table_plan: &mut TypePlan,
+    all_types: &mut BTreeMap<TypeName, TypePlan>,
+) {
+    let settings = call_settings(call);
+    if settings.is_empty() {
+        return;
+    }
+    let level_type = ctx.table_types.resolve(&call.level);
+    for setting in settings {
+        setting_gate(
+            setting,
+            (table, core::slice::from_ref(column)),
+            (&level_type, Some(&call.level)),
+            ctx,
+            table_plan,
+            all_types,
+        );
+    }
+}
+
 /// The call spelled as a relation name, `projects_with_read` for
 /// `authz.projects_with('read')`, each label it is read at following its arguments.
 fn helper_call_relation_name<'a>(
@@ -2925,6 +3072,7 @@ fn outside_expr<DB: DatabaseLike>(
     let Some(column) = column else {
         return Some(UsersetExpr::StoredRow(relation));
     };
+    call_setting_sources(call, (source, column), ctx, table_plan, all_types);
     let plan = helper_level_plan(source_type, Some(source), table_plan, all_types);
     reach_level_relation(&call.level, source, plan, column, relation, ctx)
 }
@@ -3338,16 +3486,41 @@ fn cap_expr<DB: DatabaseLike>(
             &absent, objects, level_type, ctx, table_plan, all_types,
         ));
     }
-    if let Some(holder) = holder {
-        kept.push(reached_pairs(
-            (pairs, holder),
-            reach,
-            (objects.level(), level_type),
-            ctx,
-            table_plan,
-            all_types,
-        ));
+    // A pair whose column holds the object is one a set the request carries holds where
+    // the request presents the object's own key there.
+    if let CapReach::Pairs { object, literals } = &reach {
+        let named = match objects {
+            GatedObjects::Rows(level) => {
+                single_identity_column(level, ctx.db).map(|key| (level, vec![key]))
+            }
+            GatedObjects::NamedBy { table, columns } => {
+                (columns.len() == 1).then(|| (table, columns.to_vec()))
+            }
+        };
+        if let Some((table, columns)) = named {
+            for setting in &pairs.settings {
+                let Some(setting) = setting.at(&[*object], literals) else {
+                    continue;
+                };
+                kept.push(UsersetExpr::Computed(setting_gate(
+                    &setting,
+                    (table, &columns),
+                    (level_type, objects.level()),
+                    ctx,
+                    table_plan,
+                    all_types,
+                )));
+            }
+        }
     }
+    kept.extend(reached_pairs(
+        (pairs, holder),
+        reach,
+        (objects.level(), level_type),
+        ctx,
+        table_plan,
+        all_types,
+    ));
     combine_union(kept)
 }
 
@@ -3418,6 +3591,26 @@ fn pairs_holder<DB: DatabaseLike>(
             computed: holder,
         });
     }
+    // A walk starts from any pair a request presents, which an edge names at either end.
+    // Without a walk, each read of the pairs gates them itself.
+    if !pairs.walks.is_empty() {
+        for setting in &pairs.settings {
+            let mut gate = None;
+            for walk in &pairs.walks {
+                for columns in [&walk.edges.child_columns, &walk.edges.parent_columns] {
+                    gate = Some(setting_gate(
+                        setting,
+                        (&walk.edges.table, columns),
+                        (&pair_type, None),
+                        ctx,
+                        table_plan,
+                        all_types,
+                    ));
+                }
+            }
+            held.extend(gate.map(UsersetExpr::Computed));
+        }
+    }
     // Next to nothing is nothing, so a walk alone returns no pair.
     if held.is_empty() {
         return None;
@@ -3469,6 +3662,13 @@ fn pair_grant_parts<DB: DatabaseLike>(
         let Some(relation) = helper_call_relation(&helper.call, ctx, table_plan, all_types) else {
             continue;
         };
+        call_setting_sources(
+            &helper.call,
+            (&arm.table, &helper.column),
+            ctx,
+            table_plan,
+            all_types,
+        );
         name.push_str("_outside_");
         name.push_str(relation.as_str());
         let named_type = ctx.table_types.resolve(&helper.call.level);
@@ -3499,46 +3699,36 @@ fn pair_grant_parts<DB: DatabaseLike>(
     }
 }
 
-/// The objects of `level_type` reaching a pair `holder` holds, each linked to the pairs
-/// `pairs` returns as `reach` reads them.
+/// The objects of `level_type` reaching a pair `holder` holds, or a pair a set the request
+/// carries holds, each linked to the pairs `pairs` returns as `reach` reads them. `None`
+/// where neither holds one.
 ///
 /// Column operands beside literals name an object of their own, keyed by the columns'
-/// values, which links to every pair holding those values beside those literals.
+/// values, which links to every pair holding those values beside those literals. A set the
+/// request carries holds each object its values name, the objects the linking rows name.
+/// The pairs read where the column of a pair holds the object itself are gated by
+/// [`cap_expr`], which knows the rows naming those objects.
 fn reached_pairs<DB: DatabaseLike>(
-    (pairs, holder): (&HelperPairs, RelationName),
+    (pairs, holder): (&HelperPairs, Option<RelationName>),
     reach: CapReach<'_>,
     (level, level_type): (Option<&TableId>, &TypeName),
     ctx: &PatternCtx<'_, DB>,
     table_plan: &mut TypePlan,
     all_types: &mut BTreeMap<TypeName, TypePlan>,
-) -> UsersetExpr {
+) -> Option<UsersetExpr> {
     let pair_type = cap_type_name(pairs, "pair", ctx.table_types);
-    match reach {
+    let (table, keys, positions, columns, literals) = match reach {
         CapReach::Pairs { object, literals } => {
             let plan = helper_level_plan(level_type, level, table_plan, all_types);
-            UsersetExpr::TupleToUserset {
+            return Some(UsersetExpr::TupleToUserset {
                 tupleset: cap_link(
                     &pair_type,
                     literal_links(pairs, &[object], literals),
                     plan,
                     ctx.db,
                 ),
-                computed: holder,
-            }
-        }
-        CapReach::Rows {
-            table,
-            keys,
-            columns,
-            literals: [],
-            ..
-        } => {
-            let plan = helper_level_plan(level_type, level, table_plan, all_types);
-            let rows = vec![(table, keys.to_vec(), columns, ResidualPredicates::default())];
-            UsersetExpr::TupleToUserset {
-                tupleset: cap_link(&pair_type, rows, plan, ctx.db),
-                computed: holder,
-            }
+                computed: holder?,
+            });
         }
         CapReach::Rows {
             table,
@@ -3546,35 +3736,75 @@ fn reached_pairs<DB: DatabaseLike>(
             positions,
             columns,
             literals,
-        } => {
-            let mut suffix = String::from("key");
-            for position in &positions {
-                suffix.push('_');
-                suffix.push_str(&position.to_string());
-            }
-            let key_type = cap_type_name(pairs, &suffix, ctx.table_types);
-            let key_plan = helper_level_plan(&key_type, None, table_plan, all_types);
-            let linked = cap_link(
-                &pair_type,
-                literal_links(pairs, &positions, literals),
-                key_plan,
-                ctx.db,
-            );
-            let at_key = key_plan.ensure_computed(
-                pairs_relation_name(pairs),
-                UsersetExpr::TupleToUserset {
-                    tupleset: linked,
-                    computed: holder,
-                },
-            );
-            let plan = helper_level_plan(level_type, level, table_plan, all_types);
-            let rows = vec![(table, keys.to_vec(), columns, ResidualPredicates::default())];
+        } => (table, keys, positions, columns, literals),
+    };
+    let mut reached = Vec::with_capacity(1 + pairs.settings.len());
+    let target = if literals.is_empty() {
+        pair_type.clone()
+    } else {
+        let mut suffix = String::from("key");
+        for position in &positions {
+            suffix.push('_');
+            suffix.push_str(&position.to_string());
+        }
+        cap_type_name(pairs, &suffix, ctx.table_types)
+    };
+    let held = holder.map(|holder| {
+        if literals.is_empty() {
+            return holder;
+        }
+        let key_plan = helper_level_plan(&target, None, table_plan, all_types);
+        let linked = cap_link(
+            &pair_type,
+            literal_links(pairs, &positions, literals),
+            key_plan,
+            ctx.db,
+        );
+        key_plan.ensure_computed(
+            pairs_relation_name(pairs),
             UsersetExpr::TupleToUserset {
-                tupleset: cap_link(&key_type, rows, plan, ctx.db),
-                computed: at_key,
-            }
+                tupleset: linked,
+                computed: holder,
+            },
+        )
+    });
+    // A walk's holder holds each pair a set the request carries holds already, which
+    // still needs its gate loaded on the pairs these rows name.
+    let walked = literals.is_empty() && !pairs.walks.is_empty();
+    let mut gates = Vec::with_capacity(pairs.settings.len());
+    for setting in &pairs.settings {
+        let Some(setting) = setting.at(&positions, literals) else {
+            continue;
+        };
+        let gate = setting_gate(
+            &setting,
+            (table, &columns),
+            (&target, None),
+            ctx,
+            table_plan,
+            all_types,
+        );
+        if !walked {
+            gates.push(gate);
         }
     }
+    if held.is_none() && gates.is_empty() {
+        return None;
+    }
+    let plan = helper_level_plan(level_type, level, table_plan, all_types);
+    let rows = vec![(table, keys.to_vec(), columns, ResidualPredicates::default())];
+    let link = cap_link(&target, rows, plan, ctx.db);
+    if let Some(held) = held {
+        reached.push(UsersetExpr::TupleToUserset {
+            tupleset: link.clone(),
+            computed: held,
+        });
+    }
+    reached.extend(gates.into_iter().map(|gate| UsersetExpr::TupleToUserset {
+        tupleset: link.clone(),
+        computed: gate,
+    }));
+    combine_union(reached)
 }
 
 /// The relation holding whoever the call `pairs` makes returns a pair to, at the labels it
@@ -3870,6 +4100,13 @@ fn set_subjects<DB: DatabaseLike>(
                     && (named.returns_the_caller() || named.grantee == HelperGrantee::Anyone))
         });
     if !inline {
+        call_setting_sources(
+            call,
+            (&grant.table, grantee_column),
+            ctx,
+            table_plan,
+            all_types,
+        );
         return helper_call_relation(call, ctx, table_plan, all_types)
             .map(|relation| GrantSubject {
                 granted: Granted::Grantee(GranteeSubject::Userset {
@@ -4201,6 +4438,7 @@ impl RequestShares<'_> {
                         .iter()
                         .map(|field| field.name.clone())
                         .collect(),
+                    row_labels: Vec::new(),
                     request_parameter: request_parameter.to_string(),
                     setting_key: source.setting_key().to_string(),
                     normalization: source.normalization(),
@@ -4289,6 +4527,7 @@ impl RequestShares<'_> {
             let gate_source = TupleSource::RequestShareGate {
                 join_table: table.clone(),
                 identity_cols: identity_cols.clone(),
+                shared: false,
                 share_type: share_type.clone(),
                 relation: gate.clone(),
                 condition,
@@ -4431,6 +4670,7 @@ fn gate_outside<DB: DatabaseLike>(
                 let Some(relation) = helper_call_relation(call, ctx, table_plan, all_types) else {
                     continue;
                 };
+                call_setting_sources(call, (join_table, column), ctx, table_plan, all_types);
                 let named_type = ctx.table_types.resolve(&call.level);
                 let plan = helper_level_plan(share_type, None, table_plan, all_types);
                 let rows = vec![(
@@ -4443,30 +4683,33 @@ fn gate_outside<DB: DatabaseLike>(
                     tupleset: cap_link(&named_type, rows, plan, ctx.db),
                     computed: relation.clone(),
                 };
-                (relation, reach)
+                (relation.to_string(), reach)
             }
             OutsideSet::Pairs(RowInHelperPairs {
                 columns,
                 literals,
                 pairs,
             }) => {
-                let Some(holder) = pairs_holder(pairs, ctx, table_plan, all_types) else {
-                    continue;
-                };
+                let holder = pairs_holder(pairs, ctx, table_plan, all_types);
+                let relation = holder
+                    .as_ref()
+                    .map_or_else(|| pairs_relation_name(pairs), ToString::to_string);
                 let rows = held_reach(join_table, identity_cols, columns, literals);
-                let reach = reached_pairs(
-                    (pairs, holder.clone()),
+                let Some(reach) = reached_pairs(
+                    (pairs, holder),
                     rows,
                     (None, share_type),
                     ctx,
                     table_plan,
                     all_types,
-                );
-                (holder, reach)
+                ) else {
+                    continue;
+                };
+                (relation, reach)
             }
         };
         name.push_str("_outside_");
-        name.push_str(relation.as_str());
+        name.push_str(&relation);
         subtract.push(reach);
     }
     let Some(subtract) = combine_union(subtract) else {

@@ -327,7 +327,7 @@ impl Translation {
                     let rows = match reader.node(source) {
                         None => Vec::new(),
                         Some(node) => {
-                            row_keys(node, &names).ok_or_else(|| RequestError::Malformed {
+                            row_keys(node, &names, &[]).ok_or_else(|| RequestError::Malformed {
                                 setting: source.setting_key().to_owned(),
                                 expected: "a JSON array of objects",
                             })?
@@ -349,6 +349,41 @@ impl Translation {
                     }
                 }
             }
+        }
+        // A helper reading some fields of a set of rows, or its rows holding a label in a
+        // field, compares them under a parameter of its own.
+        for note in self.notes() {
+            let TranslationNote::CallerSuppliesConditionParameter {
+                parameter,
+                setting_key: Some(key),
+                row_fields,
+                row_labels,
+                ..
+            } = note
+            else {
+                continue;
+            };
+            if row_fields.is_empty() || context.contains_key(parameter) {
+                continue;
+            }
+            let Some(source) = self.declared_sources().iter().find(|source| {
+                source.setting_key() == key
+                    && source.path().is_empty()
+                    && matches!(source.value(), SettingValue::RowSet { .. })
+            }) else {
+                continue;
+            };
+            let names: Vec<&str> = row_fields.iter().map(String::as_str).collect();
+            let rows = match reader.node(source) {
+                None => Vec::new(),
+                Some(node) => {
+                    row_keys(node, &names, row_labels).ok_or_else(|| RequestError::Malformed {
+                        setting: source.setting_key().to_owned(),
+                        expected: "a JSON array of objects",
+                    })?
+                }
+            };
+            context.insert(parameter.clone(), Value::Array(rows));
         }
         for normalization in self.request_normalizations(settings) {
             let value = normalized.get(&normalization.parameter).ok_or_else(|| {
@@ -748,16 +783,25 @@ fn set_elements(node: Read<'_>, packing: &SetPacking) -> Option<Vec<Value>> {
     }
 }
 
-/// Each row of a set of rows, its `fields` joined by [`encode_identity`], `None` where
-/// `jsonb_to_recordset` raises. A row missing a field or holding `null` in one never
-/// equals a row of columns, so it is left out.
-fn row_keys(node: Read<'_>, fields: &[&str]) -> Option<Vec<Value>> {
+/// Each row of a set of rows holding the text of each of `labels` in its field, its
+/// `fields` joined by [`encode_identity`], `None` where `jsonb_to_recordset` raises. A row
+/// missing a field or holding `null` in one never equals a row of columns, so it is left
+/// out.
+fn row_keys(node: Read<'_>, fields: &[&str], labels: &[(String, String)]) -> Option<Vec<Value>> {
     let rows = node.array()?;
     let mut keys = Vec::with_capacity(rows.len());
     for row in rows {
         let Value::Object(mut row) = row else {
             return None;
         };
+        let labelled = labels.iter().all(|(field, text)| {
+            row.get(field)
+                .filter(|value| !value.is_null())
+                .is_some_and(|value| json_text(value.clone()) == *text)
+        });
+        if !labelled {
+            continue;
+        }
         let parts: Option<Vec<String>> = fields
             .iter()
             .map(|field| {
@@ -829,13 +873,27 @@ mod tests {
             r#"[{"id": "b", "namespace_id": "a"}, {"id": "c"}, {"id": "x y", "namespace_id": "n"}]"#,
         );
         assert_eq!(
-            row_keys(node, &["namespace_id", "id"]),
+            row_keys(node, &["namespace_id", "id"], &[]),
             Some(Vec::from([
                 Value::String("a|b".into()),
                 Value::String(encode_identity(["n", "x y"])),
             ]))
         );
-        assert_eq!(row_keys(Read::Text("[1]"), &["id"]), None);
-        assert_eq!(row_keys(Read::Text("{}"), &["id"]), None);
+        assert_eq!(row_keys(Read::Text("[1]"), &["id"], &[]), None);
+        assert_eq!(row_keys(Read::Text("{}"), &["id"], &[]), None);
+    }
+
+    #[test]
+    fn a_labelled_set_of_rows_lists_only_rows_holding_each_label() {
+        let node = Read::Text(
+            r#"[{"id": "a", "role": "reader"}, {"id": "b", "role": "writer"}, {"id": "c"}, {"id": "d", "role": null}, {"id": 7, "role": "reader"}]"#,
+        );
+        assert_eq!(
+            row_keys(node, &["id"], &[("role".into(), "reader".into())]),
+            Some(Vec::from([
+                Value::String("a".into()),
+                Value::String("7".into()),
+            ]))
+        );
     }
 }

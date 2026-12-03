@@ -1,7 +1,9 @@
 #[cfg(not(feature = "std"))]
 use crate::no_std_prelude::*;
+use alloc::borrow::Cow;
 use alloc::collections::BTreeSet;
 use core::fmt;
+use core::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use sql_traits::errors::{LookupError, PolicyClauseError};
 use sql_traits::structs::{PolicyClause, PolicyExpression, PolicyTarget};
@@ -10,14 +12,17 @@ use sqlparser::ast::{CreatePolicyCommand, CreatePolicyType, Expr};
 use crate::classifier::function_registry::DeclaredSource;
 use crate::classifier::request_formula::RequestFormula;
 use crate::clock::ClockThreshold;
+use crate::generator::model_bounds::MAX_PARAMETER_NAME_CHARS;
 use crate::parser::implied_casts::without_implied_casts;
 use crate::parser::names::table_identity;
 use crate::parser::sql_parser::{DatabaseLike, IdentifierCase, PolicyLike};
+use crate::types::{
+    stable_hex_suffix, ConditionParameterName, FallbackStep, RequestPredicate, TypeName,
+};
 pub(crate) use crate::types::{
     AttributeLiteral, AttributeOperator, AttributePredicate, AttributeTest, ColumnName,
     ConfidenceLevel, PolicyCommand, RolePrivilege, TableId,
 };
-use crate::types::{FallbackStep, RequestPredicate, TypeName};
 
 /// Policy combination mode in `PostgreSQL` RLS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -761,6 +766,111 @@ pub enum HelperSetArm {
     Walk(HelperWalk),
     /// The keys of the level another call returns, at the labels the arm reads it at.
     Called(HelperCall),
+    /// The rows of the level whose key the request presents among a set it carries.
+    Setting(RequestSetting),
+}
+
+/// `SELECT <elements of a set the request carries>` or `SELECT <fields> FROM
+/// jsonb_to_recordset(<a set of rows the request carries>)`, an arm returning what the
+/// request presents.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestSetting {
+    /// The declared set or set of rows.
+    pub source: DeclaredSource,
+    /// For a set of rows, the declared field each value compared is read from, one per
+    /// key or column of a pair in order, by its position among the fields the deployment
+    /// declares. Empty for a set, whose one value is each element.
+    pub fields: Vec<usize>,
+    /// The fields of a set of rows read at a label, each by its declared position beside
+    /// the text the field has to hold for the row to count.
+    pub labels: Vec<(usize, String)>,
+}
+
+impl RequestSetting {
+    /// The setting read at the values in `positions` of the ones it compares, beside
+    /// `literals` its value at a position has to be, `None` for a set read at anything but
+    /// its one value, and for a literal whose text does not decide what equals it.
+    #[must_use]
+    pub fn at(&self, positions: &[usize], literals: &[(usize, AttributeLiteral)]) -> Option<Self> {
+        if self.fields.is_empty() {
+            return (positions == [0] && literals.is_empty()).then(|| self.clone());
+        }
+        let fields = positions
+            .iter()
+            .map(|position| self.fields.get(*position).copied())
+            .collect::<Option<Vec<_>>>()?;
+        let mut labels = self.labels.clone();
+        for (position, literal) in literals {
+            labels.push((*self.fields.get(*position)?, literal_text(literal)?));
+        }
+        Some(Self {
+            source: self.source.clone(),
+            fields,
+            labels,
+        })
+    }
+
+    /// The names of the fields the request joins each row of, in the order compared, none
+    /// for a set.
+    #[must_use]
+    pub fn row_fields(&self) -> Vec<String> {
+        let declared = self.source.row_fields();
+        self.fields
+            .iter()
+            .filter_map(|field| declared.get(*field))
+            .map(|field| field.name.clone())
+            .collect()
+    }
+
+    /// The fields read at a label, each by its name beside the text it has to hold.
+    #[must_use]
+    pub fn row_labels(&self) -> Vec<(String, String)> {
+        let declared = self.source.row_fields();
+        self.labels
+            .iter()
+            .filter_map(|(field, text)| Some((declared.get(*field)?.name.clone(), text.clone())))
+            .collect()
+    }
+
+    /// The parameter the caller supplies the compared values under, the source's own
+    /// where the arm reads every declared field in the declared order at no label, and
+    /// otherwise one named after the positions of the fields it reads and the hex
+    /// spelling of each label, cut to the longest parameter name a model takes and ended
+    /// by a hash of the setting and the whole reading, which no other reading shares.
+    #[must_use]
+    pub fn request_parameter(&self) -> Cow<'_, ConditionParameterName> {
+        let declared = self.source.row_fields().len();
+        if self.labels.is_empty()
+            && (self.fields.is_empty() || self.fields.iter().copied().eq(0..declared))
+        {
+            return Cow::Borrowed(self.source.condition_parameter());
+        }
+        let mut name = self.source.request_parameter().to_string();
+        for field in &self.fields {
+            let _ = write!(name, "_{field}");
+        }
+        for (field, text) in &self.labels {
+            let _ = write!(name, "_at{field}_");
+            for byte in text.bytes() {
+                let _ = write!(name, "{byte:02x}");
+            }
+        }
+        let suffix = stable_hex_suffix(&format!("{}\0{name}", self.source.setting_key()));
+        name.truncate(MAX_PARAMETER_NAME_CHARS - suffix.len() - 1);
+        let _ = write!(name, "_{suffix}");
+        Cow::Owned(ConditionParameterName::derived(&name))
+    }
+}
+
+/// The text a request spells a value equal to `literal` with, `None` for a literal only the
+/// database compares.
+pub(crate) fn literal_text(literal: &AttributeLiteral) -> Option<String> {
+    match literal {
+        AttributeLiteral::Text(text) | AttributeLiteral::AsText(text) => Some(text.clone()),
+        AttributeLiteral::Number(number) => Some(number.clone()),
+        AttributeLiteral::Boolean(flag) => Some(flag.to_string()),
+        AttributeLiteral::Temporal { .. } | AttributeLiteral::Money(_) | _ => None,
+    }
 }
 
 /// `SELECT <object columns> FROM <table> WHERE <grantee> [AND <rows>] [AND <time bounds>]
@@ -926,6 +1036,9 @@ pub struct HelperPairs {
     pub walks: Vec<HelperWalk>,
     /// The pairs the helper returns through other declared helpers, one call each.
     pub called: Vec<CalledPairs>,
+    /// The sets the request carries whose rows are pairs the helper returns, its own arms'
+    /// and those of each helper called for pairs, each read as the pair it returns.
+    pub settings: Vec<RequestSetting>,
 }
 
 /// `SELECT <columns> FROM <function>(<arguments>) <alias>` in a helper returning `TABLE
@@ -941,10 +1054,10 @@ pub struct CalledPairs {
 }
 
 impl HelperPairs {
-    /// Whether the call returns no pair, holding no arm and no helper called for pairs,
-    /// since a walk adds pairs next to the ones those return.
+    /// Whether the call returns no pair, holding no arm, no set the request carries and no
+    /// helper called for pairs, since a walk adds pairs next to the ones those return.
     pub(crate) fn returns_none(&self) -> bool {
-        self.arms.is_empty() && self.called.is_empty()
+        self.arms.is_empty() && self.called.is_empty() && self.settings.is_empty()
     }
 
     /// Each table whose rows return a pair, beside its columns holding the pair in the
@@ -2023,6 +2136,45 @@ mod tests {
         let db = parse_schema(sql).expect("schema should parse");
         let policy = db.policies().next().expect("expected one policy");
         ClassifiedPolicy::from_policy(policy, &db).expect("the policy is in its database")
+    }
+
+    fn row_set(name: &str, fields: &[&str]) -> DeclaredSource {
+        let value = crate::parser::sql_parser::SettingValue::RowSet {
+            fields: fields
+                .iter()
+                .map(|field| crate::parser::sql_parser::RowField {
+                    name: (*field).to_string(),
+                    data_type: sqlparser::ast::DataType::Text,
+                })
+                .collect(),
+        };
+        let setting = crate::parser::sql_parser::SessionSetting::value(name, value.clone())
+            .expect("a custom setting name and distinct fields");
+        DeclaredSource::whole(&setting, value)
+    }
+
+    #[test]
+    fn each_reading_of_a_set_of_rows_names_a_parameter_of_its_own_a_model_takes() {
+        let reading = |source: &DeclaredSource, fields: &[usize], labels: &[(usize, &str)]| {
+            RequestSetting {
+                source: source.clone(),
+                fields: fields.to_vec(),
+                labels: labels
+                    .iter()
+                    .map(|(field, text)| (*field, (*text).to_string()))
+                    .collect(),
+            }
+            .request_parameter()
+            .into_owned()
+        };
+        let ids = row_set("app.ids", &["a", "b", "c"]);
+        let ids_1 = row_set("app.ids_1", &["a", "b", "c"]);
+        assert_eq!(reading(&ids, &[0, 1, 2], &[]).as_str(), "app_ids");
+        assert_ne!(reading(&ids, &[1, 2], &[]), reading(&ids_1, &[2], &[]));
+        let roles = row_set("app.current_project_roles", &["id", "role"]);
+        let long = reading(&roles, &[0], &[(1, "contributor")]);
+        assert!(long.as_str().len() <= MAX_PARAMETER_NAME_CHARS, "{long}");
+        assert_ne!(long, reading(&roles, &[0], &[(1, "contributes")]));
     }
 
     /// Every refused part is named, however deep a recognised pattern holds it.

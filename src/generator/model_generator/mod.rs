@@ -1652,6 +1652,7 @@ pub(crate) fn build_plan_typing<DB: DatabaseLike>(
                 separator: None,
                 is_list: false,
                 row_fields: Vec::new(),
+                row_labels: Vec::new(),
                 normalization: None,
             }),
     );
@@ -2037,7 +2038,7 @@ fn note_request_contracts(plan: &TypePlan, notes: &mut Vec<TranslationNote>) {
         Option<String>,
         Option<String>,
         bool,
-        Vec<String>,
+        (Vec<String>, Vec<(String, String)>),
         Option<RequestNormalization>,
     );
     let mut contracts: BTreeSet<Contract> = BTreeSet::new();
@@ -2057,7 +2058,7 @@ fn note_request_contracts(plan: &TypePlan, notes: &mut Vec<TranslationNote>) {
                     Some(setting_key.clone()),
                     separator.clone(),
                     matches!(comparison, RequestComparison::CallerSetHolds),
-                    Vec::new(),
+                    (Vec::new(), Vec::new()),
                     *normalization,
                 ));
             }
@@ -2069,7 +2070,7 @@ fn note_request_contracts(plan: &TypePlan, notes: &mut Vec<TranslationNote>) {
                         Some(compared.setting_key.clone()),
                         compared.separator.clone(),
                         matches!(compared.comparison, RequestComparison::CallerSetHolds),
-                        compared.row_fields.clone(),
+                        (compared.row_fields.clone(), compared.row_labels.clone()),
                         compared.normalization,
                     )
                 }));
@@ -2080,7 +2081,7 @@ fn note_request_contracts(plan: &TypePlan, notes: &mut Vec<TranslationNote>) {
                     Some(atom.setting_key.clone()),
                     atom.separator.clone(),
                     matches!(atom.comparison, RequestComparison::CallerSetHolds),
-                    Vec::new(),
+                    (Vec::new(), Vec::new()),
                     atom.normalization,
                 ));
             }
@@ -2090,20 +2091,23 @@ fn note_request_contracts(plan: &TypePlan, notes: &mut Vec<TranslationNote>) {
                     Some(presence.setting_key.clone()),
                     None,
                     false,
-                    Vec::new(),
+                    (Vec::new(), Vec::new()),
                     None,
                 ));
             }
             _ => {}
         }
     }
-    for (parameter, setting_key, separator, is_list, row_fields, normalization) in contracts {
+    for (parameter, setting_key, separator, is_list, (row_fields, row_labels), normalization) in
+        contracts
+    {
         notes.push(TranslationNote::CallerSuppliesConditionParameter {
             parameter,
             setting_key,
             separator,
             is_list,
             row_fields,
+            row_labels,
             normalization,
         });
     }

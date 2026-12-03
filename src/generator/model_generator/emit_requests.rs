@@ -807,6 +807,7 @@ pub(crate) fn emit_membership_in_caller_set<DB: DatabaseLike>(
     let gate_source = TupleSource::RequestShareGate {
         join_table: join_table.clone(),
         identity_cols: identity_cols.clone(),
+        shared: false,
         share_type: share_type.clone(),
         relation: gate_relation.clone(),
         condition,
@@ -814,6 +815,7 @@ pub(crate) fn emit_membership_in_caller_set<DB: DatabaseLike>(
             row_parameter: row_parameter.to_string(),
             member_cols: vec![member_column.clone()],
             row_fields: Vec::new(),
+            row_labels: Vec::new(),
             request_parameter: request_parameter.to_string(),
             setting_key: source.setting_key().to_string(),
             normalization: source.normalization(),

@@ -28,8 +28,8 @@ use crate::classifier::recognizers::subquery::{
 use crate::classifier::recognizers::{projected_select, set_query, unparenthesize};
 use crate::clock::{ClockOffset, ClockReading, ClockThreshold};
 use crate::generator::db_lookup::{
-    checks_every_row_setting, column_kind, resolve_row_identity, row_uniquely_keys,
-    single_identity_column,
+    checks_every_row_setting, column_kind, declared_column, resolve_row_identity,
+    row_uniquely_keys, single_identity_column,
 };
 use crate::generator::model_bounds::MAX_CONDITIONS;
 use crate::parser::expr::{peel_noting_casts, CastChain};
@@ -42,8 +42,9 @@ use crate::parser::sql_parser::{
     ArmCondition, BodyItem, CalledArm, CallerGate, CapOperand, CheckConstraintLike, ColumnLike,
     ComparisonOperands, DataTypeLike, DatabaseLike, Deployment, EnumerationKind, ForeignKeyLike,
     FunctionLike, GrantArm, GrantedTo, HelperArm, HelperSet, JoinedRow, ParentArm, Restriction,
-    Returned, RowCap, SessionSetting, SetSource, SettingComparison, SettingContent,
-    SettingPresence, SettingValue, TableLike, TimeBound, TimeComparison, UnsetSetting, WalkArm,
+    Returned, RowCap, SessionSetting, SetSource, SettingArm, SettingComparison, SettingContent,
+    SettingPresence, SettingRows, SettingValue, TableLike, TimeBound, TimeComparison, UnsetSetting,
+    WalkArm,
 };
 use crate::types::{ColumnKind, ColumnName, RequestNormalization, TypeName};
 use sql_traits::errors::{HelperSetError, LookupError};
@@ -581,6 +582,52 @@ pub(crate) enum HelperRefusal {
         /// The blocking table.
         other: String,
     },
+    /// An arm returns the rows of a set a request may leave unset, reading it so that
+    /// `PostgreSQL` raises for a request leaving it unset where the model finds no row.
+    #[error(
+        "declared helper '{function}' returns the rows of '{setting}', which a request may \
+         leave unset, {reason}"
+    )]
+    UnsetSettingRows {
+        /// The helper.
+        function: String,
+        /// The setting the arm returns the rows of.
+        setting: String,
+        /// How the read fails for a request leaving it unset.
+        reason: PresenceRefusal,
+    },
+    /// A column compared with the rows of a set the request carries is of another type
+    /// than they are, or of one whose text spelling does not decide equality, which the
+    /// request presents them by.
+    #[error(
+        "declared helper '{function}' compares column '{column}' of '{table}' with the rows \
+         of '{setting}', and the two are not of one type whose text spelling decides \
+         equality, which the request presents them by"
+    )]
+    SettingUnlikeType {
+        /// The helper.
+        function: String,
+        /// The table of the compared column.
+        table: String,
+        /// The compared column.
+        column: String,
+        /// The setting the helper returns the rows of.
+        setting: String,
+    },
+    /// The parameter a request would present some fields of a set of rows under is one a
+    /// declared setting already takes.
+    #[error(
+        "declared helper '{function}' reads some fields of '{setting}', which a request \
+         would present under '{parameter}', a parameter another declared setting takes"
+    )]
+    SettingParameterTaken {
+        /// The helper.
+        function: String,
+        /// The setting read.
+        setting: String,
+        /// The parameter both would take.
+        parameter: String,
+    },
 }
 
 /// Why whether the request carries a setting does not decide a condition on the setting
@@ -856,7 +903,7 @@ fn row_in_helper_pairs<DB: DatabaseLike>(
     db: &DB,
     registry: &FunctionRegistry,
 ) -> Result<RowInHelperPairs, HelperRefusal> {
-    let (pairs, rows) = helper_pairs(
+    let paired = helper_pairs(
         &Capped::Policy,
         &ReadSet::called(function, values, set),
         None,
@@ -864,27 +911,30 @@ fn row_in_helper_pairs<DB: DatabaseLike>(
         registry,
     )?;
     let declared = function.returned_columns(db).map(|(_, declared)| declared);
-    row_in_pairs(
-        operands.iter().zip(declared),
-        (pairs, &rows),
-        (table, guarded),
-        db,
-    )
+    row_in_pairs(operands.iter().zip(declared), paired, (table, guarded), db)
 }
 
 /// `operands` of `table`, each beside the type the helper declares the column of `pairs`
 /// it pairs with at its position in, compared with `pairs`, which `rows` return, each a
-/// column of `table` or a literal, plain or cast to that type.
+/// column of `table` or a literal, plain or cast to that type, and spelled as a request
+/// presents it where a set the request carries returns pairs.
 fn row_in_pairs<'o, DB: DatabaseLike + 'o>(
     operands: impl Iterator<Item = (&'o Expr, &'o DB::DataType)>,
-    (pairs, rows): (HelperPairs, &[PairArm<'_, '_, DB>]),
+    paired: PairedArms<'_, '_, DB>,
     (table, guarded): (&str, &DB::Table),
     db: &DB,
 ) -> Result<RowInHelperPairs, HelperRefusal> {
+    let PairedArms {
+        pairs,
+        rows,
+        setting_types,
+    } = paired;
     let arms = CapArms {
         capped: &Capped::Policy,
         cap: &pairs.function,
-        pairs: rows,
+        pairs: &rows,
+        settings: &pairs.settings,
+        setting_types: &setting_types,
     };
     let mut columns = Vec::new();
     let mut literals = Vec::new();
@@ -909,6 +959,7 @@ fn row_in_pairs<'o, DB: DatabaseLike + 'o>(
             return Err(arms.operand(operand.to_string()));
         } else {
             let value = paired_literal(operand, &declared.normalized_name(db))
+                .filter(|value| pairs.settings.is_empty() || literal_text(value).is_some())
                 .ok_or_else(|| arms.operand(operand.to_string()))?;
             literals.push((position, value));
         }
@@ -1086,14 +1137,14 @@ fn row_in_labelled_rows<DB: DatabaseLike>(
                 })
             }
             LabelledKeys::Pairs(declared) => {
-                let (pairs, rows) = helper_pairs(
+                let paired = helper_pairs(
                     &Capped::Policy,
                     &ReadSet::called(function, values, set),
                     Some(&labels),
                     db,
                     registry,
                 )?;
-                if pairs.returns_none() {
+                if paired.pairs.returns_none() {
                     continue;
                 }
                 let operands = declared
@@ -1101,7 +1152,7 @@ fn row_in_labelled_rows<DB: DatabaseLike>(
                     .filter_map(|(position, declared)| Some((operands.get(*position)?, *declared)));
                 PatternClass::P30RowInHelperPairs(row_in_pairs(
                     operands,
-                    (pairs, &rows),
+                    paired,
                     (table, guarded),
                     db,
                 )?)
@@ -1975,7 +2026,7 @@ fn label_columns<DB: DatabaseLike>(set: &HelperSet<'_, DB>, width: usize, db: &D
                     };
                 }
             }
-            HelperArm::Parent(_) | HelperArm::Walk(_) => {}
+            HelperArm::Parent(_) | HelperArm::Walk(_) | HelperArm::Setting(_) => {}
         }
     }
     labelled
@@ -2187,6 +2238,15 @@ fn helper_call_at<DB: DatabaseLike>(
                 }
                 continue;
             }
+            // The request names the level's rows by their key, whatever rows exist.
+            HelperArm::Setting(setting) => {
+                if let Some(setting) =
+                    setting_at_call(&name, setting, selection, level, db, registry)?
+                {
+                    arms.push(HelperSetArm::Setting(setting));
+                }
+                continue;
+            }
         };
         on_level(returned)?;
         arms.push(arm);
@@ -2218,6 +2278,50 @@ fn helper_call_at<DB: DatabaseLike>(
         arms,
         selection: reselected,
     })
+}
+
+/// The setting `arm` of `function` returns at `selection`, its key compared with the key
+/// of `level`'s rows, `None` where a label it is read at is no text a request decides
+/// equality by, which no row the request presents holds.
+fn setting_at_call<DB: DatabaseLike>(
+    function: &str,
+    arm: &SettingArm<'_>,
+    selection: &Selection,
+    level: &TableId,
+    db: &DB,
+    registry: &FunctionRegistry,
+) -> Result<Option<RequestSetting>, HelperRefusal> {
+    let columns = setting_columns(function, arm, registry)?;
+    let key = single_identity_column(level, db);
+    match (key, columns.types.get(selection.key)) {
+        (Some(key), Some(declared)) => {
+            setting_alike(
+                function,
+                &columns.source,
+                (level, key.as_str()),
+                declared,
+                db,
+            )?;
+        }
+        _ => {
+            return Err(HelperRefusal::SettingUnlikeType {
+                function: function.to_string(),
+                table: level.to_string(),
+                column: String::new(),
+                setting: columns.source.setting_key().to_string(),
+            })
+        }
+    }
+    let labels: Vec<(usize, &Value)> = selection
+        .labels
+        .iter()
+        .map(|(position, label)| (*position, label))
+        .collect();
+    let Some(setting) = columns.read(&[selection.key], &labels) else {
+        return Ok(None);
+    };
+    parameter_unclaimed(function, &setting, registry)?;
+    Ok(Some(setting))
 }
 
 /// The table whose rows an arm returning `column` of `table` returns, `table` itself
@@ -2909,6 +3013,163 @@ fn compared_scalar<DB: DatabaseLike>(
             setting: setting.to_string(),
             normalization: normalization.function_name(),
         })
+}
+
+/// What an arm returning the rows of a set the request carries returns, each column the
+/// helper returns beside the type the deployment declares it in.
+struct SettingColumns<'db> {
+    /// The declared set or set of rows.
+    source: DeclaredSource,
+    /// For a set of rows, the declared position of the field each column holds, empty for
+    /// a set.
+    fields: Vec<usize>,
+    /// The type each column holds.
+    types: Vec<&'db DataType>,
+}
+
+impl SettingColumns<'_> {
+    /// The setting read at its columns at `keys`, in order, each column at `labels`
+    /// holding its label, `None` where a label is no text a request decides equality
+    /// by.
+    fn read(&self, keys: &[usize], labels: &[(usize, &Value)]) -> Option<RequestSetting> {
+        let literals = labels
+            .iter()
+            .map(|(position, label)| Some((*position, literal(label)?)))
+            .collect::<Option<Vec<_>>>()?;
+        let whole = RequestSetting {
+            source: self.source.clone(),
+            fields: self.fields.clone(),
+            labels: Vec::new(),
+        };
+        whole.at(keys, &literals)
+    }
+}
+
+/// What `arm` of `function` returns, the set or set of rows the deployment declares it
+/// reads.
+///
+/// A request leaving the setting unset reads it as `NULL` or as `''`. A read with
+/// `missing_ok` turns either into no row where `''` splits into no element or `NULLIF`
+/// reads it as `NULL`, while `''` read as JSON raises, as a read without `missing_ok`
+/// raises on a setting never set, so both are refused where a request may leave it unset.
+fn setting_columns<'db>(
+    function: &str,
+    arm: &SettingArm<'db>,
+    registry: &FunctionRegistry,
+) -> Result<SettingColumns<'db>, HelperRefusal> {
+    let setting = arm.setting().name();
+    let source = registry
+        .declared_source(setting, &[])
+        .filter(|source| source.is_list())
+        .ok_or_else(|| HelperRefusal::NoDeployment {
+            function: function.to_string(),
+        })?;
+    let unset = if !source.may_be_unset() {
+        None
+    } else if arm.raises_when_unset() {
+        Some(PresenceRefusal::RaisesWhenUnset)
+    } else if !arm.excludes_unset() && source.separator().is_none() {
+        Some(PresenceRefusal::ReadBare)
+    } else {
+        None
+    };
+    if let Some(reason) = unset {
+        return Err(HelperRefusal::UnsetSettingRows {
+            function: function.to_string(),
+            setting: setting.to_string(),
+            reason,
+        });
+    }
+    let (fields, types) = match arm.returned() {
+        SettingRows::Set { element, .. } => (Vec::new(), vec![*element]),
+        SettingRows::RowSet { fields } => {
+            let declared = source.row_fields();
+            let positions = fields
+                .iter()
+                .map(|field| declared.iter().position(|held| held.name == field.name))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| HelperRefusal::NoDeployment {
+                    function: function.to_string(),
+                })?;
+            (
+                positions,
+                fields.iter().map(|field| &field.data_type).collect(),
+            )
+        }
+    };
+    Ok(SettingColumns {
+        source: source.clone(),
+        fields,
+        types,
+    })
+}
+
+/// Refuses `column` of `table` compared with the values of `setting` a helper returns as
+/// `declared`, unless both are of one type whose text spelling decides equality, since the
+/// request presents each value by that spelling.
+fn setting_alike<DB: DatabaseLike>(
+    function: &str,
+    setting: &DeclaredSource,
+    (table, column): (&TableId, &str),
+    declared: &DataType,
+    db: &DB,
+) -> Result<(), HelperRefusal> {
+    let alike = declared_column(table, column, db).is_some_and(|held| {
+        spelling_decides_equality(table, column, db)
+            && held.data_type(db).normalized_name(db)
+                == sql_traits::utils::normalize_postgres_type(&normalize_sqlparser_type(declared))
+    });
+    if alike {
+        return Ok(());
+    }
+    Err(HelperRefusal::SettingUnlikeType {
+        function: function.to_string(),
+        table: table.to_string(),
+        column: column.to_string(),
+        setting: setting.setting_key().to_string(),
+    })
+}
+
+/// Whether two values of `column` of `table` are equal exactly where they are spelled
+/// alike.
+fn spelling_decides_equality<DB: DatabaseLike>(table: &TableId, column: &str, db: &DB) -> bool {
+    matches!(
+        column_kind(table, column, db),
+        ColumnKind::Text
+            | ColumnKind::Bpchar
+            | ColumnKind::Uuid
+            | ColumnKind::Bool
+            | ColumnKind::Integer
+            | ColumnKind::Date
+    )
+}
+
+/// Refuses `setting` where the parameter a request presents it under is one another
+/// declared setting takes.
+fn parameter_unclaimed(
+    function: &str,
+    setting: &RequestSetting,
+    registry: &FunctionRegistry,
+) -> Result<(), HelperRefusal> {
+    let parameter = setting.request_parameter();
+    if parameter.as_ref() == setting.source.condition_parameter() {
+        return Ok(());
+    }
+    let sources = registry.sources();
+    let taken = sources.iter().any(|source| {
+        source.condition_parameter() == parameter.as_ref()
+            || sources
+                .normalized(source, RequestNormalization::Lower)
+                .is_some_and(|lowered| lowered.condition_parameter() == parameter.as_ref())
+    });
+    if !taken {
+        return Ok(());
+    }
+    Err(HelperRefusal::SettingParameterTaken {
+        function: function.to_string(),
+        setting: setting.source.setting_key().to_string(),
+        parameter: parameter.to_string(),
+    })
 }
 
 /// The bound as the comparison the request clock completes, `now()` read unshifted.
@@ -3682,7 +3943,11 @@ fn paired_cap<'db, DB: DatabaseLike, L>(
         }
     }
     let capped = Capped::Helper(function.to_string());
-    let (pairs, rows) = helper_pairs(&capped, &call.read, None, db, registry)?;
+    let PairedArms {
+        pairs,
+        rows,
+        setting_types,
+    } = helper_pairs(&capped, &call.read, None, db, registry)?;
     if call.keeps == CapKeeps::Outside {
         if let Some(source) = nullable_pairs(&pairs, db) {
             return Err(nullable(source));
@@ -3696,6 +3961,8 @@ fn paired_cap<'db, DB: DatabaseLike, L>(
             capped: &capped,
             cap: &pairs.function,
             pairs: &rows,
+            settings: &pairs.settings,
+            setting_types: &setting_types,
         },
     };
     let link = link(&paired)?;
@@ -3719,8 +3986,10 @@ fn paired_cap<'db, DB: DatabaseLike, L>(
 
 /// The pairs `read` holds, each read from the arm of its set returning it, through each
 /// of the arm's rows where the arm joins them, from the edge row a walk adds it through,
-/// or from the pairs of a declared helper an arm calls, beside the grant arms, the called
-/// helpers' among them, for the checks pairing operands with their columns.
+/// from the pairs of a declared helper an arm calls, or from a set the request carries,
+/// beside the grant arms, the called helpers' among them, and the type each column of
+/// each set the request carries is declared in, for the checks pairing operands with
+/// their columns.
 ///
 /// `labels` reads a helper returning labels at the label each column it lists holds, and
 /// at any label in every other column of labels, the pairs then being the columns holding
@@ -3731,7 +4000,7 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
     labels: Option<&[(usize, Value)]>,
     db: &DB,
     registry: &FunctionRegistry,
-) -> Result<(HelperPairs, Vec<PairArm<'set, 'db, DB>>), HelperRefusal> {
+) -> Result<PairedArms<'set, 'db, DB>, HelperRefusal> {
     let name = registry.resolved_target_name(&read.function.target_name());
     let keys = labels.map(|labels| pair_columns(read, labels, db));
     let selected = labels.unwrap_or_default();
@@ -3739,6 +4008,8 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
     let mut rows = Vec::with_capacity(read.set.arms().len());
     let mut walked = Vec::new();
     let mut calls = Vec::new();
+    let mut settings = Vec::new();
+    let mut setting_types = Vec::new();
     for arm in read.set.arms() {
         let grant = match arm {
             HelperArm::Grant(grant) => grant,
@@ -3748,6 +4019,31 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
             }
             HelperArm::Called(call) => {
                 calls.push(call);
+                continue;
+            }
+            HelperArm::Setting(setting) => {
+                let columns = setting_columns(&name, setting, registry)?;
+                let mut positions = Vec::with_capacity(columns.types.len());
+                let mut read_labels = Vec::new();
+                for (position, _) in columns.types.iter().enumerate() {
+                    match selected.iter().find(|(at, _)| *at == position) {
+                        Some((_, label)) => read_labels.push((position, label)),
+                        None if keys.as_ref().is_none_or(|keys| keys.contains(&position)) => {
+                            positions.push(position);
+                        }
+                        None => {}
+                    }
+                }
+                if let Some(setting) = columns.read(&positions, &read_labels) {
+                    parameter_unclaimed(&name, &setting, registry)?;
+                    settings.push(setting);
+                    setting_types.push(
+                        positions
+                            .iter()
+                            .filter_map(|position| columns.types.get(*position).copied())
+                            .collect(),
+                    );
+                }
                 continue;
             }
             HelperArm::Parent(_) => {
@@ -3813,14 +4109,40 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| cap_by_labels(capped, &name))?,
         };
-        let (pairs, called_rows) = helper_pairs(
+        let called_pairs_read = helper_pairs(
             capped,
             &called,
             labels.map(|_| called_labels.as_slice()),
             db,
             registry,
         )?;
-        if pairs.returns_none() {
+        let PairedArms {
+            pairs: mut called_read,
+            rows: called_rows,
+            setting_types: called_types,
+        } = called_pairs_read;
+        // A set the request carries names the pairs it holds wherever it is read, so the
+        // called helper's are read here, at the columns this helper reads them in. A walk
+        // of the called helper still starts from them, so they stay on it too.
+        let called_settings = if called_read.walks.is_empty() {
+            core::mem::take(&mut called_read.settings)
+        } else {
+            called_read.settings.clone()
+        };
+        for (setting, types) in called_settings.into_iter().zip(called_types) {
+            let Some(setting) = setting.at(&returned, &[]) else {
+                continue;
+            };
+            parameter_unclaimed(&name, &setting, registry)?;
+            settings.push(setting);
+            setting_types.push(
+                returned
+                    .iter()
+                    .filter_map(|position| types.get(*position).copied())
+                    .collect(),
+            );
+        }
+        if called_read.returns_none() {
             continue;
         }
         rows.extend(called_rows.into_iter().filter_map(|row| {
@@ -3830,12 +4152,17 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
                 columns: Some(columns),
             })
         }));
-        called_pairs.push(CalledPairs { pairs, returned });
+        called_pairs.push(CalledPairs {
+            pairs: called_read,
+            returned,
+        });
     }
     let paired = CapArms {
         capped,
         cap: &name,
         pairs: &rows,
+        settings: &settings,
+        setting_types: &setting_types,
     };
     let mut walks = Vec::with_capacity(walked.len());
     for walk in walked {
@@ -3846,8 +4173,8 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
         }
         walks.push(helper_walk(&name, walk, db, registry)?);
     }
-    Ok((
-        HelperPairs {
+    Ok(PairedArms {
+        pairs: HelperPairs {
             function: name,
             arguments: read.arguments.iter().map(ToString::to_string).collect(),
             item: read.item_name(),
@@ -3858,9 +4185,22 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
             arms,
             walks,
             called: called_pairs,
+            settings,
         },
         rows,
-    ))
+        setting_types,
+    })
+}
+
+/// The pairs a helper returns beside the arms returning them and the type each column of
+/// each set the request carries among them is declared in.
+struct PairedArms<'set, 'db, DB: DatabaseLike> {
+    /// The pairs.
+    pairs: HelperPairs,
+    /// The grant arms returning them, the called helpers' among them.
+    rows: Vec<PairArm<'set, 'db, DB>>,
+    /// For each of `pairs`' sets the request carries, the type of each of its columns.
+    setting_types: Vec<Vec<&'db DataType>>,
 }
 
 /// The positions of the columns `read` holds that no arm of its set returns labels in
@@ -4128,6 +4468,10 @@ struct CapArms<'a, 'db, DB: DatabaseLike> {
     cap: &'a str,
     /// The cap's arms.
     pairs: &'a [PairArm<'a, 'db, DB>],
+    /// The sets the request carries among the cap's pairs.
+    settings: &'a [RequestSetting],
+    /// For each of `settings`, the type of each column of its pairs.
+    setting_types: &'a [Vec<&'db DataType>],
 }
 
 /// A cap's operands beside the arms returning its pairs, for the refusals naming them.
@@ -4290,6 +4634,8 @@ impl<DB: DatabaseLike> CapArms<'_, '_, DB> {
     ) -> Result<(), HelperRefusal> {
         let declared = column.data_type(db);
         let table = table_identity(table);
+        let name = column.stored_column_name();
+        let decides = spelling_decides_equality(&table, &name, db);
         for pairs in self.pairs {
             let Some(Returned::Read(paired)) = pairs
                 .column(position)
@@ -4298,23 +4644,19 @@ impl<DB: DatabaseLike> CapArms<'_, '_, DB> {
                 continue;
             };
             let spelled = paired.data_type(db);
-            let decides = matches!(
-                column_kind(&table, &column.stored_column_name(), db),
-                ColumnKind::Text
-                    | ColumnKind::Bpchar
-                    | ColumnKind::Uuid
-                    | ColumnKind::Bool
-                    | ColumnKind::Integer
-                    | ColumnKind::Date
-            );
             if !decides || declared.normalized_name(db) != spelled.normalized_name(db) {
                 return Err(HelperRefusal::CapUnlikeTypes {
                     capped: self.capped.clone(),
                     table: table.to_string(),
-                    column: column.stored_column_name().into_owned(),
+                    column: name.to_string(),
                     cap: self.cap.to_string(),
                     paired: paired.stored_column_name().into_owned(),
                 });
+            }
+        }
+        for (setting, types) in self.settings.iter().zip(self.setting_types) {
+            if let Some(spelled) = types.get(position) {
+                setting_alike(self.cap, &setting.source, (&table, &name), spelled, db)?;
             }
         }
         Ok(())

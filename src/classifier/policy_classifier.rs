@@ -698,6 +698,11 @@ fn helper_call_refusal<DB: DatabaseLike>(call: &HelperCall, db: &DB) -> Option<S
                 .or_else(|| helper_call_refusal(&parent.call, db)),
             HelperSetArm::Walk(walk) => helper_walk_refusal(walk, db),
             HelperSetArm::Called(called) => helper_call_refusal(called, db),
+            // The request presents the level's key, compared as its text.
+            HelperSetArm::Setting(_) => {
+                crate::generator::db_lookup::single_identity_column(&call.level, db)
+                    .and_then(|key| key_collation_refusal(&call.level, &key, db))
+            }
         })
         .or_else(|| {
             call.selection

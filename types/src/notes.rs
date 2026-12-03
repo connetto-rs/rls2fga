@@ -10,7 +10,7 @@ use crate::prelude::*;
 use crate::ConfidenceLevel;
 use crate::{ColumnName, RelationName, RequestNormalization, TableId, TypeName};
 use alloc::borrow::Cow;
-use core::fmt;
+use core::fmt::{self, Write as _};
 use serde::{Deserialize, Serialize};
 
 /// String serialization for one table identity.
@@ -508,6 +508,11 @@ pub enum TranslationNote {
         /// their values by [`identity::encode_identity`](crate::identity::encode_identity), empty
         /// for any other parameter.
         row_fields: Vec<String>,
+        /// The fields of the set of rows each row has to hold a text in to count, each
+        /// beside that text, the caller leaving out every other row. Empty for any other
+        /// parameter.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        row_labels: Vec<(String, String)>,
         /// The function the policy applies to the setting's value, whose result the
         /// parameter carries in place of the value.
         normalization: Option<RequestNormalization>,
@@ -757,6 +762,7 @@ impl fmt::Display for TranslationNote {
                 separator,
                 is_list,
                 row_fields,
+                row_labels,
                 normalization,
             } => {
                 let refuse = "Omitting it makes the service refuse the check outright, \
@@ -777,14 +783,24 @@ impl fmt::Display for TranslationNote {
                             .map(|field| format!("'{field}'"))
                             .collect::<Vec<_>>()
                             .join(", ");
+                        let labelled =
+                            row_labels
+                                .iter()
+                                .fold(String::new(), |mut labelled, (field, text)| {
+                                    let _ = write!(
+                                        labelled,
+                                        " and whose field '{field}' holds '{text}'"
+                                    );
+                                    labelled
+                                });
                         write!(
                             f,
                             "Every check context must carry the list parameter \
                              '{parameter}'. {refuse}, so send one element for each object \
                              of the JSON array {key} holds whose fields {fields} all hold a \
-                             value, their text as PostgreSQL renders each in its declared \
-                             type joined in that order by encode_identity, and an empty list \
-                             where {key} is unset"
+                             value{labelled}, their text as PostgreSQL renders each in its \
+                             declared type joined in that order by encode_identity, and an \
+                             empty list where {key} is unset"
                         )
                     }
                     (Some(key), None, true) => write!(

@@ -63,6 +63,8 @@ mod generator_tests;
 mod generic_catalog_tests;
 mod helper_body_item_parity_tests;
 mod helper_body_item_tests;
+mod helper_setting_parity_tests;
+mod helper_setting_tests;
 mod helper_walk_edge_parity_tests;
 mod helper_walk_edge_tests;
 mod indirect_membership_tests;

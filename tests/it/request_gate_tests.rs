@@ -511,6 +511,7 @@ CREATE POLICY email_inline ON objects FOR SELECT
             separator: None,
             is_list: false,
             row_fields: Vec::new(),
+            row_labels: Vec::new(),
             normalization: Some(RequestNormalization::Lower),
         }
     );

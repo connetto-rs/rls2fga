@@ -10,7 +10,7 @@ use crate::classifier::patterns::{
     composite_confidence, exclusion_confidence, flagged_rows, BoolOp, ClassifiedExpr, Composite,
     ConfidenceLevel, ConstantBool, DeclaredHelper, DirectOwnership, ExcludedSet, ExistsMembership,
     ExpandedFunction, HelperCall, HelperPairs, HelperSetArm, MembershipExclusion, OutsideSet,
-    PatternClass, PolicyCommand, RowInHelperPairs,
+    PatternClass, PolicyCommand, RequestSetting, RowInHelperPairs,
 };
 use crate::classifier::recognizers::{
     diagnose_p4_membership_ambiguity, is_current_user_expr, recognize_excluded_helper,
@@ -71,6 +71,12 @@ pub(crate) enum NullableExclusion {
          holding NULL there from a request carrying no caller, while no tuple names it"
     )]
     DistinctCaller { table: String, column: ColumnName },
+    #[error(
+        "the blocklist returns the set '{setting}' a request carries, which has to be one \
+         joined by a delimiter, since an element of a JSON value may be NULL, which hides \
+         every row the blocklist does not hold, while no tuple names it"
+    )]
+    Setting { setting: String },
 }
 
 /// A clause flattened through `AND`, sorted into what grants and what is removed.
@@ -941,10 +947,26 @@ pub(crate) fn nullable_pairs<DB: DatabaseLike>(
     pairs: &HelperPairs,
     db: &DB,
 ) -> Option<NullableExclusion> {
+    if let Some(refusal) = pairs.settings.iter().find_map(nullable_setting) {
+        return Some(refusal);
+    }
     pairs
         .returning_rows()
         .into_iter()
         .find_map(|(returned_from, returned)| unproven_projection(returned_from, returned, db))
+}
+
+/// The refusal of a set the request carries returned to an exclusion where an element of
+/// it may be `NULL`, as an element of a JSON array or a field of a row may, while
+/// splitting a text on a delimiter yields none.
+fn nullable_setting(setting: &RequestSetting) -> Option<NullableExclusion> {
+    setting
+        .source
+        .separator()
+        .is_none()
+        .then(|| NullableExclusion::Setting {
+            setting: setting.source.setting_key().to_string(),
+        })
 }
 
 /// The first column an arm of `call`, or of a call it reads, returns without a proof it
@@ -975,6 +997,10 @@ pub(crate) fn nullable_projection<DB: DatabaseLike>(
             }
             HelperSetArm::Walk(walk) => (&walk.edges.table, walk.returned_columns()),
             HelperSetArm::Called(called) => match nullable_projection(called, db) {
+                Some(refusal) => return Some(refusal),
+                None => continue,
+            },
+            HelperSetArm::Setting(setting) => match nullable_setting(setting) {
                 Some(refusal) => return Some(refusal),
                 None => continue,
             },
