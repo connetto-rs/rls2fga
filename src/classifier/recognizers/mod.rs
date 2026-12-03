@@ -63,7 +63,7 @@ pub(crate) use containment::contained_keys_as_memberships;
 pub(crate) use flag::{recognize_flagged_row, recognize_parent_flag, FlagRefusal, ParentFlag};
 pub use helper::HelperSets;
 pub(crate) use helper::{
-    recognize_declared_helper, recognize_excluded_helper, recognize_excluded_pairs,
+    called_helper, recognize_declared_helper, recognize_excluded_helper, recognize_excluded_pairs,
     recognize_row_in_helper_pairs, HelperRefusal,
 };
 use invariant::yields_no_row_when_empty;
@@ -83,11 +83,11 @@ pub(crate) use subquery::{
     diagnose_p5_parent_inheritance_ambiguity,
 };
 pub(crate) use subquery::{projected_call_select, projected_select};
+pub(crate) use subquery::{query_binds_its_own_names, single_row_lookup, united_selects};
 pub use subquery::{
     recognize_p31_referring_rows, recognize_p4, recognize_p4_in_subquery, recognize_p5,
 };
 pub(crate) use subquery::{resolve_membership_pairing, MembershipPairing};
-pub(crate) use subquery::{single_row_lookup, united_selects};
 pub(crate) use unequal_caller::{recognize_unequal_caller, UnequalCallerRefusal};
 pub(crate) use unset::{empty_readings, fallback_empty_readings};
 

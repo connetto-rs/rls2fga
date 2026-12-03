@@ -863,7 +863,7 @@ impl SubqueryRefusal {
 /// Every binding is refused, referenced or not: a policy subquery that defines a `WITH` it
 /// never reads is dead SQL, and deciding which bindings shadow a `FROM` name is the kind
 /// of resolution whose failure direction is a grant.
-pub(super) fn query_binds_its_own_names(query: &Query) -> bool {
+pub(crate) fn query_binds_its_own_names(query: &Query) -> bool {
     query.with.is_some()
 }
 

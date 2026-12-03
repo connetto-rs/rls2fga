@@ -18,7 +18,10 @@ use sqlparser::ast::{
 };
 
 use crate::classifier::function_registry::FunctionRegistry;
-use crate::classifier::recognizers::{sole_projection, united_selects, unparenthesize, HelperSets};
+use crate::classifier::recognizers::{
+    called_helper, query_binds_its_own_names, sole_projection, united_selects, unparenthesize,
+    HelperSets,
+};
 use crate::parser::function_analyzer::{
     body_reads_effective_user, body_returned_value, body_single_projection, returned_value_type,
 };
@@ -167,11 +170,12 @@ pub(crate) enum CallPosition {
 ///
 /// At [`CallPosition::Clause`] the body is a single expression. At
 /// [`CallPosition::Compared`] it is a query selecting rows of a table, which expands to
-/// that query as a scalar subquery.
+/// that query as a scalar subquery, or a query returning every row one call returns, which
+/// expands to what that call expands to.
 ///
 /// `None` means the expression is not such a call, and the caller's ordinary
 /// blame path stands. At [`CallPosition::Compared`] that includes every call whose body
-/// selects no table.
+/// selects no table, directly or through the call it forwards to.
 pub(crate) fn expand_function_call<DB: DatabaseLike>(
     expr: &Expr,
     db: &DB,
@@ -181,8 +185,17 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
     position: CallPosition,
 ) -> Option<Expansion> {
     let func = called_function(expr)?;
-    // A window, filter or parameterized call is not the plain boolean call this
-    // expands, and an argument list with modifiers is not plain either.
+    let call = Call {
+        name: &func.name,
+        arguments: plain_arguments(func)?,
+        definer: None,
+    };
+    expand_call(&call, db, registry, table, state, position)
+}
+
+/// The arguments of `func`, `None` where a window, filter, parameter list or argument
+/// modifier makes it more than the plain call this expands.
+fn plain_arguments(func: &Function) -> Option<&[FunctionArg]> {
     if func.over.is_some()
         || func.filter.is_some()
         || func.null_treatment.is_some()
@@ -197,15 +210,39 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
     if arg_list.duplicate_treatment.is_some() || !arg_list.clauses.is_empty() {
         return None;
     }
-    let mut call_args = Vec::with_capacity(arg_list.args.len());
-    for arg in &arg_list.args {
+    Some(&arg_list.args)
+}
+
+/// A plain call to expand.
+struct Call<'call, DB: DatabaseLike> {
+    /// The function called.
+    name: &'call ObjectName,
+    /// Its arguments, as the caller spells them.
+    arguments: &'call [FunctionArg],
+    /// The `SECURITY DEFINER` function, with its name, whose body forwards its value to
+    /// this call, so the call runs as that function's owner unless it is a definer itself.
+    /// `None` for a call the policy makes.
+    definer: Option<(&'call DB::Function, &'call str)>,
+}
+
+/// [`expand_function_call`] for the plain call `call`.
+fn expand_call<DB: DatabaseLike>(
+    call: &Call<'_, DB>,
+    db: &DB,
+    registry: &FunctionRegistry,
+    table: &str,
+    state: &ExpansionState<'_, '_, DB>,
+    position: CallPosition,
+) -> Option<Expansion> {
+    let mut call_args = Vec::with_capacity(call.arguments.len());
+    for arg in call.arguments {
         let FunctionArg::Unnamed(arg) = arg else {
             return None;
         };
         call_args.push(call_argument(arg, db, table)?);
     }
 
-    let call_name = func.name.to_string();
+    let call_name = call.name.to_string();
     // A declaration wins: a registered semantic, or the standing owner-bound
     // refusal, is already how this call translates.
     if registry.get(&call_name).is_some() {
@@ -218,7 +255,7 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
 
     let named: Vec<&DB::Function> = db
         .functions()
-        .filter(|declared| call_matches_declared(&func.name, *declared, db))
+        .filter(|declared| call_matches_declared(call.name, *declared, db))
         .collect();
     let first_named = named.first()?;
     let function_name = registry.resolved_target_name(&first_named.target_name());
@@ -287,18 +324,33 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
         }
     }
 
-    let security = function.security_mode();
-    if matches!(security, FunctionSecurity::Definer)
-        && body_reads_effective_user(
+    // The body runs as the owner of the definer it is, or else of the definer forwarding
+    // to it.
+    let own_definer = matches!(function.security_mode(), FunctionSecurity::Definer);
+    let runs_as = if own_definer {
+        Some((function, function_name.as_str()))
+    } else {
+        call.definer
+    };
+    if let Some((_, definer_name)) = runs_as {
+        if body_reads_effective_user(
             &function
                 .body()
                 .map_or_else(|| body.to_string(), str::to_string),
-        )
-    {
-        return Some(refused(format!(
-            "Function '{function_name}' is SECURITY DEFINER and its body reads \
-             current_user, whose value is the owner's for every caller"
-        )));
+        ) {
+            return Some(refused(if own_definer {
+                format!(
+                    "Function '{function_name}' is SECURITY DEFINER and its body reads \
+                     current_user, whose value is the owner's for every caller"
+                )
+            } else {
+                format!(
+                    "Function '{function_name}' runs as the owner of SECURITY DEFINER \
+                     '{definer_name}', which forwards to it, and its body reads current_user, \
+                     whose value is that owner's for every caller"
+                )
+            }));
+        }
     }
 
     let mut scan = BodyScan {
@@ -348,10 +400,10 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
     }
 
     let mut reads_bypass_rls = false;
-    if matches!(security, FunctionSecurity::Definer) && !scan.tables.is_empty() {
-        let Ok(function_owner) = function.owner(db) else {
+    if let Some((definer, definer_name)) = runs_as.filter(|_| !scan.tables.is_empty()) {
+        let Ok(function_owner) = definer.owner(db) else {
             return Some(refused(format!(
-                "The owner of '{function_name}' cannot be read, so whether its reads \
+                "The owner of '{definer_name}' cannot be read, so whether its reads \
                  bypass row level security cannot be known"
             )));
         };
@@ -521,15 +573,80 @@ pub(crate) fn expand_function_call<DB: DatabaseLike>(
         presence_columns.clear();
     }
 
+    let returned = function
+        .return_type_name(db)
+        .map(|declared| returned_value_type(&declared));
+    if position == CallPosition::Compared {
+        if let Some((forwarded_name, forwarded_arguments)) = forwarded_call(&substituted) {
+            if string_body && forwarded_name.0.len() == 1 {
+                return Some(refused(format!(
+                    "The body of '{function_name}' calls '{forwarded_name}' without a schema, \
+                     which the expansion does not resolve through its search_path"
+                )));
+            }
+            // The forwarded call expands under this one's name, so a cycle back to it is
+            // cut as one.
+            state.enter(terminal.clone());
+            let forwarded = expand_call(
+                &Call {
+                    name: forwarded_name,
+                    arguments: forwarded_arguments,
+                    definer: runs_as,
+                },
+                db,
+                registry,
+                table,
+                state,
+                position,
+            );
+            state.leave();
+            return match forwarded? {
+                refusal @ Expansion::Refused { .. } => Some(refusal),
+                Expansion::Body {
+                    function: callee,
+                    reads_bypass_rls,
+                    presence_columns: forwarded_presence,
+                    expr,
+                    returned: forwarded_returned,
+                    ..
+                } => {
+                    if forwarded_returned != returned {
+                        let declared = |returned: Option<String>| {
+                            returned.unwrap_or_else(|| "no declared type".to_string())
+                        };
+                        return Some(refused(format!(
+                            "Function '{function_name}' returns {} and forwards '{callee}', \
+                             which returns {}, so PostgreSQL converts the value the lookup \
+                             selects before the comparison reads it",
+                            declared(returned),
+                            declared(forwarded_returned)
+                        )));
+                    }
+                    for column in forwarded_presence {
+                        if !presence_columns.contains(&column) {
+                            presence_columns.push(column);
+                        }
+                    }
+                    Some(Expansion::Body {
+                        function: function_name,
+                        identity: terminal,
+                        reads_bypass_rls,
+                        presence_columns,
+                        expr,
+                        returned,
+                    })
+                }
+            };
+        }
+    }
+
     Some(Expansion::Body {
         function: function_name,
         identity: terminal,
         reads_bypass_rls,
         presence_columns,
         expr: Box::new(substituted),
-        returned: function
-            .return_type_name(db)
-            .map(|declared| returned_value_type(&declared)),
+        returned,
     })
 }
 
@@ -598,8 +715,8 @@ enum BodyRefusal {
 /// The body a call at `position` expands to, and whether it was read from the body's text
 /// rather than bound at creation.
 ///
-/// `None` where a compared call's body selects no table, which leaves the call to the
-/// blame the comparison already earns.
+/// `None` where a compared call's body neither selects a table nor forwards every row of
+/// one call, which leaves the call to the blame the comparison already earns.
 fn call_body<DB: DatabaseLike>(
     function: &DB::Function,
     db: &DB,
@@ -645,7 +762,7 @@ fn call_body<DB: DatabaseLike>(
     if compared
         && !body
             .as_ref()
-            .is_ok_and(|(body, _)| selects_table_rows(body))
+            .is_ok_and(|(body, _)| selects_table_rows(body) || forwarded_call(body).is_some())
     {
         return None;
     }
@@ -669,6 +786,22 @@ fn selects_table_rows(body: &Expr) -> bool {
                 })
         })
     })
+}
+
+/// The one call whose every row `body` returns, its name and arguments, as
+/// `SELECT f(...)`, `SELECT * FROM f(...)` or `SELECT c FROM f(...) a(c)` binding no name
+/// in a `WITH`.
+fn forwarded_call(body: &Expr) -> Option<(&ObjectName, &[FunctionArg])> {
+    if let Some(function) = called_function(body) {
+        return Some((&function.name, plain_arguments(function)?));
+    }
+    let Expr::Subquery(query) = body else {
+        return None;
+    };
+    if query_binds_its_own_names(query) {
+        return None;
+    }
+    called_helper(query).map(|called| (called.name, called.arguments))
 }
 
 /// The call `expr` makes, bare or as all a scalar subquery projects.

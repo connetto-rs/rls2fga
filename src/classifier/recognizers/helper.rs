@@ -1329,11 +1329,11 @@ fn excluded_set_operands(expr: &Expr) -> Option<(&Expr, &Query)> {
 }
 
 /// The one call a set query reads.
-struct CalledHelper<'query> {
+pub(crate) struct CalledHelper<'query> {
     /// The function called.
-    name: &'query ObjectName,
+    pub(crate) name: &'query ObjectName,
     /// Its arguments.
-    arguments: &'query [FunctionArg],
+    pub(crate) arguments: &'query [FunctionArg],
     /// Whether the query reads every column the call returns through `*`, which is its one
     /// value only where the call returns one column.
     every_column: bool,
@@ -1341,7 +1341,7 @@ struct CalledHelper<'query> {
 
 /// The one call a set query reads, `None` where the query reads anything else or keeps
 /// fewer rows than the call returns.
-fn called_helper(query: &Query) -> Option<CalledHelper<'_>> {
+pub(crate) fn called_helper(query: &Query) -> Option<CalledHelper<'_>> {
     match projected_select(query) {
         Some(select) => projected_call(select),
         None => call_read_in_from(query),

@@ -539,3 +539,175 @@ fn a_check_calling_a_strict_function_with_null_admits_no_row() {
         "{classified:?}"
     );
 }
+
+const CALLER: &str = "NULLIF(current_setting('app.user_id', true), '')::uuid";
+
+const USER_LOOKUP: &str = "SELECT n.id FROM public.namespaces n \
+    WHERE n.user_namespace_id = 'bc3cf2e2-768c-4af9-bf86-65f23378a212' AND n.user_id = subject";
+
+/// `schema` with `authz_private.namespace_for(subject)` running `lookup` and
+/// `authz.caller_namespace()` running `forwarding`, compared by the insert check.
+fn forwarding_schema(lookup: &str, forwarding: &str) -> String {
+    schema(
+        forwarding,
+        "namespace_id = (SELECT authz.caller_namespace())",
+    )
+    .replacen(
+        "CREATE FUNCTION authz.caller_namespace()",
+        &format!(
+            "CREATE SCHEMA authz_private;
+GRANT USAGE ON SCHEMA authz_private TO authz_owner;
+CREATE FUNCTION authz_private.namespace_for(subject UUID) RETURNS SETOF UUID
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  {lookup}
+$$;
+ALTER FUNCTION authz_private.namespace_for(UUID) OWNER TO authz_owner;
+CREATE FUNCTION authz.caller_namespace()"
+        ),
+        1,
+    )
+}
+
+fn forwarded_from() -> String {
+    format!("SELECT * FROM authz_private.namespace_for({CALLER})")
+}
+
+/// An accessor returning every row of another function's lookup returns what that lookup
+/// selects, its argument passed in, so it reads as the accessor running the lookup itself.
+#[test]
+fn a_lookup_forwarded_through_another_function_reads_as_that_lookup() {
+    let direct = classified(&schema(
+        &USER_LOOKUP.replace("subject", &format!("({CALLER})")),
+        "namespace_id = (SELECT authz.caller_namespace())",
+    ));
+    assert_eq!(direct.confidence, ConfidenceLevel::A, "{direct:?}");
+    for forwarding in [
+        forwarded_from(),
+        format!("SELECT ns FROM authz_private.namespace_for({CALLER}) AS ns"),
+        format!("SELECT authz_private.namespace_for({CALLER})"),
+    ] {
+        for returned in ["UUID", "SETOF UUID"] {
+            let sql = forwarding_schema(USER_LOOKUP, &forwarding).replace(
+                "authz.caller_namespace() RETURNS UUID",
+                &format!("authz.caller_namespace() RETURNS {returned}"),
+            );
+            assert_eq!(
+                classified(&sql),
+                direct,
+                "{forwarding} returning {returned}"
+            );
+        }
+    }
+}
+
+/// The lookup forwarded to is proven to select at most one row as one written in the
+/// accessor is.
+#[test]
+fn a_forwarded_lookup_that_may_select_several_rows_is_refused() {
+    let sql = forwarding_schema(
+        "SELECT n.id FROM public.namespaces n WHERE n.user_id = subject",
+        &forwarded_from(),
+    );
+    let reason = refusal(&classified(&sql)).to_string();
+    assert!(
+        reason.contains("more than one row") && reason.contains("pins no unique key"),
+        "{reason}"
+    );
+}
+
+/// An accessor declaring another type than the function it forwards to converts the
+/// value that function returns.
+#[test]
+fn a_lookup_forwarded_as_another_type_is_refused() {
+    let sql = forwarding_schema(USER_LOOKUP, &forwarded_from())
+        .replace("  id UUID PRIMARY KEY,", "  id NUMERIC PRIMARY KEY,")
+        .replace(
+            "namespace_id UUID NOT NULL",
+            "namespace_id NUMERIC NOT NULL",
+        )
+        .replace("RETURNS SETOF UUID", "RETURNS SETOF NUMERIC")
+        .replace(
+            "authz.caller_namespace() RETURNS UUID",
+            "authz.caller_namespace() RETURNS INT",
+        );
+    let reason = refusal(&classified(&sql)).to_string();
+    assert!(
+        reason.contains("forwards 'authz_private.namespace_for', which returns numeric"),
+        "{reason}"
+    );
+}
+
+/// A function that is no definer runs as the owner of the definer forwarding to it, which
+/// reads the lookup's table unfiltered only where that owner may.
+#[test]
+fn a_forwarded_lookup_runs_as_the_definer_forwarding_to_it() {
+    let invoker = forwarding_schema(USER_LOOKUP, &forwarded_from()).replace(
+        "RETURNS SETOF UUID\nLANGUAGE sql STABLE SECURITY DEFINER",
+        "RETURNS SETOF UUID\nLANGUAGE sql STABLE SECURITY INVOKER",
+    );
+    let bypassing = classified(&invoker);
+    assert_eq!(bypassing.confidence, ConfidenceLevel::A, "{bypassing:?}");
+    let PatternClass::ExpandedFunction(ExpandedFunction {
+        reads_bypass_rls, ..
+    }) = &bypassing.pattern
+    else {
+        panic!("expected the expanded accessor, got {bypassing:?}");
+    };
+    assert!(
+        reads_bypass_rls,
+        "the forwarding definer's owner bypasses row security"
+    );
+
+    let unprivileged = format!("CREATE ROLE namespace_reader NOLOGIN;\n{invoker}").replace(
+        "ALTER FUNCTION authz.caller_namespace() OWNER TO authz_owner;",
+        "ALTER FUNCTION authz.caller_namespace() OWNER TO namespace_reader;",
+    );
+    let reason = refusal(&classified(&unprivileged)).to_string();
+    assert!(
+        reason.contains(
+            "'authz_private.namespace_for' runs as namespace_reader, which does not provably \
+             read 'public.namespaces' unfiltered"
+        ),
+        "{reason}"
+    );
+}
+
+/// `current_user` in a function that is no definer names the owner of the definer
+/// forwarding to it, whoever calls.
+#[test]
+fn a_forwarded_lookup_reading_current_user_is_refused() {
+    let sql = forwarding_schema(
+        &format!("{USER_LOOKUP} AND current_user IS NOT NULL"),
+        &forwarded_from(),
+    )
+    .replace(
+        "RETURNS SETOF UUID\nLANGUAGE sql STABLE SECURITY DEFINER",
+        "RETURNS SETOF UUID\nLANGUAGE sql STABLE SECURITY INVOKER",
+    );
+    let reason = refusal(&classified(&sql)).to_string();
+    assert!(
+        reason.contains(
+            "'authz_private.namespace_for' runs as the owner of SECURITY DEFINER \
+             'authz.caller_namespace'"
+        ),
+        "{reason}"
+    );
+}
+
+/// A call without a schema in a body without a fixed `search_path` reaches whichever
+/// function the calling session's path finds first.
+#[test]
+fn a_forwarded_call_without_a_schema_is_refused() {
+    let sql = forwarding_schema(USER_LOOKUP, &format!("SELECT namespace_for({CALLER})"))
+        .replace("authz_private.namespace_for(", "public.namespace_for(")
+        .replace(
+            "authz.caller_namespace() RETURNS UUID\nLANGUAGE sql STABLE SECURITY DEFINER SET \
+             search_path = pg_catalog, pg_temp AS",
+            "authz.caller_namespace() RETURNS UUID\nLANGUAGE sql STABLE SECURITY DEFINER AS",
+        );
+    let reason = refusal(&classified(&sql)).to_string();
+    assert!(
+        reason.contains("calls 'namespace_for' without a schema"),
+        "{reason}"
+    );
+}
