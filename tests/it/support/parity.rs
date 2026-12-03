@@ -1173,14 +1173,12 @@ pub(crate) fn principal_request(
     normalized: &BTreeMap<String, String>,
     clock: &Clock,
 ) -> Request {
+    let session = rlsish::Request {
+        role: principal.login_role.clone(),
+        settings: principal.settings(),
+    };
     translation
-        .request(
-            &principal.login_role,
-            &principal.settings(),
-            normalized,
-            clock.at,
-            &clock.zone,
-        )
+        .request(&session, normalized, clock.at, &clock.zone)
         .unwrap_or_else(|error| panic!("{}'s request: {error}", principal.subject))
 }
 

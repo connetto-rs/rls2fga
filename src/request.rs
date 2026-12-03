@@ -28,8 +28,12 @@
 //! let translation = TranslatorBuilder::new(deployment).build().translate(&db).unwrap();
 //! let at = PgTimestampTz::parse("2026-03-29 12:00+02", InputContext::new()).unwrap();
 //! let zone = PgTimeZone::parse("UTC").unwrap();
+//! let session = rlsish::Request {
+//!     role: "web_user".to_owned(),
+//!     settings: Default::default(),
+//! };
 //! let request = translation
-//!     .request("web_user", &Default::default(), &Default::default(), at, &zone)
+//!     .request(&session, &Default::default(), at, &zone)
 //!     .unwrap();
 //! assert_eq!(request.contextual.len(), 1, "the acting role alone");
 //!
@@ -275,16 +279,17 @@ impl Translation {
         normalizations
     }
 
-    /// The request a session acting as `role` makes at `at`, its `TimeZone` being `zone`.
+    /// The request a session acting as `request.role` makes at `at`, its `TimeZone` being
+    /// `zone`.
     ///
-    /// `settings` holds the text of every setting the request sets, keyed by its name,
-    /// compared without case, a setting it leaves unset absent. An absent setting reads as
-    /// `PostgreSQL` reads it, unset whatever the deployment declares. A setting set to `''` is
-    /// sent as `''`, which a read through `NULLIF` takes for unset and a bare read compares,
-    /// and a set holding `''` holds no element. `normalized` holds the
+    /// `request.settings` holds the text of every setting the request sets, keyed by its
+    /// name, compared without case, a setting it leaves unset absent. An absent setting reads
+    /// as `PostgreSQL` reads it, unset whatever the deployment declares. A setting set to `''`
+    /// is sent as `''`, which a read through `NULLIF` takes for unset and a bare read
+    /// compares, and a set holding `''` holds no element. `normalized` holds the
     /// value of every [`Translation::request_normalizations`] entry, keyed by its
     /// parameter. For a deployment, `zone` is the one
-    /// `sql_traits::ResolvedDeployment::time_zone` names for `role`.
+    /// `sql_traits::ResolvedDeployment::time_zone` names for `request.role`.
     ///
     /// # Errors
     ///
@@ -292,12 +297,12 @@ impl Translation {
     /// parameter has no value at `at`.
     pub fn request(
         &self,
-        role: &str,
-        settings: &BTreeMap<String, String>,
+        request: &rlsish::Request,
         normalized: &BTreeMap<String, String>,
         at: sql_values::postgres::PgTimestampTz,
         zone: &sql_values::postgres::PgTimeZone,
     ) -> Result<Request, RequestError> {
+        let rlsish::Request { role, settings } = request;
         let reader = SettingsReader::new(settings);
         let mut caller = None;
         let mut carried = Map::new();
