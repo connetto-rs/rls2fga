@@ -155,7 +155,7 @@ mod parity {
             .collect::<Vec<_>>()
             .join(", ");
         let caller = |subject: &str, role: &str| {
-            Principal::with_setting(subject, role, "app.user_id", "alice").acting_for("alice")
+            Principal::with_setting(subject, role, "app.user_id", "alice")
         };
         let case = ParityCase::reading(
             "role-forwarding",
