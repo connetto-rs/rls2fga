@@ -183,6 +183,7 @@ pub(crate) fn emit_uncorrelated_membership<DB: DatabaseLike>(
     // RLS decides which membership rows count, exactly as for P4.
     let check = MembershipRead {
         caller_column: Some(user_column),
+        compared: &[],
         residual: extra_predicates,
     };
     let Some(read_scope) =
@@ -969,6 +970,7 @@ pub(crate) fn emit_indirect_membership<DB: DatabaseLike>(
     // The closure row is read for its owner, never compared with the caller.
     let link_check = MembershipRead {
         caller_column: None,
+        compared: &[],
         residual: extra_predicates,
     };
     if !indirect_hop_readable(link_table, link_check, ctx, readability, notes) {
@@ -1198,8 +1200,8 @@ fn emit_blocked_set<DB: DatabaseLike>(
                 };
                 rows_reaching_pairs(pattern, holder, ctx, table_plan, all_types)
             }
-            ExcludedSet::Flag(flag) => translate_pattern(
-                &flag.pattern,
+            ExcludedSet::Flag(test) | ExcludedSet::Request(test) => translate_pattern(
+                &test.pattern,
                 ctx,
                 table_plan,
                 all_types,
@@ -4330,6 +4332,7 @@ pub(crate) fn emit_membership_on_request_values<DB: DatabaseLike>(
     // count, and no column of it holds the caller.
     let check = MembershipRead {
         caller_column: None,
+        compared,
         residual: extra_predicates,
     };
     let Some(read_scope) = noted_membership_read_scope(join_table, check, ctx, readability, notes)
@@ -4403,6 +4406,161 @@ pub(crate) fn emit_membership_on_request_values<DB: DatabaseLike>(
     apply_membership_read_scope(
         membership,
         join_table,
+        extra_predicates,
+        &read_scope,
+        ctx,
+        table_plan,
+        all_types,
+        notes,
+    )
+}
+
+/// Gate every row on a row of `table` holding the values the request carries.
+///
+/// The test has one truth value for every guarded row, so it is stated once, on the
+/// request-gate object standing for this type, as a request formula is. Each row of `table`
+/// is an object of its own share type admitting whoever presents its values, and every row
+/// of `table` is linked to the gate object, so the gate object admits whoever presents the
+/// values of any of them.
+pub(crate) fn emit_request_values_in_table<DB: DatabaseLike>(
+    test: &RequestValuesInTable,
+    ctx: &PatternCtx<'_, DB>,
+    table_plan: &mut TypePlan,
+    all_types: &mut BTreeMap<TypeName, TypePlan>,
+    notes: &mut Vec<TranslationNote>,
+    readability: &mut BTreeMap<TableId, TableReadability>,
+) -> UsersetExpr {
+    let RequestValuesInTable {
+        table,
+        compared,
+        extra_predicates,
+        alternatives,
+        outside,
+    } = test;
+    let Some(guarded_identity) = resolve_row_identity(ctx.source_table, ctx.db) else {
+        skip_source_without_row_identity(
+            table_plan,
+            ctx.source_table,
+            "request gate links",
+            ctx.db,
+        );
+        return deny_expr(table_plan);
+    };
+    // The subquery reads `table` as the caller, so its own RLS decides which rows count.
+    let check = MembershipRead {
+        caller_column: None,
+        compared,
+        residual: extra_predicates,
+    };
+    let Some(read_scope) = noted_membership_read_scope(table, check, ctx, readability, notes)
+    else {
+        return deny_expr(table_plan);
+    };
+    let compared: Vec<_> = compared
+        .iter()
+        .map(|compared| (compared.value_columns.as_slice(), &compared.source))
+        .collect();
+    let share = RequestShares {
+        table,
+        compared: &compared,
+    };
+    // A row meets the test where it meets every residual and one arm of each alternative,
+    // so each choice of arms is a group of rows of its own.
+    let mut kept = vec![extra_predicates.clone()];
+    for arms in alternatives {
+        kept = kept
+            .iter()
+            .flat_map(|group| arms.iter().map(|arm| group.and(core::slice::from_ref(arm))))
+            .collect();
+    }
+    let base = conditional_gate_relation_name(ctx.policy_name).to_string();
+    let groups: Vec<_> = kept
+        .iter()
+        .map(|group| (base.clone(), group.clone()))
+        .collect();
+    let Some((identity_cols, share_type, gates)) = share.gates(groups, ctx, table_plan, all_types)
+    else {
+        return deny_expr(table_plan);
+    };
+    // A group keeps no gate where a clock comparison sits beside a condition the request
+    // cannot complete.
+    if gates.len() != kept.len() {
+        notes.push(TranslationNote::ExpressionRefused {
+            policy: ctx.policy_name.to_string(),
+            reason: format!(
+                "the rows of '{table}' are kept by a clock comparison beside a condition the \
+                 row alone does not decide, which no gate on its values can carry"
+            ),
+        });
+        return deny_expr(table_plan);
+    }
+    announce_residual(
+        extra_predicates,
+        extra_predicates.has_requests(),
+        ctx.policy_name,
+        notes,
+    );
+    for arm in alternatives.iter().flatten() {
+        let arm = ResidualPredicates::new(vec![arm.clone()]);
+        announce_residual(&arm, arm.has_requests(), ctx.policy_name, notes);
+    }
+    let well_known = &ctx.settings.well_known;
+    let gate_type = well_known.request_gate.clone();
+    let gate_object = table_plan.type_name.to_string();
+    let gate_plan = request_gate_plan(all_types, well_known);
+    let rows = gate_plan.ensure_direct(
+        clamp_relation_name(share_type.to_string()),
+        vec![DirectSubject::Type(share_type.clone())],
+    );
+    let mut name = String::new();
+    let mut reached = Vec::with_capacity(gates.len());
+    for gate in gates {
+        let gate = gate_outside(
+            gate,
+            outside,
+            (table, &identity_cols, &share_type),
+            ctx,
+            table_plan,
+            all_types,
+        );
+        if name.is_empty() {
+            name = format!("{gate}_in_{rows}");
+        }
+        reached.push(share_reach(rows.clone(), gate));
+    }
+    // `kept` holds at least the residual group, so `reached` unions into one expression.
+    let reach = match <[_; 1]>::try_from(reached) {
+        Ok([reach]) => reach,
+        Err(reached) => UsersetExpr::Union(reached),
+    };
+    let gate_plan = request_gate_plan(all_types, well_known);
+    let relation = gate_plan.ensure_computed(clamp_relation_name(name), reach);
+    gate_plan.add_source(TupleSource::ScopeShares {
+        scope_type: gate_type.clone(),
+        scope_object: gate_object.clone(),
+        member_table: table.clone(),
+        identity_cols,
+        share_type,
+        relation: rows,
+    });
+    let link = table_plan.ensure_direct(
+        request_gate_link_relation(),
+        vec![DirectSubject::Type(gate_type.clone())],
+    );
+    table_plan.add_source(TupleSource::PolicyScope {
+        table: ctx.source_table.clone(),
+        identity_cols: guarded_identity,
+        shared: false,
+        scope_relation: link.clone(),
+        scope_type: gate_type,
+        scope_object: gate_object,
+    });
+    apply_membership_read_scope(
+        UsersetExpr::TupleToUserset {
+            tupleset: link,
+            computed: relation,
+        },
+        table,
         extra_predicates,
         &read_scope,
         ctx,

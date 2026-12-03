@@ -384,9 +384,9 @@ fn term_callers(classified: &ClassifiedExpr) -> Vec<TermCaller> {
                 continue;
             }
             PatternClass::MembershipExclusion(MembershipExclusion { base, subtract }) => {
-                let names_caller = subtract
-                    .iter()
-                    .any(|excluded| !matches!(excluded, ExcludedSet::Flag(_)));
+                let names_caller = subtract.iter().any(|excluded| {
+                    !matches!(excluded, ExcludedSet::Flag(_) | ExcludedSet::Request(_))
+                });
                 if names_caller && !found.contains(&TermCaller::Identity) {
                     found.push(TermCaller::Identity);
                 }
@@ -403,6 +403,7 @@ fn term_callers(classified: &ClassifiedExpr) -> Vec<TermCaller> {
             | PatternClass::P17CallerScalarEqualsConstant(_)
             | PatternClass::P27RequestValueInHelperSet(_)
             | PatternClass::P32MembershipOnRequestValues(_)
+            | PatternClass::P33RequestValuesInTable(_)
             | PatternClass::P28RequestValueAbsent(_)
             | PatternClass::P29FlaggedRow(_)
             | PatternClass::P21CallerScalarUnequalsConstant(_)

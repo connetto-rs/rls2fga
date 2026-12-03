@@ -599,7 +599,7 @@ fn exclusion_conjunct<'db, DB: DatabaseLike>(
                 diagnose_p4_membership_ambiguity(&positive, db, registry, table, state)
                     .unwrap_or_else(|| {
                         "the blocklist subquery must be a plain correlated caller-identity \
-                         membership"
+                         membership, or a row of one table holding values the request carries"
                             .to_string()
                     })
             } else {
@@ -607,7 +607,11 @@ fn exclusion_conjunct<'db, DB: DatabaseLike>(
             };
             Err(ExclusionError::UnsupportedMembership(reason))
         }
-        Some(membership) => {
+        // `EXISTS` is never `NULL`, so `NOT EXISTS` keeps every row exactly for the requests
+        // the positive test fails, and the read of the table it scans is the test's to
+        // translate.
+        Some(BlockedBy::Request(test)) => Ok(Some(ExcludedSet::Request(Box::new(test)))),
+        Some(BlockedBy::Membership(membership)) => {
             if table_guarded_by_rls(db, &membership.join_table) {
                 return Err(ExclusionError::GuardedTable(membership.join_table));
             }
@@ -1001,20 +1005,29 @@ fn unproven_projection<'c, DB: DatabaseLike>(
         })
 }
 
-/// Accept only `P4`, excluding caller-set and parent-inheritance patterns.
+/// What a negated membership check removes.
+enum BlockedBy {
+    /// The rows a correlated `P4` membership names.
+    Membership(ExistsMembership),
+    /// Every row, for the requests a `P33` test holds for.
+    Request(ClassifiedExpr),
+}
+
+/// Accept only `P4` and `P33`, excluding caller-set and parent-inheritance patterns.
 fn membership_from_positive<'db, DB: DatabaseLike>(
     positive: &Expr,
     db: &'db DB,
     registry: &FunctionRegistry,
     table: &str,
     state: &ExpansionState<'_, 'db, DB>,
-) -> Option<ExistsMembership> {
+) -> Option<BlockedBy> {
     let classified = match positive {
         Expr::Exists { .. } => recognize_p4(positive, db, registry, table, state),
         _ => recognize_p4_in_subquery(positive, db, registry, table, PolicyCommand::Select, state),
     }?;
     match classified.pattern {
-        PatternClass::P4ExistsMembership(membership) => Some(membership),
+        PatternClass::P4ExistsMembership(membership) => Some(BlockedBy::Membership(membership)),
+        PatternClass::P33RequestValuesInTable(_) => Some(BlockedBy::Request(classified)),
         _ => None,
     }
 }

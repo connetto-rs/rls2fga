@@ -381,6 +381,7 @@ fn guarded_columns(pattern: &PatternClass) -> &[ColumnName] {
         | PatternClass::P31ReferringRows(ReferringRows { .. })
         | PatternClass::P18MembershipInCallerSet(MembershipInCallerSet { .. })
         | PatternClass::P32MembershipOnRequestValues(MembershipOnRequestValues { .. })
+        | PatternClass::P33RequestValuesInTable(RequestValuesInTable { .. })
         | PatternClass::P1NumericThreshold(NumericThreshold { .. })
         | PatternClass::P2RoleNameInList(RoleNameInList { .. })
         | PatternClass::P7AbacAnd(AbacAnd { .. })
@@ -470,6 +471,22 @@ fn compared_key_refusal<DB: DatabaseLike>(
     registry: &FunctionRegistry,
 ) -> Option<String> {
     let check = |table: &TableId, column: &ColumnName| key_collation_refusal(table, column, db);
+    // The columns a row of `table` holds each value the request carries in.
+    let compared_refusal = |table: &TableId, compared: &[ComparedValue]| {
+        compared
+            .iter()
+            .flat_map(|compared| &compared.value_columns)
+            .find_map(|column| check(table, column))
+    };
+    // The sets declared helpers return that a row of `table` stays outside.
+    let outside_refusal = |table: &TableId, outside: &[OutsideSet]| {
+        outside.iter().find_map(|excluded| match excluded {
+            OutsideSet::Helper(DeclaredHelper { column, call }) => {
+                check(table, column).or_else(|| helper_call_refusal(call, db))
+            }
+            OutsideSet::Pairs(pairs) => row_in_pairs_refusal(pairs, table, db),
+        })
+    };
     match pattern {
         PatternClass::P3DirectOwnership(DirectOwnership { column })
         | PatternClass::P11ArrayMembership(ArrayMembership { column })
@@ -530,24 +547,20 @@ fn compared_key_refusal<DB: DatabaseLike>(
             compared,
             outside,
             ..
-        }) => compared
-            .iter()
-            .flat_map(|compared| &compared.value_columns)
-            .find_map(|column| check(join_table, column))
+        }) => compared_refusal(join_table, compared)
             .or_else(|| {
                 pairs.iter().find_map(|pair| {
                     check(join_table, &pair.join_column)
                         .or_else(|| check(guarded, &pair.outer_column))
                 })
             })
-            .or_else(|| {
-                outside.iter().find_map(|excluded| match excluded {
-                    OutsideSet::Helper(DeclaredHelper { column, call }) => {
-                        check(join_table, column).or_else(|| helper_call_refusal(call, db))
-                    }
-                    OutsideSet::Pairs(pairs) => row_in_pairs_refusal(pairs, join_table, db),
-                })
-            }),
+            .or_else(|| outside_refusal(join_table, outside)),
+        PatternClass::P33RequestValuesInTable(RequestValuesInTable {
+            table,
+            compared,
+            outside,
+            ..
+        }) => compared_refusal(table, compared).or_else(|| outside_refusal(table, outside)),
         PatternClass::MembershipExclusion(MembershipExclusion { subtract, .. }) => {
             subtract.iter().find_map(|excluded| match excluded {
                 ExcludedSet::Membership(membership) => membership_refusal(membership, guarded, db),
@@ -557,6 +570,9 @@ fn compared_key_refusal<DB: DatabaseLike>(
                 ExcludedSet::Pairs(pairs) => row_in_pairs_refusal(pairs, guarded, db),
                 ExcludedSet::Flag(flag) => flags_refusal(&flag.pattern, guarded, db),
                 ExcludedSet::Owner(DirectOwnership { column }) => check(guarded, column),
+                ExcludedSet::Request(test) => {
+                    compared_key_refusal(&test.pattern, guarded, db, registry)
+                }
             })
         }
         PatternClass::P29FlaggedRow(_) => flags_refusal(pattern, guarded, db),
@@ -1790,6 +1806,9 @@ fn pattern_short_name(pattern: &PatternClass) -> &'static str {
         PatternClass::P32MembershipOnRequestValues(MembershipOnRequestValues { .. }) => {
             "membership row holding values the request carries"
         }
+        PatternClass::P33RequestValuesInTable(RequestValuesInTable { .. }) => {
+            "row of a table holding values the request carries"
+        }
         PatternClass::P5ParentInheritance(ParentInheritance { .. }) => "parent-inheritance check",
         PatternClass::P31ReferringRows(ReferringRows { .. }) => "referring-rows check",
         PatternClass::P6BooleanFlag(BooleanFlag { .. }) => "boolean-flag check",
@@ -1905,6 +1924,7 @@ fn is_relationship_pattern_for_p7(pattern: &PatternClass) -> bool {
         | PatternClass::P14RowValueInCallerSet(RowValueInCallerSet { .. })
         | PatternClass::P18MembershipInCallerSet(MembershipInCallerSet { .. })
         | PatternClass::P32MembershipOnRequestValues(MembershipOnRequestValues { .. })
+        | PatternClass::P33RequestValuesInTable(RequestValuesInTable { .. })
         | PatternClass::P15RowValueEqualsCallerScalar(RowValueEqualsCallerScalar { .. })
         | PatternClass::P16ConstantInCallerSet(ConstantInCallerSet { .. })
         | PatternClass::P17CallerScalarEqualsConstant(CallerScalarEqualsConstant { .. })

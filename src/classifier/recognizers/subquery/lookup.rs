@@ -515,7 +515,7 @@ impl<'q, 'db, DB: DatabaseLike> Lookup<'q, 'db, DB> {
 }
 
 /// The operands `expr` joins with `operator` at its top, through parentheses.
-fn split(expr: &Expr, operator: BinaryOperator) -> Vec<&Expr> {
+pub(super) fn split(expr: &Expr, operator: BinaryOperator) -> Vec<&Expr> {
     match unparenthesize(expr) {
         Expr::BinaryOp { left, op, right } if *op == operator => {
             let mut operands = split(left, operator.clone());

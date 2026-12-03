@@ -18,8 +18,8 @@ use crate::classifier::expansion::ExpansionState;
 use crate::classifier::function_registry::FunctionRegistry;
 use crate::classifier::patterns::{
     AttributeCondition, AttributeOperator, AttributePredicate, AttributeTest, BoolOp, BooleanFlag,
-    ColumnName, Composite, DirectOwnership, ExistsMembership, PatternClass, PolicyCommand,
-    ResidualGuard, ResidualPredicates,
+    ColumnName, ComparedValue, Composite, DirectOwnership, ExistsMembership, PatternClass,
+    PolicyCommand, ResidualGuard, ResidualPredicates, RowValueEqualsCallerScalar,
 };
 use crate::classifier::policy_classifier::classify_expr_in_state;
 use crate::classifier::recognizers::{constant_bool_value, is_constantly_false};
@@ -68,6 +68,8 @@ pub(crate) enum RowTest {
 pub(crate) struct MembershipRead<'a> {
     /// The column the check compares with the caller, absent where it compares none.
     pub caller_column: Option<&'a ColumnName>,
+    /// The columns the check compares with values the request carries.
+    pub compared: &'a [ComparedValue],
     /// The check's further conjuncts on the row.
     pub residual: &'a ResidualPredicates,
 }
@@ -77,17 +79,26 @@ impl<'a> MembershipRead<'a> {
     pub(crate) fn of_caller(membership: &'a ExistsMembership) -> Self {
         Self {
             caller_column: Some(&membership.user_column),
+            compared: &[],
             residual: &membership.extra_predicates,
         }
     }
 
     /// Whether every row this check matches satisfies `pattern`, read for the caller on
-    /// the same column, literal tests the check states, and `AND` or `OR` of those.
+    /// the same column, for a value the request carries on the same column and from the same
+    /// source, literal tests the check states, and `AND` or `OR` of those.
     fn implies(self, pattern: &PatternClass) -> bool {
         match pattern {
             PatternClass::P3DirectOwnership(DirectOwnership { column }) => {
                 self.caller_column == Some(column)
             }
+            PatternClass::P15RowValueEqualsCallerScalar(RowValueEqualsCallerScalar {
+                column,
+                source,
+            }) => self.compared.iter().any(|compared| {
+                compared.source == *source
+                    && compared.value_columns.as_slice() == core::slice::from_ref(column)
+            }),
             PatternClass::P6BooleanFlag(BooleanFlag { column, .. }) => self.requires_true(column),
             PatternClass::P9AttributeCondition(AttributeCondition {
                 predicate: Some(predicate),

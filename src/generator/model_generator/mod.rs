@@ -98,7 +98,8 @@ use emit_membership::{
     emit_abac_and, emit_composite, emit_declared_helper, emit_exists_membership, emit_flagged_row,
     emit_indirect_membership, emit_membership_exclusion, emit_membership_on_request_values,
     emit_parent_inheritance, emit_referring_rows, emit_request_value_in_helper_set,
-    emit_restrictive_removal, emit_row_in_helper_pairs, emit_uncorrelated_membership, Removal,
+    emit_request_values_in_table, emit_restrictive_removal, emit_row_in_helper_pairs,
+    emit_uncorrelated_membership, Removal,
 };
 use emit_ownership::{
     attribute_gate_key, emit_attribute_condition, emit_boolean_flag, emit_constant_bool,
@@ -2904,6 +2905,9 @@ fn translate_pattern<DB: DatabaseLike>(
                 notes,
                 readability,
             )
+        }
+        PatternClass::P33RequestValuesInTable(test) => {
+            emit_request_values_in_table(test, ctx, table_plan, all_types, notes, readability)
         }
         PatternClass::P4ExistsMembership(exists_membership) => emit_exists_membership(
             exists_membership,

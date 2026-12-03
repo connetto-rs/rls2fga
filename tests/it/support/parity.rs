@@ -2765,9 +2765,10 @@ struct VisiblePair {
 /// Compare every pair again at the case's future instant, if it declared one.
 ///
 /// A model that resolved the clock while loading tuples answers correctly at `now()` and
-/// keeps granting afterwards, so the second instant is what catches it. The case supplies
+/// keeps that answer afterwards, so the second instant is what catches it. The case supplies
 /// the oracle because the database cannot be asked what a read would return later, and the
-/// clock has to take something away or the comparison proves nothing.
+/// clock has to change some answer, granting or taking away, or the comparison proves
+/// nothing.
 async fn compare_at_future_instant(
     conn: &mut PgConnection,
     case: &ParityCase,
@@ -2830,18 +2831,17 @@ async fn compare_at_future_instant(
             });
         }
     }
-    let took_away = observations.iter().any(|later| {
+    let changed = observations.iter().any(|later| {
         at_now.iter().any(|now| {
             now.subject == later.subject
                 && now.object == later.object
                 && now.statement == ActionStatement::Select
-                && now.postgres
-                && !later.postgres
+                && now.postgres != later.postgres
         })
     });
     assert!(
-        took_away,
-        "{}: nothing loses its grant by {}, so the clock condition proves nothing",
+        changed,
+        "{}: no answer changes by {}, so the clock condition proves nothing",
         case.name, future.offset
     );
     observations

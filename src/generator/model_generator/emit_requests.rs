@@ -695,6 +695,7 @@ pub(crate) fn emit_membership_in_caller_set<DB: DatabaseLike>(
     // member column holds a value of the caller's set, never the caller.
     let check = MembershipRead {
         caller_column: None,
+        compared: &[],
         residual: extra_predicates,
     };
     let Some(read_scope) = noted_membership_read_scope(join_table, check, ctx, readability, notes)

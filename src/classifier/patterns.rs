@@ -641,6 +641,30 @@ pub struct MembershipOnRequestValues {
     pub outside: Vec<OutsideSet>,
 }
 
+/// A row of a table whose columns each equal a value the request carries, naming no row of
+/// the guarded table: `EXISTS (SELECT 1 FROM app_blocks b WHERE b.app_namespace_id =
+/// current_setting('app.app_namespace_id')::uuid AND b.app_id =
+/// current_setting('app.app_id')::uuid)`.
+///
+/// The clause has one truth value for every guarded row, holding for whoever presents the
+/// values some row of the table holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestValuesInTable {
+    /// Table scanned in the subquery.
+    pub table: TableId,
+    /// The columns compared with the request, in the order the subquery writes them.
+    pub compared: Vec<ComparedValue>,
+    /// Residual filter such as `expires_at > now()`, structured where a row image alone
+    /// decides it.
+    pub extra_predicates: ResidualPredicates,
+    /// Conjuncts each an `OR` of residuals, `expires_at IS NULL OR expires_at > now()`,
+    /// met where one of its arms is.
+    pub alternatives: Vec<Vec<ResidualPredicate>>,
+    /// The sets declared helpers return that the row has to stay outside, all of them, each
+    /// read for the request a check carries.
+    pub outside: Vec<OutsideSet>,
+}
+
 /// A set of rows a declared helper returns that a row stays outside, the row's columns
 /// and every value the helper can return proven non-null.
 #[derive(Debug, Clone, PartialEq)]
@@ -1305,6 +1329,10 @@ pub enum ExcludedSet {
     /// `user_id <> <caller>`, with the column proven non-null wherever a `NULL` there would
     /// hide a row no tuple names.
     Owner(DirectOwnership),
+    /// Every row alike for the requests a [`RequestValuesInTable`] test holds for,
+    /// `NOT EXISTS (SELECT 1 FROM app_blocks b WHERE b.app_id = <request value>)`, classified
+    /// as the positive test.
+    Request(Box<ClassifiedExpr>),
 }
 
 /// The flags `pattern` tests, through the function calls it expanded and the `OR`s joining
@@ -1450,6 +1478,11 @@ pub enum PatternClass {
     /// `namespace_id IN (SELECT i.owned_namespace_id FROM app_installations i WHERE
     /// i.id = current_setting('app.installation_id')::uuid)`.
     P32MembershipOnRequestValues(MembershipOnRequestValues),
+    /// P33: A row of a table whose columns equal values the request carries, naming no row of
+    /// the guarded table, so every row passes together:
+    /// `EXISTS (SELECT 1 FROM app_blocks b WHERE b.app_id =
+    /// current_setting('app.app_id')::uuid)`.
+    P33RequestValuesInTable(RequestValuesInTable),
     /// A blocklist removed from a positive grant.
     MembershipExclusion(MembershipExclusion),
     /// A call to a declared single-expression `LANGUAGE sql` function, replaced
@@ -1542,7 +1575,7 @@ where
 }
 
 /// Confidence of the positive grant, `A` for a restrictive exclusion, lowered to that of
-/// any flag the exclusion subtracts.
+/// any flag or request test the exclusion subtracts.
 #[must_use]
 pub fn exclusion_confidence(
     base: Option<&ClassifiedExpr>,
@@ -1551,7 +1584,7 @@ pub fn exclusion_confidence(
     subtract
         .iter()
         .filter_map(|excluded| match excluded {
-            ExcludedSet::Flag(flag) => Some(flag.confidence),
+            ExcludedSet::Flag(test) | ExcludedSet::Request(test) => Some(test.confidence),
             ExcludedSet::Membership(_)
             | ExcludedSet::Helper(_)
             | ExcludedSet::Pairs(_)
@@ -1896,7 +1929,7 @@ pub(crate) fn refusals(expr: &ClassifiedExpr) -> Vec<&str> {
             }
             PatternClass::MembershipExclusion(MembershipExclusion { base, subtract }) => {
                 pending.extend(subtract.iter().rev().filter_map(|excluded| match excluded {
-                    ExcludedSet::Flag(flag) => Some(&**flag),
+                    ExcludedSet::Flag(test) | ExcludedSet::Request(test) => Some(&**test),
                     ExcludedSet::Membership(_)
                     | ExcludedSet::Helper(_)
                     | ExcludedSet::Pairs(_)
@@ -1931,7 +1964,8 @@ pub(crate) fn refusals(expr: &ClassifiedExpr) -> Vec<&str> {
             | PatternClass::P28RequestValueAbsent(_)
             | PatternClass::P29FlaggedRow(_)
             | PatternClass::P30RowInHelperPairs(_)
-            | PatternClass::P32MembershipOnRequestValues(_) => {}
+            | PatternClass::P32MembershipOnRequestValues(_)
+            | PatternClass::P33RequestValuesInTable(_) => {}
         }
     }
     reasons

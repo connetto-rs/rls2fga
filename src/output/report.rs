@@ -5,17 +5,17 @@ use core::fmt::Write;
 use crate::classifier::patterns::{
     apply_threshold, AbacAnd, ArrayMembership, AttributeCondition, BooleanFlag,
     CallerScalarEqualsConstant, CallerScalarInConstantList, CallerScalarUnequalsConstant,
-    ClassifiedExpr, ClassifiedPolicy, Composite, ConfidenceLevel, ConstantBool,
+    ClassifiedExpr, ClassifiedPolicy, ComparedValue, Composite, ConfidenceLevel, ConstantBool,
     ConstantInCallerSet, DeclaredHelper, DirectOwnership, ExcludedSet, ExistsMembership,
     ExpandedFunction, FallbackScalarEqualsConstant, FallbackScalarInConstantList,
     FallbackScalarUnequalsConstant, FlaggedRow, JsonbFieldOwnership, MembershipExclusion,
     MembershipInCallerSet, MembershipOnRequestValues, NumericThreshold, OutsideSet,
     OwnerExpression, ParentInheritance, PolicyMode, ReferringRows, RequestValueAbsent,
-    RequestValueInHelperSet, RoleNameInList, RowInHelperPairs, RowValueEqualsCallerScalar,
-    RowValueInCallerSet, UnclassifiedExpr, UncorrelatedMembership,
+    RequestValueInHelperSet, RequestValuesInTable, RoleNameInList, RowInHelperPairs,
+    RowValueEqualsCallerScalar, RowValueInCallerSet, UnclassifiedExpr, UncorrelatedMembership,
 };
 use crate::generator::tuple_generator::{render_attribute_literal, render_attribute_test};
-use crate::types::{ColumnName, TranslationNote};
+use crate::types::{ColumnName, TableId, TranslationNote};
 
 /// Remove Markdown table control characters and escape pipes.
 fn md_escape(s: &str) -> String {
@@ -207,6 +207,37 @@ fn row_in_pairs_text(pattern: &RowInHelperPairs) -> String {
     text
 }
 
+/// A row of `table` holding values the request carries, outside every set in `outside`,
+/// under the pattern's `label`.
+fn request_values_text(
+    label: &str,
+    table: &TableId,
+    compared: &[ComparedValue],
+    outside: &[OutsideSet],
+) -> String {
+    let columns: Vec<&str> = compared
+        .iter()
+        .flat_map(|compared| &compared.value_columns)
+        .map(ColumnName::as_str)
+        .collect();
+    let mut rendered = format!(
+        "{label} (EXISTS {table} on request values in {}",
+        columns.join(", ")
+    );
+    for excluded in outside {
+        let _ = match excluded {
+            OutsideSet::Helper(DeclaredHelper { column, call }) => {
+                write!(rendered, " but not {column} in {}", helper_call_text(call))
+            }
+            OutsideSet::Pairs(pattern) => {
+                write!(rendered, " but not {}", row_in_pairs_text(pattern))
+            }
+        };
+    }
+    rendered.push(')');
+    rendered
+}
+
 /// The end of `edges` naming each edge's parent, `table.column` for each of its columns.
 fn edge_parent(edges: &crate::classifier::patterns::TreeEdges) -> String {
     let columns: Vec<String> = edges
@@ -255,29 +286,13 @@ pub(crate) fn format_pattern(pattern: &crate::classifier::patterns::PatternClass
             compared,
             outside,
             ..
-        }) => {
-            let columns: Vec<&str> = compared
-                .iter()
-                .flat_map(|compared| &compared.value_columns)
-                .map(ColumnName::as_str)
-                .collect();
-            let mut rendered = format!(
-                "P32 (EXISTS {join_table} on request values in {}",
-                columns.join(", ")
-            );
-            for excluded in outside {
-                let _ = match excluded {
-                    OutsideSet::Helper(DeclaredHelper { column, call }) => {
-                        write!(rendered, " but not {column} in {}", helper_call_text(call))
-                    }
-                    OutsideSet::Pairs(pattern) => {
-                        write!(rendered, " but not {}", row_in_pairs_text(pattern))
-                    }
-                };
-            }
-            rendered.push(')');
-            rendered
-        }
+        }) => request_values_text("P32", join_table, compared, outside),
+        PatternClass::P33RequestValuesInTable(RequestValuesInTable {
+            table,
+            compared,
+            outside,
+            ..
+        }) => request_values_text("P33", table, compared, outside),
         PatternClass::P19IndirectMembership(membership) => {
             format!("P19 (membership through {})", membership.link_table)
         }
@@ -481,8 +496,8 @@ pub(crate) fn format_pattern(pattern: &crate::classifier::patterns::PatternClass
                     ExcludedSet::Pairs(pattern) => {
                         write!(rendered, "{}", row_in_pairs_text(pattern))
                     }
-                    ExcludedSet::Flag(flag) => {
-                        write!(rendered, "{}", format_pattern(&flag.pattern))
+                    ExcludedSet::Flag(test) | ExcludedSet::Request(test) => {
+                        write!(rendered, "{}", format_pattern(&test.pattern))
                     }
                     ExcludedSet::Owner(DirectOwnership { column }) => {
                         write!(rendered, "{column} = user")

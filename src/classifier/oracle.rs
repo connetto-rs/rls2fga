@@ -73,8 +73,8 @@ use crate::classifier::patterns::{
     FallbackScalarEqualsConstant, FallbackScalarInConstantList, FallbackScalarUnequalsConstant,
     JsonbFieldOwnership, MembershipExclusion, MembershipInCallerSet, MembershipOnRequestValues,
     NumericThreshold, OwnerExpression, ParentInheritance, PatternClass, ReferringRows,
-    RoleNameInList, RowValueEqualsCallerScalar, RowValueInCallerSet, UnclassifiedExpr,
-    UncorrelatedMembership,
+    RequestValuesInTable, RoleNameInList, RowValueEqualsCallerScalar, RowValueInCallerSet,
+    UnclassifiedExpr, UncorrelatedMembership,
 };
 
 /// Which clause of a policy an expression came from.
@@ -313,6 +313,7 @@ where
         // can hold a refusal the oracle has not seen.
         PatternClass::P18MembershipInCallerSet(MembershipInCallerSet { .. })
         | PatternClass::P32MembershipOnRequestValues(MembershipOnRequestValues { .. })
+        | PatternClass::P33RequestValuesInTable(RequestValuesInTable { .. })
         | PatternClass::P14RowValueInCallerSet(RowValueInCallerSet { .. })
         | PatternClass::P15RowValueEqualsCallerScalar(RowValueEqualsCallerScalar { .. })
         | PatternClass::P16ConstantInCallerSet(ConstantInCallerSet { .. })

@@ -1413,7 +1413,10 @@ fn classify_membership_select<'db, DB: DatabaseLike>(
             columns:
                 MembershipColumns {
                     pairs,
-                    member_match: MemberMatch::RequestValues { compared, outside },
+                    member_match:
+                        MemberMatch::RequestValues {
+                            compared, outside, ..
+                        },
                     extra_predicates,
                     ..
                 },
@@ -1447,6 +1450,30 @@ fn classify_membership_select<'db, DB: DatabaseLike>(
             }),
             confidence: ConfidenceLevel::A,
         }),
+        MembershipSelectAnalysis::RequestValuesRow {
+            table,
+            compared,
+            outside,
+            extra_predicates,
+            alternatives,
+        } => {
+            // A field taken out of a declared document is indirection, which caps at B.
+            let confidence = compared
+                .iter()
+                .map(|compared| session::grade(&compared.source))
+                .min()
+                .unwrap_or(ConfidenceLevel::A);
+            Some(ClassifiedExpr {
+                pattern: PatternClass::P33RequestValuesInTable(RequestValuesInTable {
+                    table: resolve_table_id(db, &table)?,
+                    compared,
+                    extra_predicates,
+                    alternatives,
+                    outside,
+                }),
+                confidence,
+            })
+        }
         MembershipSelectAnalysis::AmbiguousMultiple
         | MembershipSelectAnalysis::AmbiguousNoUniqueJoin
         | MembershipSelectAnalysis::JoinsAnotherTable { .. }
@@ -1481,6 +1508,16 @@ enum MembershipSelectAnalysis {
         member_table: String,
         user_column: ColumnName,
         extra_predicates: ResidualPredicates,
+    },
+    /// The subquery names no outer column and no caller, comparing the scanned row with
+    /// values the request carries alone, so it asks only whether some row holds the
+    /// request's values. Every row of the guarded table then passes together.
+    RequestValuesRow {
+        table: String,
+        compared: Vec<ComparedValue>,
+        outside: Vec<OutsideSet>,
+        extra_predicates: ResidualPredicates,
+        alternatives: Vec<Vec<ResidualPredicate>>,
     },
     /// The equalities pair several columns, and the pairing names no single parent
     /// object per membership row.
@@ -1548,6 +1585,7 @@ fn analyze_membership_select<'db, DB: DatabaseLike>(
     let MembershipMatches {
         mut matches,
         uncorrelated,
+        request_row,
     } = membership_matches(select, &all_sources, db, registry, outer_table, state);
     if matches.len() > 1 {
         return MembershipSelectAnalysis::AmbiguousMultiple;
@@ -1619,8 +1657,46 @@ fn analyze_membership_select<'db, DB: DatabaseLike>(
                 )
             })
             .unwrap_or(MembershipSelectAnalysis::AmbiguousNoUniqueJoin),
-        None => MembershipSelectAnalysis::NoMatch,
+        None => request_row
+            .and_then(|(table, columns)| {
+                request_values_row(select, db, outer_table, table, columns)
+            })
+            .unwrap_or(MembershipSelectAnalysis::NoMatch),
     }
+}
+
+/// The subquery asks only whether a row of its one table holds the values the request
+/// carries, naming no column of the guarded table and no caller.
+///
+/// The translation decides the whole table at once, so the subquery has to read exactly
+/// one table other than the guarded one, with no joins.
+fn request_values_row<DB: DatabaseLike>(
+    select: &Select,
+    db: &DB,
+    outer_table: &str,
+    table: String,
+    columns: MembershipColumns,
+) -> Option<MembershipSelectAnalysis> {
+    let mut has_joins = false;
+    visit_visible_join_groups(select, &mut |group| has_joins |= !group.joins.is_empty());
+    if has_joins || written_tables_are_same(db, &table, outer_table).unwrap_or(true) {
+        return None;
+    }
+    let MemberMatch::RequestValues {
+        compared,
+        outside,
+        alternatives,
+    } = columns.member_match
+    else {
+        return None;
+    };
+    Some(MembershipSelectAnalysis::RequestValuesRow {
+        table,
+        compared,
+        outside,
+        extra_predicates: columns.extra_predicates,
+        alternatives,
+    })
 }
 
 /// Columns whose value the evaluating session's time zone decides.
@@ -2013,6 +2089,7 @@ pub(crate) fn diagnose_p4_membership_ambiguity<'db, DB: DatabaseLike>(
             MembershipSelectAnalysis::UnkeyedPairing { reason } => Some(reason),
             MembershipSelectAnalysis::Unique { .. }
             | MembershipSelectAnalysis::Uncorrelated { .. }
+            | MembershipSelectAnalysis::RequestValuesRow { .. }
             | MembershipSelectAnalysis::NoMatch => None,
         }
     }
@@ -2454,6 +2531,8 @@ fn membership_sources_include_ambiguous_unresolvable_shape<DB: DatabaseLike>(
 struct MembershipMatches<'a> {
     matches: Vec<(String, MembershipColumns)>,
     uncorrelated: Option<(RelationSource, MembershipPredicateAnalyses<'a>)>,
+    /// The one source's columns where they compare request values and link no guarded row.
+    request_row: Option<(String, MembershipColumns)>,
 }
 
 fn membership_matches<'db, 'a, DB: DatabaseLike>(
@@ -2466,6 +2545,7 @@ fn membership_matches<'db, 'a, DB: DatabaseLike>(
 ) -> MembershipMatches<'a> {
     let mut matches = Vec::new();
     let mut uncorrelated = None;
+    let mut request_row = None;
     for source in sources {
         let Some(table) = lookup_table(db, &source.table_name) else {
             continue;
@@ -2493,7 +2573,11 @@ fn membership_matches<'db, 'a, DB: DatabaseLike>(
             registry,
             state,
         ) {
-            matches.push((source.table_name.clone(), columns));
+            if !columns.pairs.is_empty() {
+                matches.push((source.table_name.clone(), columns));
+            } else if sources.len() == 1 {
+                request_row = Some((source.table_name.clone(), columns));
+            }
         }
         if sources.len() == 1 {
             uncorrelated = Some((source.clone(), predicates));
@@ -2502,6 +2586,7 @@ fn membership_matches<'db, 'a, DB: DatabaseLike>(
     MembershipMatches {
         matches,
         uncorrelated,
+        request_row,
     }
 }
 
@@ -2544,6 +2629,9 @@ pub(super) enum MemberMatch {
         compared: Vec<ComparedValue>,
         /// The sets declared helpers return that the row has to stay outside.
         outside: Vec<OutsideSet>,
+        /// Conjuncts each an `OR` of residuals, met where one of its arms is, which only a
+        /// row linked to no guarded row carries.
+        alternatives: Vec<Vec<ResidualPredicate>>,
     },
 }
 
@@ -2849,6 +2937,7 @@ fn extract_membership_columns_with_analysis<'db, DB: DatabaseLike>(
         .any(|analyzed| matches!(analyzed.analysis, MembershipEqAnalysis::UserColumn(..)));
     let mut request_values: Vec<ComparedValue> = Vec::new();
     let mut outside: Vec<OutsideSet> = Vec::new();
+    let mut alternatives: Vec<Vec<ResidualPredicate>> = Vec::new();
     // JOIN predicates provide correlation but do not enter the generated filter.
 
     // Process WHERE predicates (with extras).
@@ -2920,8 +3009,28 @@ fn extract_membership_columns_with_analysis<'db, DB: DatabaseLike>(
             scope,
             state,
             &session_zoned_columns,
-        )?;
-        extras.push(residual);
+        );
+        match residual {
+            Some(residual) => extras.push(residual),
+            // A row naming nobody keeps each arm of an `OR` as rows of their own.
+            None if !names_caller => alternatives.push(
+                lookup::split(&normalized_pred, BinaryOperator::Or)
+                    .into_iter()
+                    .map(|arm| {
+                        residual_admitted(
+                            &mut arm.clone(),
+                            db,
+                            registry,
+                            scope,
+                            state,
+                            &session_zoned_columns,
+                        )
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .filter(|arms| arms.len() > 1)?,
+            ),
+            None => return None,
+        }
     }
 
     // Also scan JOIN ON conditions for explicit FK correlation.
@@ -2977,6 +3086,11 @@ fn extract_membership_columns_with_analysis<'db, DB: DatabaseLike>(
         .first()
         .and_then(|compared| compared.value_columns.first())
         .cloned();
+    // Each arm of an alternative is a gate of its own, which only a test stated once for
+    // every guarded row carries.
+    if !alternatives.is_empty() && !correlated.is_empty() {
+        return None;
+    }
     let (user_column, member_match) = match (user_col, first_compared) {
         (Some(member), None) => member,
         (None, Some(first)) => (
@@ -2984,11 +3098,14 @@ fn extract_membership_columns_with_analysis<'db, DB: DatabaseLike>(
             MemberMatch::RequestValues {
                 compared: request_values,
                 outside,
+                alternatives,
             },
         ),
         _ => return None,
     };
-    if correlated.is_empty() {
+    // A row linked to no guarded row holds for every row alike, which only a row naming
+    // nobody states as a test of the request.
+    if correlated.is_empty() && !matches!(member_match, MemberMatch::RequestValues { .. }) {
         return None;
     }
 
