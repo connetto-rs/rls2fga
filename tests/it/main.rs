@@ -104,6 +104,7 @@ mod request_value_list_tests;
 mod resulting_row_parity_tests;
 mod resulting_type_tests;
 mod role_accessor_tests;
+mod role_forwarding_tests;
 mod role_keyword_tests;
 mod row_cap_tests;
 mod row_lookup_parity_tests;
