@@ -563,8 +563,14 @@ fn compared_key_refusal<DB: DatabaseLike>(
         PatternClass::P13UncorrelatedMembership(UncorrelatedMembership {
             member_table,
             user_column,
+            compared,
             ..
-        }) => check(member_table, user_column),
+        }) => check(member_table, user_column).or_else(|| {
+            compared
+                .iter()
+                .flat_map(|compared| &compared.value_columns)
+                .find_map(|column| check(member_table, column))
+        }),
         PatternClass::P19IndirectMembership(IndirectMembership {
             link_table,
             pairs,
@@ -1456,7 +1462,8 @@ fn classify_expansion<'db, DB: DatabaseLike>(
 }
 
 /// [`recognize_leaf`], or where it refuses an `EXISTS`, the `EXISTS` gated from beside it
-/// by the conjuncts no row of it decides, when that reading translates.
+/// by the conjuncts no row of it decides, or split on its first disjunctive conjunct, when
+/// that reading translates.
 ///
 /// Read only after the refusal, so every conjunct a membership already carries as a
 /// residual keeps that reading.
@@ -1476,9 +1483,36 @@ fn recognize_leaf_or_gated<'db, DB: DatabaseLike>(
     {
         return leaf;
     }
+    let classify = |rewritten: &Expr| {
+        Some(classify_expr_depth(
+            rewritten,
+            db,
+            registry,
+            table,
+            command,
+            depth + 1,
+            state,
+        ))
+        .filter(|reread| reread.confidence > ConfidenceLevel::D)
+    };
+    // The right arm is read only once the left one translated, so a refusal the split
+    // leaves standing stops at the first arm that keeps it.
+    let split = || {
+        let (left, right) = recognizers::exists_split_on_disjunction(expr)?;
+        let left = classify(&left)?;
+        let right = classify(&right)?;
+        let confidence = composite_confidence([&left, &right]);
+        Some(ClassifiedExpr {
+            pattern: PatternClass::P8Composite(Composite {
+                op: BoolOp::Or,
+                parts: vec![left, right],
+            }),
+            confidence,
+        })
+    };
     recognizers::exists_gated_beside(expr)
-        .map(|gated| classify_expr_depth(&gated, db, registry, table, command, depth + 1, state))
-        .filter(|beside| beside.confidence > ConfidenceLevel::D)
+        .and_then(|gated| classify(&gated))
+        .or_else(split)
         .or(leaf)
 }
 

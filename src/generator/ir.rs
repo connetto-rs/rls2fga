@@ -384,8 +384,8 @@ pub(crate) enum TupleSource {
     },
 
     /// A membership row as its own witness object: the member is the subject and the
-    /// row's own clock values ride the tuple, so the condition is evaluated per row
-    /// exactly as `EXISTS` is. Produces
+    /// row's own clock values and values compared with the request ride the tuple, so the
+    /// condition is evaluated per row exactly as `EXISTS` is. Produces
     /// `(share_type:identity, relation, user:user_col, condition, context)` per row.
     MembershipShareMembers {
         join_table: TableId,
@@ -398,6 +398,8 @@ pub(crate) enum TupleSource {
         /// condition, so two policies over one join table never collide their clocks.
         relation: RelationName,
         condition: ConditionName,
+        /// The comparisons with request values the condition makes beside the member.
+        compared: Vec<ShareComparison>,
         /// Residual filter on the membership row, requests excluded by the condition.
         extra_predicates: ResidualPredicates,
         /// Clock comparisons composed into the condition, one context column each.
@@ -785,6 +787,7 @@ pub(crate) enum TupleSourceKey<'a> {
         share_type: &'a TypeName,
         relation: &'a RelationName,
         condition: &'a ConditionName,
+        compared: ShareComparisonsKey<'a>,
         extra_predicates: ResidualSqlKey<'a>,
         context: &'a [GateContextColumn],
     },
@@ -1285,6 +1288,7 @@ impl TupleSource {
                 share_type,
                 relation,
                 condition,
+                compared,
                 extra_predicates,
                 context,
             } => TupleSourceKey::MembershipShareMembers {
@@ -1294,6 +1298,7 @@ impl TupleSource {
                 share_type,
                 relation,
                 condition,
+                compared: ShareComparisonsKey(compared),
                 // Its condition is not optional, so the request is always answered there.
                 extra_predicates: ResidualSqlKey::of(extra_predicates, Gated::Yes),
                 context,

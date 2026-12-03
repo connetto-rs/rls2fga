@@ -161,6 +161,14 @@ pub(super) fn announce_residual(
     });
 }
 
+/// A member row standing as its own object, so its condition is evaluated on that row.
+struct MembershipWitness {
+    condition: ConditionName,
+    context: Vec<GateContextColumn>,
+    identity_cols: Vec<ColumnName>,
+    compared: Vec<ShareComparison>,
+}
+
 /// A membership naming no column of the guarded table, which admits every row at once through a holder.
 pub(crate) fn emit_uncorrelated_membership<DB: DatabaseLike>(
     uncorrelated_membership: &UncorrelatedMembership,
@@ -173,6 +181,7 @@ pub(crate) fn emit_uncorrelated_membership<DB: DatabaseLike>(
     let UncorrelatedMembership {
         member_table,
         user_column,
+        compared,
         extra_predicates,
     } = uncorrelated_membership;
     let policy_name = ctx.policy_name;
@@ -199,42 +208,99 @@ pub(crate) fn emit_uncorrelated_membership<DB: DatabaseLike>(
         return deny_expr(table_plan);
     };
 
-    // Temporal comparisons on the member row move into the condition its member tuple
-    // names. Declared on this plan, referenced by name from wherever the member lives.
-    let gate = declare_temporal_condition(
-        extra_predicates,
-        member_table,
-        table_plan,
-        ctx.condition_parameters,
-        db,
-    );
     // Several member rows per user only where the user column covers no declared
     // identity, and then the clock must be evaluated per row.
     let rows_unique = row_uniquely_keys(member_table, &[user_column], db);
-    let witness = match &gate {
-        Some((condition, context)) if !rows_unique => {
-            if let Some(identity_cols) = resolve_row_identity(member_table, db) {
-                Some((condition.clone(), context.clone(), identity_cols))
-            } else if context.len() == 1 {
-                // A single carried value is a real row's value, so compressing the
-                // rows stays sound and at worst incomplete.
-                None
-            } else {
-                notes.push(TranslationNote::ExpressionRefused {
-                    policy: policy_name.to_string(),
-                    reason: format!(
-                        "the rows of '{member_table}' have no declared identity, and \
-                         several clock comparisons cannot be compressed into one \
-                         fact without mixing rows"
-                    ),
-                });
-                return deny_expr(table_plan);
+    let (gate, witness) = if compared.is_empty() {
+        // Temporal comparisons on the member row move into the condition its member tuple
+        // names. Declared on this plan, referenced by name from wherever the member lives.
+        let gate = declare_temporal_condition(
+            extra_predicates,
+            member_table,
+            table_plan,
+            ctx.condition_parameters,
+            db,
+        );
+        let witness = match &gate {
+            Some((condition, context)) if !rows_unique => {
+                if let Some(identity_cols) = resolve_row_identity(member_table, db) {
+                    Some(MembershipWitness {
+                        condition: condition.clone(),
+                        context: context.clone(),
+                        identity_cols,
+                        compared: Vec::new(),
+                    })
+                } else if context.len() == 1 {
+                    // A single carried value is a real row's value, so compressing the
+                    // rows stays sound and at worst incomplete.
+                    None
+                } else {
+                    notes.push(TranslationNote::ExpressionRefused {
+                        policy: policy_name.to_string(),
+                        reason: format!(
+                            "the rows of '{member_table}' have no declared identity, and \
+                             several clock comparisons cannot be compressed into one \
+                             fact without mixing rows"
+                        ),
+                    });
+                    return deny_expr(table_plan);
+                }
             }
-        }
-        _ => None,
+            _ => None,
+        };
+        (gate, witness)
+    } else {
+        // The request's values must meet the member on one row, so each row is its own
+        // witness carrying the values the condition compares.
+        let Some(identity_cols) = resolve_row_identity(member_table, db) else {
+            notes.push(TranslationNote::ExpressionRefused {
+                policy: policy_name.to_string(),
+                reason: format!(
+                    "the rows of '{member_table}' have no declared identity, so the values \
+                     compared with the request cannot be kept on the member's own row"
+                ),
+            });
+            return deny_expr(table_plan);
+        };
+        let compared: Vec<_> = compared
+            .iter()
+            .map(|compared| (compared.value_columns.as_slice(), &compared.source))
+            .collect();
+        let Some(ShareCondition {
+            spec,
+            compared,
+            temporal_context,
+        }) = share_condition(
+            &compared,
+            extra_predicates,
+            member_table,
+            ctx.condition_parameters,
+            db,
+        )
+        else {
+            notes.push(TranslationNote::ExpressionRefused {
+                policy: policy_name.to_string(),
+                reason: format!(
+                    "a clock comparison on '{member_table}' sits beside a condition the \
+                     request cannot complete"
+                ),
+            });
+            return deny_expr(table_plan);
+        };
+        let witness = MembershipWitness {
+            condition: declare_condition(table_plan, spec),
+            context: temporal_context,
+            identity_cols,
+            compared,
+        };
+        (None, Some(witness))
     };
 
-    announce_residual(extra_predicates, gate.is_some(), policy_name, notes);
+    let gated = gate.is_some()
+        || witness
+            .as_ref()
+            .is_some_and(|witness| !witness.context.is_empty());
+    announce_residual(extra_predicates, gated, policy_name, notes);
 
     // One holder per member source, never per table and never per policy: two
     // policies reading the same table may share, and two reading different
@@ -245,12 +311,19 @@ pub(crate) fn emit_uncorrelated_membership<DB: DatabaseLike>(
         clamp_relation_name(holder_type.to_string()),
         vec![DirectSubject::Type(holder_type.clone())],
     );
-    if let Some((condition, context, identity_cols)) = witness {
+    if let Some(MembershipWitness {
+        condition,
+        context,
+        identity_cols,
+        compared,
+    }) = witness
+    {
         let share_type = share_type_name(member_table, table_types);
         let member_rel = {
             let share_plan = all_types.entry(share_type.clone()).or_insert_with(|| {
                 TypePlan::new_with_well_known(share_type.clone(), &table_plan.well_known)
             });
+            let inputs = share_key_inputs(&compared, false);
             let key = membership_source_key(
                 member_table,
                 &identity_cols,
@@ -260,8 +333,8 @@ pub(crate) fn emit_uncorrelated_membership<DB: DatabaseLike>(
                     condition: &condition,
                     context: &context,
                     aggregate: false,
-                    clocked: true,
-                    inputs: &[],
+                    clocked: !context.is_empty(),
+                    inputs: &inputs,
                 }),
             );
             share_plan.membership_source_relation(
@@ -280,6 +353,7 @@ pub(crate) fn emit_uncorrelated_membership<DB: DatabaseLike>(
             share_type: share_type.clone(),
             relation: member_rel.clone(),
             condition,
+            compared,
             extra_predicates: extra_predicates.clone(),
             context,
         };
@@ -807,6 +881,7 @@ fn emit_membership<DB: DatabaseLike>(
             share_type: share_type.clone(),
             relation: member_rel.clone(),
             condition,
+            compared: Vec::new(),
             extra_predicates: extra_predicates.clone(),
             context,
         };
@@ -4120,6 +4195,139 @@ fn caller_grant_relation<DB: DatabaseLike>(
     Some(relation)
 }
 
+/// A condition holding where every comparison with the request holds on one row and the
+/// row meets the clock comparisons of its residual, with what its tuples carry.
+struct ShareCondition {
+    spec: ConditionSpec,
+    compared: Vec<ShareComparison>,
+    temporal_context: Vec<GateContextColumn>,
+}
+
+/// One condition parameter per comparison carries the row's value, compared with the one
+/// value its source carries, with one of the set's or, for a row of columns, with one of
+/// the set of rows' through the key its values join into. `None` where nothing is
+/// compared, which would admit everyone, or where the residual keeps its rows by a clock
+/// beside a conjunct neither the row nor the clock decides.
+fn share_condition<DB: DatabaseLike>(
+    compared: &[(&[ColumnName], &DeclaredSource)],
+    extra_predicates: &ResidualPredicates,
+    table: &TableId,
+    condition_parameters: &ConditionParameterAllocator,
+    db: &DB,
+) -> Option<ShareCondition> {
+    let mut namespace = condition_parameters.namespace(
+        compared
+            .iter()
+            .map(|(_, source)| source.condition_parameter()),
+    );
+    reserve_temporal_clocks(extra_predicates, condition_parameters, &mut namespace);
+    let mut comparisons = Vec::with_capacity(compared.len());
+    let mut spec: Option<ConditionSpec> = None;
+    for (columns, source) in compared {
+        let row_parameter = match columns {
+            [column] => namespace.allocate_row(column.as_str()),
+            _ => namespace.allocate_row(
+                &columns
+                    .iter()
+                    .map(ColumnName::as_str)
+                    .collect::<Vec<_>>()
+                    .join("_"),
+            ),
+        };
+        let request_parameter = source.condition_parameter();
+        let comparison = if source.is_list() {
+            RequestComparison::CallerSetHolds
+        } else {
+            RequestComparison::CallerValueEquals
+        };
+        let next = request_comparison_spec(&row_parameter, request_parameter, comparison);
+        spec = Some(match spec {
+            None => next,
+            Some(mut spec) => {
+                spec.expression = format!("{} && {}", spec.expression, next.expression);
+                spec.parameters.extend(next.parameters);
+                spec
+            }
+        });
+        comparisons.push(ShareComparison {
+            row_parameter: row_parameter.to_string(),
+            member_cols: columns.to_vec(),
+            row_fields: source
+                .row_fields()
+                .iter()
+                .map(|field| field.name.clone())
+                .collect(),
+            request_parameter: request_parameter.to_string(),
+            setting_key: source.setting_key().to_string(),
+            normalization: source.normalization(),
+            separator: source.separator().map(str::to_string),
+            comparison,
+        });
+    }
+    let mut spec = spec?;
+    let temporal = if extra_predicates.has_requests() {
+        temporal_gates(
+            extra_predicates,
+            table,
+            condition_parameters,
+            &mut namespace,
+            db,
+        )?
+    } else {
+        Vec::new()
+    };
+    for gate in &temporal {
+        spec.expression = format!("{} && {}", spec.expression, gate.fragment);
+        spec.parameters.extend([
+            (
+                gate.parameter.to_string(),
+                ConditionParameter::Stored(TIMESTAMP_PARAMETER_TYPE),
+            ),
+            gate.clock.declaration(),
+        ]);
+    }
+    Some(ShareCondition {
+        spec,
+        compared: comparisons,
+        temporal_context: temporal
+            .into_iter()
+            .map(|gate| GateContextColumn {
+                parameter: gate.parameter.to_string(),
+                column: gate.column,
+                witness: gate.witness,
+                monotone: gate.monotone,
+            })
+            .collect(),
+    })
+}
+
+/// What identifies `compared` in a membership source key. Where `first_keyed`, the first
+/// comparison's first column keys the source as its member column, and every other
+/// column names itself.
+fn share_key_inputs(compared: &[ShareComparison], first_keyed: bool) -> Vec<&str> {
+    let mut inputs = Vec::with_capacity(compared.len() * 6);
+    for (index, compared) in compared.iter().enumerate() {
+        let named = if first_keyed && index == 0 {
+            compared.member_cols.get(1..).unwrap_or_default()
+        } else {
+            compared.member_cols.as_slice()
+        };
+        inputs.extend(named.iter().map(ColumnName::as_str));
+        inputs.extend([
+            compared.row_parameter.as_str(),
+            compared.request_parameter.as_str(),
+            compared.setting_key.as_str(),
+            if compared.separator.is_some() {
+                "some"
+            } else {
+                "none"
+            },
+            compared.separator.as_deref().unwrap_or_default(),
+        ]);
+    }
+    inputs
+}
+
 /// The rows of a table admitting whoever presents the values the request compares with
 /// each row's, every comparison holding on the row, each with the one value its source
 /// carries, with one of the set's or, for a row of columns, with one of the set of rows'.
@@ -4133,14 +4341,10 @@ struct RequestShares<'a> {
 impl RequestShares<'_> {
     /// The relation of the table's share type admitting whoever presents a row's values,
     /// one per group of rows, with the table's row identity and its share type. `None`
-    /// where the table has no row identity.
+    /// where nothing is compared or the table has no row identity.
     ///
-    /// Each row is an object of its own, so one condition parameter per comparison carries
-    /// its value, and the condition holds where every comparison does on that row. A row
-    /// of columns compared with a set of rows carries the key its values join into, which
-    /// the caller lists for each row it presents. A group kept by the statement time
-    /// compares its row's bound with the request clock in the same condition, and a group
-    /// whose bound has no condition admits nobody.
+    /// Each row is an object of its own, so the condition [`share_condition`] states for
+    /// it is evaluated per row. A group whose clock bound has no condition admits nobody.
     fn gates<DB: DatabaseLike>(
         &self,
         groups: Vec<(String, ResidualPredicates)>,
@@ -4149,6 +4353,9 @@ impl RequestShares<'_> {
         all_types: &mut BTreeMap<TypeName, TypePlan>,
     ) -> Option<(Vec<ColumnName>, TypeName, Vec<RelationName>)> {
         let table = self.table;
+        if self.compared.is_empty() {
+            return None;
+        }
         let Some(identity_cols) = resolve_row_identity(table, ctx.db) else {
             skip_source_without_row_identity(table_plan, table, "request value shares", ctx.db);
             return None;
@@ -4159,115 +4366,23 @@ impl RequestShares<'_> {
         });
         let mut gates = Vec::with_capacity(groups.len());
         for (base, extra_predicates) in groups {
-            let mut namespace = ctx.condition_parameters.namespace(
-                self.compared
-                    .iter()
-                    .map(|(_, source)| source.condition_parameter()),
-            );
-            reserve_temporal_clocks(&extra_predicates, ctx.condition_parameters, &mut namespace);
-            let mut compared = Vec::with_capacity(self.compared.len());
-            let mut spec: Option<ConditionSpec> = None;
-            for (columns, source) in self.compared {
-                let row_parameter = match columns {
-                    [column] => namespace.allocate_row(column.as_str()),
-                    _ => namespace.allocate_row(
-                        &columns
-                            .iter()
-                            .map(ColumnName::as_str)
-                            .collect::<Vec<_>>()
-                            .join("_"),
-                    ),
-                };
-                let request_parameter = source.condition_parameter();
-                let comparison = if source.is_list() {
-                    RequestComparison::CallerSetHolds
-                } else {
-                    RequestComparison::CallerValueEquals
-                };
-                let next = request_comparison_spec(&row_parameter, request_parameter, comparison);
-                spec = Some(match spec {
-                    None => next,
-                    Some(mut spec) => {
-                        spec.expression = format!("{} && {}", spec.expression, next.expression);
-                        spec.parameters.extend(next.parameters);
-                        spec
-                    }
-                });
-                compared.push(ShareComparison {
-                    row_parameter: row_parameter.to_string(),
-                    member_cols: columns.to_vec(),
-                    row_fields: source
-                        .row_fields()
-                        .iter()
-                        .map(|field| field.name.clone())
-                        .collect(),
-                    request_parameter: request_parameter.to_string(),
-                    setting_key: source.setting_key().to_string(),
-                    normalization: source.normalization(),
-                    separator: source.separator().map(str::to_string),
-                    comparison,
-                });
-            }
-            // A share comparing nothing would admit everyone, which no grant arm means.
-            let (Some(mut spec), Some(first)) = (spec, compared.first()) else {
-                return None;
+            let Some(ShareCondition {
+                spec,
+                compared,
+                temporal_context,
+            }) = share_condition(
+                self.compared,
+                &extra_predicates,
+                table,
+                ctx.condition_parameters,
+                ctx.db,
+            )
+            else {
+                continue;
             };
-            let temporal = if extra_predicates.has_requests() {
-                let Some(temporal) = temporal_gates(
-                    &extra_predicates,
-                    table,
-                    ctx.condition_parameters,
-                    &mut namespace,
-                    ctx.db,
-                ) else {
-                    continue;
-                };
-                temporal
-            } else {
-                Vec::new()
-            };
-            for gate in &temporal {
-                spec.expression = format!("{} && {}", spec.expression, gate.fragment);
-                spec.parameters.extend([
-                    (
-                        gate.parameter.to_string(),
-                        ConditionParameter::Stored(TIMESTAMP_PARAMETER_TYPE),
-                    ),
-                    gate.clock.declaration(),
-                ]);
-            }
+            let first = compared.first()?;
             let condition = declare_condition(share_plan, spec);
-            let temporal_context: Vec<GateContextColumn> = temporal
-                .into_iter()
-                .map(|gate| GateContextColumn {
-                    parameter: gate.parameter.to_string(),
-                    column: gate.column,
-                    witness: gate.witness,
-                    monotone: gate.monotone,
-                })
-                .collect();
-            // The first comparison's first column keys the source as its member column, and
-            // every other column names itself.
-            let mut inputs = Vec::with_capacity(compared.len() * 6);
-            for (index, compared) in compared.iter().enumerate() {
-                let named = if index == 0 {
-                    compared.member_cols.get(1..).unwrap_or_default()
-                } else {
-                    compared.member_cols.as_slice()
-                };
-                inputs.extend(named.iter().map(ColumnName::as_str));
-                inputs.extend([
-                    compared.row_parameter.as_str(),
-                    compared.request_parameter.as_str(),
-                    compared.setting_key.as_str(),
-                    if compared.separator.is_some() {
-                        "some"
-                    } else {
-                        "none"
-                    },
-                    compared.separator.as_deref().unwrap_or_default(),
-                ]);
-            }
+            let inputs = share_key_inputs(&compared, true);
             let key = membership_source_key(
                 table,
                 &identity_cols,

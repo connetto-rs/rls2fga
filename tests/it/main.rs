@@ -101,6 +101,8 @@ mod request_gate_recipe_parity_tests;
 mod request_gate_tests;
 mod request_principal_tests;
 mod request_value_list_tests;
+mod request_wide_consent_parity_tests;
+mod request_wide_consent_tests;
 mod resulting_row_parity_tests;
 mod resulting_type_tests;
 mod role_accessor_tests;

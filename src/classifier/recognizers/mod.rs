@@ -74,7 +74,6 @@ pub(crate) use session::{
     caller_set, caller_set_in_subquery, lowered_value, refused_absence_tests,
     refused_emptied_reads, row_valued_set, sole_projection, undeclared_set_reads,
 };
-pub(crate) use subquery::exists_gated_beside;
 pub(crate) use subquery::owner_key_of;
 pub use subquery::recognize_p19_indirect_membership;
 pub(crate) use subquery::session_zoned_columns;
@@ -82,6 +81,7 @@ pub(crate) use subquery::{
     diagnose_p31_referring_rows, diagnose_p4_membership_ambiguity,
     diagnose_p5_parent_inheritance_ambiguity,
 };
+pub(crate) use subquery::{exists_gated_beside, exists_split_on_disjunction};
 pub(crate) use subquery::{projected_call_select, projected_select};
 pub use subquery::{
     recognize_p31_referring_rows, recognize_p4, recognize_p4_in_subquery, recognize_p5,

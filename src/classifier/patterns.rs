@@ -468,6 +468,10 @@ pub struct UncorrelatedMembership {
     pub member_table: TableId,
     /// Column of that table holding the member.
     pub user_column: ColumnName,
+    /// Columns of the member's own row compared with values the request carries beside
+    /// the caller, every comparison holding on that one row, in the order the subquery
+    /// writes them.
+    pub compared: Vec<ComparedValue>,
     /// Any further condition the membership row has to satisfy, structured
     /// where a row image alone decides it.
     pub extra_predicates: ResidualPredicates,

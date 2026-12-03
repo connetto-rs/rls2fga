@@ -2061,8 +2061,9 @@ fn note_request_contracts(plan: &TypePlan, notes: &mut Vec<TranslationNote>) {
                     *normalization,
                 ));
             }
-            // A share row's gate states one for each comparison it makes.
-            TupleSource::RequestShareGate { compared, .. } => {
+            // A share row's gate, and a witness row's, states one for each comparison it makes.
+            TupleSource::RequestShareGate { compared, .. }
+            | TupleSource::MembershipShareMembers { compared, .. } => {
                 contracts.extend(compared.iter().map(|compared| {
                     (
                         compared.request_parameter.clone(),

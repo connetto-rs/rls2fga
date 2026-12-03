@@ -478,7 +478,8 @@ fn caller_gates(source: &TupleSource) -> Vec<CallerGate> {
             request_parameter: request_parameter.clone(),
             comparison: *comparison,
         }],
-        TupleSource::RequestShareGate { compared, .. } => compared
+        TupleSource::RequestShareGate { compared, .. }
+        | TupleSource::MembershipShareMembers { compared, .. } => compared
             .iter()
             .map(|compared| CallerGate {
                 context_key: compared.row_parameter.clone(),

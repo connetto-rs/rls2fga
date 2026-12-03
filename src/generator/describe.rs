@@ -15,7 +15,7 @@ use crate::classifier::patterns::{
 };
 use crate::generator::db_lookup::{column_compares_bytewise, column_kind, list_element_kind};
 use crate::generator::identity::encode_part;
-use crate::generator::ir::{TupleSource, SINGLETON_OBJECT_KEY};
+use crate::generator::ir::{ShareComparison, TupleSource, SINGLETON_OBJECT_KEY};
 use crate::generator::tuple_generator::{quote_sql_identifier, resolve_bridge_columns, TupleQuery};
 use crate::generator::well_known::{member_relation, WellKnownTypes, HOLDER_OBJECT_ID};
 use crate::parser::sql_parser::DatabaseLike;
@@ -256,6 +256,41 @@ fn carry_context_column<DB: DatabaseLike>(
             rendering: ContextRendering::Json,
         },
     });
+}
+
+/// Carries each value of `table`'s row compared with the request into the record context
+/// under its row parameter, every column it reads guarded against NULL once.
+fn carry_compared_values<DB: DatabaseLike>(
+    table: &TableId,
+    compared: &[ShareComparison],
+    db: &DB,
+    guards: &mut Vec<Guard>,
+    entries: &mut Vec<RecordContextEntry>,
+) {
+    for comparison in compared {
+        let value = match comparison.member_cols.as_slice() {
+            [column] if !comparison.keys_a_row() => ContextSource::Cell {
+                value: value_column(table, column, db),
+                rendering: ContextRendering::SqlText,
+            },
+            columns => ContextSource::Key(
+                columns
+                    .iter()
+                    .map(|column| value_column(table, column, db))
+                    .collect(),
+            ),
+        };
+        entries.push(RecordContextEntry {
+            key: comparison.row_parameter.clone(),
+            value,
+        });
+        for column in &comparison.member_cols {
+            let guard = not_null(table, column, db);
+            if !guards.contains(&guard) {
+                guards.push(guard);
+            }
+        }
+    }
 }
 
 fn is_true<DB: DatabaseLike>(table: &TableId, column: &ColumnName, db: &DB) -> Guard {
@@ -870,31 +905,7 @@ pub(crate) fn describe_tuple_source<DB: DatabaseLike>(
         } => {
             let mut entries = Vec::with_capacity(compared.len() + temporal_context.len());
             let mut guards = Vec::with_capacity(compared.len());
-            for comparison in compared {
-                let value = match comparison.member_cols.as_slice() {
-                    [column] if !comparison.keys_a_row() => ContextSource::Cell {
-                        value: value_column(join_table, column, db),
-                        rendering: ContextRendering::SqlText,
-                    },
-                    columns => ContextSource::Key(
-                        columns
-                            .iter()
-                            .map(|column| value_column(join_table, column, db))
-                            .collect(),
-                    ),
-                };
-                entries.push(RecordContextEntry {
-                    key: comparison.row_parameter.clone(),
-                    value,
-                });
-                for column in &comparison.member_cols {
-                    // Two comparisons may read one column, which needs one guard.
-                    let guard = not_null(join_table, column, db);
-                    if !guards.contains(&guard) {
-                        guards.push(guard);
-                    }
-                }
-            }
+            carry_compared_values(join_table, compared, db, &mut guards, &mut entries);
             if temporal_context.is_empty() {
                 let Some(residual) = residual_guards(join_table, extra_predicates, db) else {
                     let predicate = extra_predicates.sql().unwrap_or_default();
@@ -954,7 +965,8 @@ pub(crate) fn describe_tuple_source<DB: DatabaseLike>(
         }
 
         // One record per membership row: the object is the row's own witness, the
-        // subject the member it names, and its clock values travel in the context.
+        // subject the member it names, and the values its condition reads travel in the
+        // context. A residual only SQL can evaluate leaves the shape joined.
         TupleSource::MembershipShareMembers {
             join_table,
             identity_cols,
@@ -962,17 +974,40 @@ pub(crate) fn describe_tuple_source<DB: DatabaseLike>(
             share_type,
             relation,
             condition,
+            compared,
             extra_predicates,
             context,
         } => {
             let mut guards = vec![not_null(join_table, user_col, db)];
-            guards.extend(
-                extra_predicates
-                    .row_guards()
-                    .into_iter()
-                    .filter_map(|guard| guard_from_residual(join_table, guard, db)),
-            );
-            let mut entries = Vec::with_capacity(context.len());
+            let mut entries = Vec::with_capacity(compared.len() + context.len());
+            carry_compared_values(join_table, compared, db, &mut guards, &mut entries);
+            if context.is_empty() {
+                let Some(residual) = residual_guards(join_table, extra_predicates, db) else {
+                    let predicate = extra_predicates.sql().unwrap_or_default();
+                    return Some(residual_description(
+                        rendered(query)?,
+                        join_table,
+                        identity_cols,
+                        extra_predicates,
+                        ReplayScope::Object {
+                            object_type: share_type.clone(),
+                            relations: vec![relation.clone()],
+                        },
+                        format!(
+                            "the membership row carries a residual predicate only SQL can \
+                             evaluate: {predicate}"
+                        ),
+                    ));
+                };
+                guards.extend(residual);
+            } else {
+                guards.extend(
+                    extra_predicates
+                        .row_guards()
+                        .into_iter()
+                        .filter_map(|guard| guard_from_residual(join_table, guard, db)),
+                );
+            }
             for gate in context {
                 carry_context_column(
                     join_table,

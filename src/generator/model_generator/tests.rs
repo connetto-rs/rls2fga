@@ -2242,6 +2242,7 @@ fn a_witness_membership_source_carries_its_condition() {
         share_type: TypeName::canonicalized("members_share"),
         relation: RelationName::canonicalized("member"),
         condition: ConditionName::canonicalized("when_valid"),
+        compared: Vec::new(),
         extra_predicates: ResidualPredicates::default(),
         context: Vec::new(),
     };

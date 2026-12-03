@@ -958,6 +958,64 @@ pub(crate) fn exists_gated_beside(expr: &Expr) -> Option<Expr> {
     })
 }
 
+/// `EXISTS (SELECT ... WHERE kept AND (left OR right))` as the two arms `EXISTS (SELECT ...
+/// WHERE kept AND left)` and `EXISTS (SELECT ... WHERE kept AND right)`, split on the first
+/// conjunct that is a disjunction, of which the original holds where either does.
+///
+/// A row meets the filter exactly where it meets one of the two, so the reading is exact
+/// for a subquery read as the plain set of its rows that yields none when its filter
+/// keeps none. `None` where no conjunct is a disjunction.
+pub(crate) fn exists_split_on_disjunction(expr: &Expr) -> Option<(Expr, Expr)> {
+    let Expr::Exists {
+        subquery,
+        negated: false,
+    } = expr
+    else {
+        return None;
+    };
+    let select = readable_exists_select(expr)?;
+    if !yields_no_row_when_empty(subquery) {
+        return None;
+    }
+    let mut conjuncts = Vec::new();
+    flatten_and_predicates(select.selection.as_ref()?, &mut conjuncts);
+    let (position, left, right) =
+        conjuncts
+            .iter()
+            .enumerate()
+            .find_map(|(position, conjunct)| match conjunct {
+                Expr::BinaryOp {
+                    left,
+                    op: BinaryOperator::Or,
+                    right,
+                } => Some((position, left.as_ref(), right.as_ref())),
+                _ => None,
+            })?;
+    let arm = |disjunct: &Expr| {
+        let mut narrowed = subquery.clone();
+        if let SetExpr::Select(select) = narrowed.body.as_mut() {
+            select.selection = combine_predicates_with_and(
+                conjuncts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, conjunct)| {
+                        if index == position {
+                            disjunct.clone()
+                        } else {
+                            (*conjunct).clone()
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        Expr::Exists {
+            subquery: narrowed,
+            negated: false,
+        }
+    };
+    Some((arm(left), arm(right)))
+}
+
 /// Whether `expr` names no column anywhere, its subqueries included.
 fn names_no_column(expr: &Expr) -> bool {
     struct Columns;
@@ -1438,14 +1496,21 @@ fn classify_membership_select<'db, DB: DatabaseLike>(
         MembershipSelectAnalysis::Uncorrelated {
             member_table,
             user_column,
+            compared,
             extra_predicates,
         } => Some(ClassifiedExpr {
+            // A field taken out of a declared document is indirection, which caps at B.
+            confidence: compared
+                .iter()
+                .map(|compared| session::grade(&compared.source))
+                .min()
+                .unwrap_or(ConfidenceLevel::A),
             pattern: PatternClass::P13UncorrelatedMembership(UncorrelatedMembership {
                 member_table: resolve_table_id(db, &member_table)?,
                 user_column,
+                compared,
                 extra_predicates,
             }),
-            confidence: ConfidenceLevel::A,
         }),
         MembershipSelectAnalysis::AmbiguousMultiple
         | MembershipSelectAnalysis::AmbiguousNoUniqueJoin
@@ -1480,6 +1545,7 @@ enum MembershipSelectAnalysis {
     Uncorrelated {
         member_table: String,
         user_column: ColumnName,
+        compared: Vec<ComparedValue>,
         extra_predicates: ResidualPredicates,
     },
     /// The equalities pair several columns, and the pairing names no single parent
@@ -1662,8 +1728,9 @@ fn type_carries_a_zone(data_type: &str) -> bool {
 /// of the guarded table.
 ///
 /// Every refusal here matters, because the translation grants the whole table at once:
-/// exactly one source with no joins, exactly one comparison against the caller, and
-/// nothing reaching outside that one table. Anything else stays refused.
+/// exactly one source with no joins, exactly one comparison against the caller, any
+/// number against values the request carries on that same row, and nothing reaching
+/// outside that one table. Anything else stays refused.
 fn analyze_uncorrelated_membership<'db, DB: DatabaseLike>(
     select: &Select,
     db: &'db DB,
@@ -1689,6 +1756,7 @@ fn analyze_uncorrelated_membership<'db, DB: DatabaseLike>(
     select.selection.as_ref()?;
 
     let mut user_column: Option<ColumnName> = None;
+    let mut compared: Vec<ComparedValue> = Vec::new();
     let mut extras: Vec<ResidualPredicate> = Vec::new();
     for analyzed in predicates {
         let predicate = analyzed.predicate;
@@ -1699,18 +1767,14 @@ fn analyze_uncorrelated_membership<'db, DB: DatabaseLike>(
                 user_column = Some(column.clone());
                 continue;
             }
-            // A second caller comparison, a link to the outer row, or a join column
-            // all mean this is not the shape. So does a column holding a grant rather
-            // than a person, since granting the whole table to whoever appears in it
-            // needs the rows to name people.
-            //
-            // That last case is a second line rather than the one that refuses today:
-            // the caller reaches here only when the subquery references the caller, and
-            // a declared set is not the caller, so the shape stops earlier. Kept so a
-            // widening of that entry condition cannot turn grant keys into users, and
-            // pinned by `an_uncorrelated_subquery_testing_a_declared_set_is_refused`.
+            MembershipEqAnalysis::RequestValue(value) => {
+                if !compared.contains(value) {
+                    compared.push(value.clone());
+                }
+                continue;
+            }
+            // A second caller, a correlation, or a column holding a grant rather than a person.
             MembershipEqAnalysis::UserColumn(..)
-            | MembershipEqAnalysis::RequestValue(_)
             | MembershipEqAnalysis::FkCandidate { .. }
             | MembershipEqAnalysis::OuterCorrelation => return None,
             MembershipEqAnalysis::NotRelevant => {}
@@ -1741,6 +1805,7 @@ fn analyze_uncorrelated_membership<'db, DB: DatabaseLike>(
     Some(MembershipSelectAnalysis::Uncorrelated {
         member_table: source.table_name.clone(),
         user_column: user_column?,
+        compared,
         extra_predicates: ResidualPredicates::new(extras),
     })
 }

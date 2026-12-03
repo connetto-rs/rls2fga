@@ -1494,6 +1494,7 @@ pub(crate) fn render_tuple_source_inner<DB: DatabaseLike>(
             share_type,
             relation,
             condition,
+            compared,
             extra_predicates,
             context,
         } => {
@@ -1502,12 +1503,37 @@ pub(crate) fn render_tuple_source_inner<DB: DatabaseLike>(
             let user_col_sql = quote_sql_identifier(user_col.as_str());
             let object_sql = typed_name_sql(share_type, identity_parts.iter().map(String::as_str));
             let subject_sql = typed_name_sql(&well_known.user, [user_col_sql.as_str()]);
-            let base = identity_parts
+            let mut base = identity_parts
                 .iter()
                 .map(|part| format!("{part} IS NOT NULL"))
                 .chain([format!("{user_col_sql} IS NOT NULL")])
                 .collect::<Vec<_>>()
                 .join(" AND ");
+            let mut context_sql = String::new();
+            for comparison in compared {
+                let member_cols_sql: Vec<String> = comparison
+                    .member_cols
+                    .iter()
+                    .map(|column| quote_sql_identifier(column.as_str()))
+                    .collect();
+                for (column, column_sql) in comparison.member_cols.iter().zip(&member_cols_sql) {
+                    if !identity_cols.contains(column) && column != user_col {
+                        let _ = write!(base, " AND {column_sql} IS NOT NULL");
+                    }
+                }
+                let value_sql = match member_cols_sql.as_slice() {
+                    [column_sql] if !comparison.keys_a_row() => format!("{column_sql}::text"),
+                    columns_sql => encode_identity_sql(columns_sql.iter().map(String::as_str)),
+                };
+                if !context_sql.is_empty() {
+                    context_sql.push_str(", ");
+                }
+                let _ = write!(
+                    context_sql,
+                    "{}, {value_sql}",
+                    quote_sql_string_literal(&comparison.row_parameter)
+                );
+            }
             let guards = join_row_is_nameable(
                 &base,
                 &object_sql,
@@ -1517,15 +1543,14 @@ pub(crate) fn render_tuple_source_inner<DB: DatabaseLike>(
                 core::slice::from_ref(user_col),
                 names,
             );
-            let mut context_sql = String::new();
             let mut clauses: Vec<String> = extra_predicates
                 .sql_excluding_requests()
                 .into_iter()
                 .collect();
-            for (index, column) in context.iter().enumerate() {
+            for column in context {
                 let column_sql = quote_sql_identifier(column.column.as_str());
                 let key_sql = quote_sql_string_literal(&column.parameter);
-                if index > 0 {
+                if !context_sql.is_empty() {
                     context_sql.push_str(", ");
                 }
                 let _ = write!(context_sql, "{key_sql}, {column_sql}");
