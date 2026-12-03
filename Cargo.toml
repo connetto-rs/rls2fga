@@ -18,7 +18,7 @@ default = ["std"]
 # `output::formatter`). Also forwards `std`/stack-overflow
 # protection to the parser dependencies. Disable for a `no_std` + `alloc`
 # build of the parse/classify/generate pipeline.
-std = ["rls2fga-types/std", "sqlparser/std", "sqlparser/recursive-protection", "sql-traits/std", "sqlparser-canonicalize/std", "serde/std", "serde_json/std"]
+std = ["rls2fga-types/std", "sqlparser/std", "sqlparser/recursive-protection", "sql-traits/std", "sqlparser-canonicalize/std", "serde/std", "serde_json/std", "rlsish/std"]
 # Writes a generated model to a running `OpenFGA` server, over a client the caller
 # built. Off by default: everything else here needs no server, no async runtime and
 # no gRPC stack.
@@ -33,6 +33,8 @@ sqlparser = { version = "0.64", default-features = false, features = ["serde", "
 sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false, features = ["canonicalize"] }
 sqlparser-canonicalize = { git = "https://github.com/connetto-rs/sqlparser-canonicalize", branch = "main", default-features = false }
 sqlparser-expr-eval = { git = "https://github.com/connetto-rs/sqlparser-expr-eval", branch = "main", default-features = false }
+# Names the session a request describes, the same value rlsish's judgement takes.
+rlsish = { git = "https://github.com/connetto-rs/rlsish", branch = "main", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc", "arbitrary_precision"] }
 # Only the model write calls it, behind `client`.

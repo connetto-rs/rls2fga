@@ -291,13 +291,11 @@ fn requests(
                     let value = database.normalize(normalization.function, &normalization.text)?;
                     normalized.insert(normalization.parameter, value);
                 }
-                Asking::new(translation.request(
-                    &caller.role,
-                    &caller.settings,
-                    &normalized,
-                    at,
-                    &zone,
-                )?)
+                let session = rlsish::Request {
+                    role: caller.role.clone(),
+                    settings: caller.settings.clone(),
+                };
+                Asking::new(translation.request(&session, &normalized, at, &zone)?)
             })();
             (caller.name.clone(), request)
         })

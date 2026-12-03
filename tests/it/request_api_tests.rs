@@ -52,21 +52,25 @@ fn translation() -> Translation {
         .expect("the schema translates")
 }
 
-fn settings(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
-    entries
-        .iter()
-        .map(|(name, text)| ((*name).to_string(), (*text).to_string()))
-        .collect()
+/// The acting role's session, setting each of `entries`.
+fn session(entries: &[(&str, &str)]) -> rlsish::Request {
+    rlsish::Request {
+        role: ACTING_ROLE.to_owned(),
+        settings: entries
+            .iter()
+            .map(|(name, text)| ((*name).to_string(), (*text).to_string()))
+            .collect(),
+    }
 }
 
 fn request(
     translation: &Translation,
-    settings: &BTreeMap<String, String>,
+    session: &rlsish::Request,
     normalized: &BTreeMap<String, String>,
 ) -> Result<rls2fga::request::Request, RequestError> {
     let at = PgTimestampTz::parse("2026-03-29 12:00+02", InputContext::new()).expect("an instant");
     let zone = PgTimeZone::parse("UTC").expect("a time zone");
-    translation.request(ACTING_ROLE, settings, normalized, at, &zone)
+    translation.request(session, normalized, at, &zone)
 }
 
 fn docs() -> TableId {
@@ -88,11 +92,7 @@ fn a_set_postgres_cannot_read_fails_the_request() {
         ("app.links", "[1]", "a JSON array of objects"),
     ] {
         assert_eq!(
-            request(
-                &translation,
-                &settings(&[(setting, text)]),
-                &BTreeMap::new()
-            ),
+            request(&translation, &session(&[(setting, text)]), &BTreeMap::new()),
             Err(RequestError::Malformed {
                 setting: setting.into(),
                 expected,
@@ -109,7 +109,7 @@ fn a_set_reads_from_text_and_from_a_token_field() {
     let translation = translation();
     let request = request(
         &translation,
-        &settings(&[
+        &session(&[
             ("app.teams", ""),
             (
                 "request.jwt.claims",
@@ -141,8 +141,8 @@ fn a_set_reads_from_text_and_from_a_token_field() {
 #[test]
 fn a_lowered_setting_carries_the_value_the_database_computes() {
     let translation = translation();
-    let settings = settings(&[("app.verified_email", "Grace@Example.COM")]);
-    let normalizations = translation.request_normalizations(&settings);
+    let session = session(&[("app.verified_email", "Grace@Example.COM")]);
+    let normalizations = translation.request_normalizations(&session.settings);
     let [Normalization {
         parameter,
         function: RequestNormalization::Lower,
@@ -153,13 +153,13 @@ fn a_lowered_setting_carries_the_value_the_database_computes() {
     };
     assert_eq!(text, "Grace@Example.COM");
     assert_eq!(
-        request(&translation, &settings, &BTreeMap::new()),
+        request(&translation, &session, &BTreeMap::new()),
         Err(RequestError::MissingNormalization {
             parameter: parameter.clone(),
         })
     );
     let normalized = [(parameter.clone(), "grace@example.com".to_string())].into();
-    let request = request(&translation, &settings, &normalized).expect("the request builds");
+    let request = request(&translation, &session, &normalized).expect("the request builds");
     assert_eq!(
         request.context["settings"][parameter.as_str()],
         json!("grace@example.com")
