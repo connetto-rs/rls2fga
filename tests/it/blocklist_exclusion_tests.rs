@@ -1038,9 +1038,6 @@ mod parity {
                        UNION ALL SELECT 'timed_blocks:' || id FROM timed_blocks
                      ) AS helper",
                 );
-                for principal in &mut case.principals {
-                    principal.carries_request_time = true;
-                }
                 if from_rows {
                     case = case.loading_from_rows();
                 }

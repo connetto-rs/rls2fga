@@ -202,8 +202,8 @@ impl TableRef {
 }
 
 impl TableId {
-    /// Build an identity from stored names, treating an absent schema as `public`.
-    #[doc(hidden)]
+    /// Build an identity from the names `PostgreSQL` stores, treating an absent schema as
+    /// `public`.
     pub fn from_stored(schema: Option<String>, name: String) -> Self {
         Self {
             schema: schema.filter(|schema| schema != "public"),
@@ -690,9 +690,7 @@ fn is_reserved_cel_identifier(name: &str) -> bool {
 pub struct ColumnName(String);
 
 impl ColumnName {
-    /// Take a name the fold already decided.
-    ///
-    #[doc(hidden)]
+    /// A column named as `PostgreSQL` stores it, an unquoted identifier folded to lowercase.
     pub fn from_stored(name: impl Into<String>) -> Self {
         Self(name.into())
     }

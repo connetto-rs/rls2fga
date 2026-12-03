@@ -36,21 +36,22 @@ use diesel::result::Error as DieselError;
 use openfga_client::client::OpenFgaServiceClient;
 use serde_json::Value;
 use sql_traits::parity::{
-    identifier, Answer, Caller, Case, EngineAnswer, MissingKeyColumn, RecordedAnswer, Shape, Table,
-    Write,
+    identifier, Answer, Case, EngineAnswer, MissingKeyColumn, RecordedAnswer, Shape, Table, Write,
 };
 use sql_traits::prelude::Deployment;
+use sql_values::postgres::{PgTimeZone, PgTimestampTz, TimeZoneError};
 
 pub use database::Database;
-use model::{Model, RowProbe, Verdict};
+use model::{Asking, Model, RowProbe};
 
 use crate::client::WriteModelError;
 use crate::generator::model_generator::PlanningError;
 use crate::generator::tuple_generator::TupleRowError;
 use crate::parser::sql_parser::{parse_schema, SchemaError};
-use crate::translator::TranslatorBuilder;
+use crate::request::{JudgementError, RequestError, Verdict};
+use crate::translator::{Translation, TranslatorBuilder};
 use crate::types::{
-    ActionStatement, ColumnCommand, ColumnName, ConfidenceLevel, RecordError, ViewPath,
+    ActionStatement, ColumnCommand, ColumnName, ConfidenceLevel, RecordError, TableId, ViewPath,
 };
 
 /// One row a caller's statement reaches, to be answered.
@@ -174,30 +175,18 @@ enum ProbeError {
     UnknownStatement(String),
     #[error("the statement reaches no row {0}")]
     UnreachedRow(String),
-    #[error("the translation has no row naming for {0}")]
-    NoRowNaming(String),
-    #[error("the translation reports no privileges of acting role {0} on the table")]
-    NoPrivileges(String),
-    #[error("the row has no OpenFGA object name")]
-    Unnamed,
-    #[error("the translation has no {0:?} answer")]
-    NoAnswer(ActionStatement),
-    #[error("the statement reaches no stored row")]
-    NoStoredRow,
-    #[error("the statement produces no resulting row")]
-    NoResultingRow,
-    #[error("the translation names no resulting row for the judgement")]
-    NoResultingNaming,
-    #[error("the statement touches no {0:?} columns")]
-    NoColumns(ColumnCommand),
-    #[error("unsupported action answer {0}")]
-    Unsupported(String),
-    #[error("the deployment declares no caller setting")]
-    NoCallerSetting,
-    #[error("caller {caller} does not set {setting}")]
-    UnsetSetting { caller: String, setting: String },
-    #[error("the row does not render")]
-    Record(#[from] RecordError),
+    #[error(transparent)]
+    Judgement(#[from] JudgementError),
+    #[error("the caller's request")]
+    Request(#[from] RequestError),
+    #[error("the database's time zone")]
+    TimeZone(#[from] TimeZoneError),
+    #[error("normalizing a setting in the case's database")]
+    Normalize(#[from] DieselError),
+    #[error("reading the case's database clock: {0}")]
+    Clock(String),
+    #[error("the database's clock lies outside the timestamps rls2fga holds")]
+    ClockRange,
     #[error("the check context is not a protobuf struct")]
     Context(#[from] serde_json::Error),
     #[error("the check failed")]
@@ -253,9 +242,10 @@ pub async fn replay(
         seeded.insert(table.name.as_str(), rows);
     }
     let statements = statements(case, &seeded, outputs.translation().view_paths(), database)?;
+    let requests = requests(case, outputs.translation(), database);
     let mut service = OpenFgaServiceClient::connect(openfga_url.to_owned()).await?;
-    let model = Model::create(&mut service, &case.name, deployment, outputs, database).await?;
-    let answers = answer(&model, case, &statements, probes).await;
+    let model = Model::create(&mut service, &case.name, outputs, database).await?;
+    let answers = answer(&model, case, &statements, &requests, probes).await;
     model.delete(&mut service).await?;
     Ok(Replay { refusal, answers })
 }
@@ -272,15 +262,46 @@ impl Probe {
 }
 
 /// Translate the schema at confidence B under `deployment`.
-fn translate(
-    case: &Case,
-    deployment: &Deployment,
-) -> Result<crate::translator::Translation, Untranslatable> {
+fn translate(case: &Case, deployment: &Deployment) -> Result<Translation, Untranslatable> {
     let parsed = parse_schema(&case.schema)?;
     Ok(TranslatorBuilder::new(deployment.clone())
         .with_min_confidence(ConfidenceLevel::B)
         .build()
         .translate(&parsed)?)
+}
+
+/// Every caller's request, made at the instant and in the `TimeZone` the case's database
+/// reads, with each normalization its settings need computed by that database.
+fn requests(
+    case: &Case,
+    translation: &Translation,
+    database: &mut Database,
+) -> BTreeMap<String, Result<Asking, ProbeError>> {
+    let clock = database.clock().map_err(|error| error.to_string());
+    case.config
+        .callers
+        .iter()
+        .map(|caller| {
+            let request = (|| {
+                let (micros, zone) = clock.clone().map_err(ProbeError::Clock)?;
+                let at = PgTimestampTz::from_pg_micros(micros).ok_or(ProbeError::ClockRange)?;
+                let zone = PgTimeZone::parse(&zone)?;
+                let mut normalized = BTreeMap::new();
+                for normalization in translation.request_normalizations(&caller.settings) {
+                    let value = database.normalize(normalization.function, &normalization.text)?;
+                    normalized.insert(normalization.parameter, value);
+                }
+                Asking::new(translation.request(
+                    &caller.role,
+                    &caller.settings,
+                    &normalized,
+                    at,
+                    &zone,
+                )?)
+            })();
+            (caller.name.clone(), request)
+        })
+        .collect()
 }
 
 /// One statement a caller can run and every row it reaches.
@@ -437,6 +458,7 @@ async fn answer(
     model: &Model,
     case: &Case,
     statements: &BTreeMap<String, Statement<'_>>,
+    requests: &BTreeMap<String, Result<Asking, ProbeError>>,
     probes: impl IntoIterator<Item = Probe>,
 ) -> Vec<EngineAnswer> {
     let mut asked: BTreeMap<(&str, &str), Vec<(&str, Answer)>> = BTreeMap::new();
@@ -455,8 +477,9 @@ async fn answer(
                 let rows = match asked.entry((caller.name.as_str(), text.as_str())) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
-                        let rows = statement_answers(model, caller, statement).await;
-                        entry.insert(rows)
+                        let asking = &requests[&caller.name];
+                        entry
+                            .insert(statement_answers(model, &caller.role, asking, statement).await)
                     }
                 };
                 rows.iter().find(|(row, _)| *row == probe.row).map_or_else(
@@ -470,30 +493,36 @@ async fn answer(
     answers
 }
 
-/// The model's answer for every row `statement` reaches when `caller` runs it.
+/// The model's answer for every row `statement` reaches when a caller acting as `role` and
+/// making `asking` runs it.
 ///
 /// A caller whose acting role lacks a privilege the statement needs fails it before any
 /// row, as `PostgreSQL` does, a read with its error and a write with its SQLSTATE. Else a
+/// request that cannot be built fails every row, and else a
 /// row whose stored row passes while the row it would produce fails aborts the statement,
 /// which denies every row of it.
 async fn statement_answers<'a>(
     model: &Model,
-    caller: &Caller,
+    role: &str,
+    asking: &Result<Asking, ProbeError>,
     statement: &'a Statement<'_>,
 ) -> Vec<(&'a str, Answer)> {
-    let refused = match model.privileged(
-        &statement.table.name,
-        caller,
-        statement.action,
-        &statement.columns,
-    ) {
+    let translation = model.outputs().translation();
+    let judgement = table_id(translation, &statement.table.name)
+        .ok_or_else(|| JudgementError::NoRowNaming(statement.table.name.clone()))
+        .and_then(|table| translation.judgement(table, statement.action, &statement.columns));
+    let judgement = match judgement {
+        Ok(judgement) => judgement,
+        Err(error) => return statement.failed(&ProbeError::from(error)),
+    };
+    let refused = match judgement.privileged(role) {
         Ok(true) => None,
         Ok(false) if statement.writes => Some(Answer::Rejected(INSUFFICIENT_PRIVILEGE.into())),
         Ok(false) => Some(Answer::Error(format!(
             "permission denied for table {}",
             statement.table.name
         ))),
-        Err(error) => Some(failed(&error)),
+        Err(error) => Some(failed(&ProbeError::from(error))),
     };
     if let Some(answer) = refused {
         return statement
@@ -502,18 +531,17 @@ async fn statement_answers<'a>(
             .map(|target| (target.row.as_str(), answer.clone()))
             .collect();
     }
+    let asking = match asking {
+        Ok(asking) => asking,
+        Err(error) => return statement.failed(error),
+    };
     let mut verdicts = Vec::with_capacity(statement.rows.len());
     for target in &statement.rows {
         let probe = RowProbe {
             existing: target.existing,
             resulting: target.resulting.as_ref(),
-            columns: &statement.columns,
         };
-        verdicts.push(
-            model
-                .permits(&statement.table.name, caller, statement.action, &probe)
-                .await,
-        );
+        verdicts.push(model.permits(&judgement, asking, &probe).await);
     }
     let aborted = verdicts
         .iter()
@@ -533,6 +561,28 @@ async fn statement_answers<'a>(
             (target.row.as_str(), answer)
         })
         .collect()
+}
+
+/// The table or view running with its owner's rights the translation names `name`, the
+/// case spelling each by its unqualified name.
+fn table_id<'t>(translation: &'t Translation, name: &str) -> Option<&'t TableId> {
+    translation
+        .row_naming()
+        .iter()
+        .map(|naming| &naming.table)
+        .chain(translation.view_paths().iter().map(|path| &path.view))
+        .find(|table| table.name() == name)
+}
+
+impl Statement<'_> {
+    /// Every row the statement reaches, answered with `error`.
+    fn failed(&self, error: &dyn core::error::Error) -> Vec<(&str, Answer)> {
+        let answer = failed(error);
+        self.rows
+            .iter()
+            .map(|target| (target.row.as_str(), answer.clone()))
+            .collect()
+    }
 }
 
 const INSUFFICIENT_PRIVILEGE: &str = "42501";

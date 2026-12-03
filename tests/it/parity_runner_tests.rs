@@ -995,8 +995,8 @@ GRANT SELECT ON open_memo, private_memo, windowed_memo TO memo_a, memo_b;
             "INSERT INTO windowed_memo(id, posted_at, note) VALUES ('w-in', now() - interval '1 hour', 'recent'), ('w-out', now() - interval '2 days', 'old')",
         ],
         vec![
-            Principal::with_setting("memo_a", "memo_a", "app.user_id", "memo_a").with_clock(),
-            Principal::with_setting("memo_b", "memo_b", "app.user_id", "memo_b").with_clock(),
+            Principal::with_setting("memo_a", "memo_a", "app.user_id", "memo_a"),
+            Principal::with_setting("memo_b", "memo_b", "app.user_id", "memo_b"),
         ],
     )
     .after(&["CREATE ROLE memo_a LOGIN; CREATE ROLE memo_b LOGIN"])
@@ -1258,9 +1258,12 @@ async fn the_runner_agrees_on_direct_ownership(cluster: Arc<Cluster>) {
 async fn one_user_acting_as_two_callers_is_asked_as_that_user(cluster: Arc<Cluster>) {
     let mut case = ownership_case();
     case.name = "runner-one-user-two-callers".to_string();
-    case.principals.push(
-        Principal::with_setting("alice-again", "alice", "app.user_id", "alice").acting_for("alice"),
-    );
+    case.principals.push(Principal::with_setting(
+        "alice-again",
+        "alice",
+        "app.user_id",
+        "alice",
+    ));
     let run = support::parity::run(&cluster, &case).await;
     for subject in ["alice", "alice-again"] {
         support::parity::assert_postgres(
@@ -1391,8 +1394,7 @@ async fn a_set_split_on_an_undeclared_delimiter_shows_nothing(cluster: Arc<Clust
 
 /// The same policy, its delimiter declared, translates to what `PostgreSQL` shows.
 async fn a_set_split_on_the_declared_delimiter_agrees(cluster: Arc<Cluster>) {
-    let mut holder = Principal::as_role("alice", "app_reader")
-        .with_context(serde_json::json!({ "app_subjects": ["alice", "bob"] }));
+    let mut holder = Principal::as_role("alice", "app_reader");
     holder
         .session
         .push(("app.subjects".to_string(), "alice;bob".to_string()));
@@ -2095,7 +2097,7 @@ CREATE POLICY p ON docs FOR SELECT USING (expires_at > app.now());
              GRANT USAGE ON SCHEMA app TO alice;
              GRANT SELECT ON docs TO alice",
         ],
-        vec![Principal::as_role("alice", "alice").with_clock()],
+        vec![Principal::as_role("alice", "alice")],
     )
     .unobservable(
         "docs",
@@ -2598,7 +2600,7 @@ async fn rows_naming_the_guarded_row_admit_it_through_their_own_read(cluster: Ar
         let principals = callers
             .iter()
             .map(|(subject, email)| {
-                let mut principal = Principal::as_role(subject, "app_reader").with_clock();
+                let mut principal = Principal::as_role(subject, "app_reader");
                 if let Some(email) = email {
                     principal
                         .session
@@ -3272,7 +3274,7 @@ CREATE POLICY dated_unexpired ON dated_docs FOR SELECT USING (expires_on > now()
             "CREATE ROLE app_user LOGIN;
              GRANT SELECT ON zoned_docs, dated_docs TO app_user",
         ],
-        vec![Principal::as_role("app_user", "app_user").with_clock()],
+        vec![Principal::as_role("app_user", "app_user")],
     );
     let run = support::parity::run_disclosing(&cluster, &case).await;
     for (object, visible) in [
@@ -3976,20 +3978,9 @@ async fn a_membership_row_compared_to_the_caller_twice_denies_either_half(cluste
 /// rule load bearing: `jsonb_array_elements_text` yields a JSON number as its text, so a
 /// model shipping the number unrendered answers differently.
 async fn a_token_claim_list_grants_by_membership(cluster: Arc<Cluster>) {
-    /// The caller's claim, as the token's jsonb and as the condition's list.
-    ///
-    /// The list is what `jsonb_array_elements_text` would produce, so a number renders as
-    /// its text. An absent claim sends the empty list, and its read raises.
+    /// The caller's claim, as the token's jsonb. An absent claim's read raises.
     fn bearer(subject: &str, teams: &[serde_json::Value]) -> Principal {
-        let rendered: Vec<String> = teams
-            .iter()
-            .map(|team| match team {
-                serde_json::Value::String(text) => text.clone(),
-                other => other.to_string(),
-            })
-            .collect();
-        let mut principal = Principal::as_role(subject, "app_reader")
-            .with_context(serde_json::json!({ "request_jwt_claims_teams": rendered }));
+        let mut principal = Principal::as_role(subject, "app_reader");
         if subject == "unset" {
             return principal.reading_an_unset_setting();
         }
@@ -4210,13 +4201,12 @@ async fn a_missing_session_setting_is_not_a_denial(cluster: Arc<Cluster>) {
          INSERT INTO reports (id, team_id) VALUES (1, 'team-a')",
         "CREATE ROLE app_reader LOGIN; GRANT SELECT ON documents, reports TO app_reader",
     ];
-    let empty = || serde_json::json!({ "request_jwt_claims_teams": [] });
     // The same caller twice: once silently misconfigured, once declaring the raise.
     let planted = ParityCase::from_fixture(
         "runner-missing-setting",
         "token_claim_set",
         &seed,
-        vec![Principal::as_role("nobody", "app_reader").with_context(empty())],
+        vec![Principal::as_role("nobody", "app_reader")],
     );
     let shared = Arc::clone(&cluster);
     let failure = tokio::spawn(async move {
@@ -4230,9 +4220,7 @@ async fn a_missing_session_setting_is_not_a_denial(cluster: Arc<Cluster>) {
 
     // Declared, yet the setting is there: the claim is stale and has to fail too.
     let stale_principal = {
-        let mut principal = Principal::as_role("nobody", "app_reader")
-            .with_context(empty())
-            .reading_an_unset_setting();
+        let mut principal = Principal::as_role("nobody", "app_reader").reading_an_unset_setting();
         principal.session.push((
             "request.jwt.claims".to_string(),
             serde_json::json!({ "teams": [] }).to_string(),
@@ -4255,8 +4243,7 @@ async fn a_missing_session_setting_is_not_a_denial(cluster: Arc<Cluster>) {
         "a caller declaring a raise whose read succeeds has to fail the case"
     );
 
-    let mut bearer = Principal::as_role("bearer", "app_reader")
-        .with_context(serde_json::json!({ "request_jwt_claims_teams": ["team-a"] }));
+    let mut bearer = Principal::as_role("bearer", "app_reader");
     bearer.session.push((
         "request.jwt.claims".to_string(),
         serde_json::json!({ "teams": ["team-a"] }).to_string(),
@@ -4266,9 +4253,7 @@ async fn a_missing_session_setting_is_not_a_denial(cluster: Arc<Cluster>) {
         "token_claim_set",
         &seed,
         vec![
-            Principal::as_role("nobody", "app_reader")
-                .with_context(empty())
-                .reading_an_unset_setting(),
+            Principal::as_role("nobody", "app_reader").reading_an_unset_setting(),
             bearer,
         ],
     );
@@ -4291,8 +4276,7 @@ fn caller_and_subjects() -> Vec<SessionSetting> {
 
 /// A caller identified by `app.user_id` and holding `keys` as `app.subjects`, logged in as `login`.
 fn user_holder(subject: &str, login: &str, keys: &[&str]) -> Principal {
-    let mut principal = Principal::with_setting(subject, login, "app.user_id", subject)
-        .with_context(serde_json::json!({ "app_subjects": keys }));
+    let mut principal = Principal::with_setting(subject, login, "app.user_id", subject);
     principal
         .session
         .push(("app.subjects".to_string(), keys.join(",")));
@@ -4301,7 +4285,7 @@ fn user_holder(subject: &str, login: &str, keys: &[&str]) -> Principal {
 
 /// A caller identified by `app.user_id` and holding `keys` as `app.subjects`.
 fn key_holder(subject: &str, keys: &[&str]) -> Principal {
-    user_holder(subject, "app_reader", keys).with_clock()
+    user_holder(subject, "app_reader", keys)
 }
 
 /// Ported from `request_time_condition_parity_postgres18_and_openfga`.
@@ -4328,7 +4312,7 @@ CREATE POLICY docs_unexpired ON docs FOR SELECT USING ("Foo" > now());
                  ('d-null', 'text', NULL)",
             "CREATE ROLE app_user LOGIN; GRANT SELECT ON docs TO app_user",
         ],
-        vec![Principal::as_role("app_user", "app_user").with_clock()],
+        vec![Principal::as_role("app_user", "app_user")],
     )
     .also_at(
         "1 year",
@@ -4376,7 +4360,7 @@ CREATE POLICY docs_grace ON docs FOR SELECT USING (expires_at > now() - interval
                  ('g-null', NULL)",
             "CREATE ROLE app_user LOGIN; GRANT SELECT ON docs TO app_user",
         ],
-        vec![Principal::as_role("app_user", "app_user").with_clock()],
+        vec![Principal::as_role("app_user", "app_user")],
     )
     // Twenty five days on, not a year: the fresh row expired twenty days ago and the
     // thirty day window still admits it, while the graced row has fallen out of it. Both
@@ -4438,7 +4422,7 @@ CREATE POLICY docs_window ON docs FOR SELECT USING (expires_at > now() - interva
                  ('w-outside', now() - interval '24 hours 30 minutes')",
             "CREATE ROLE app_user LOGIN; GRANT SELECT ON docs TO app_user",
         ],
-        vec![Principal::as_role("app_user", "app_user").with_clock()],
+        vec![Principal::as_role("app_user", "app_user")],
     );
     let run = support::parity::run(&cluster, &case).await;
     for (object, visible) in [
@@ -4620,8 +4604,8 @@ CREATE POLICY docs_p ON docs FOR SELECT USING (
              GRANT SELECT ON docs, doc_shares TO alice, bob",
         ],
         vec![
-            Principal::with_setting("alice", "alice", "app.user_id", "alice").with_clock(),
-            Principal::with_setting("bob", "bob", "app.user_id", "bob").with_clock(),
+            Principal::with_setting("alice", "alice", "app.user_id", "alice"),
+            Principal::with_setting("bob", "bob", "app.user_id", "bob"),
         ],
     )
     .also_at(
@@ -4683,8 +4667,8 @@ CREATE POLICY memos_p ON memos FOR SELECT USING (
              GRANT SELECT ON memos, reviewers TO alice, bob",
         ],
         vec![
-            Principal::with_setting("alice", "alice", "app.user_id", "alice").with_clock(),
-            Principal::with_setting("bob", "bob", "app.user_id", "bob").with_clock(),
+            Principal::with_setting("alice", "alice", "app.user_id", "alice"),
+            Principal::with_setting("bob", "bob", "app.user_id", "bob"),
         ],
     )
     .also_at(
@@ -4723,8 +4707,7 @@ fn subjects_only() -> Vec<SessionSetting> {
 
 /// A caller identified only by the keys it holds as `app.subjects`.
 fn subject_holder(subject: &str, keys: &[&str]) -> Principal {
-    let mut principal = Principal::as_role(subject, "app_reader")
-        .with_context(serde_json::json!({ "app_subjects": keys }));
+    let mut principal = Principal::as_role(subject, "app_reader");
     principal
         .session
         .push(("app.subjects".to_string(), keys.join(",")));
@@ -4858,7 +4841,7 @@ CREATE POLICY visible_now ON embargoes FOR SELECT TO PUBLIC USING (at > now());
                  ('e-lifted', now() - interval '1 day')",
             "CREATE ROLE app_user LOGIN; GRANT SELECT ON campaigns, embargoes TO app_user",
         ],
-        vec![Principal::as_role("app_user", "app_user").with_clock()],
+        vec![Principal::as_role("app_user", "app_user")],
     )
     .also_at(
         "1 year",
@@ -4950,7 +4933,7 @@ async fn two_viewers_of_one_paper_load_and_union(cluster: Arc<Cluster>) {
 /// Two shares of one paper, each carrying its own deadline, so one viewer's expiry must
 /// not take the other's grant with it.
 async fn two_expiring_viewers_of_one_paper_gate_independently(cluster: Arc<Cluster>) {
-    let holder = |subject: &str| subject_holder(subject, &[subject]).with_clock();
+    let holder = |subject: &str| subject_holder(subject, &[subject]);
     let case = ParityCase::reading(
         "runner-two-expiring-viewers",
         r"
@@ -5054,8 +5037,8 @@ CREATE POLICY docs_p ON docs FOR SELECT USING (
              GRANT SELECT ON docs, members TO bob, carol",
         ],
         vec![
-            Principal::with_setting("bob", "bob", "app.user_id", "bob").with_clock(),
-            Principal::with_setting("carol", "carol", "app.user_id", "carol").with_clock(),
+            Principal::with_setting("bob", "bob", "app.user_id", "bob"),
+            Principal::with_setting("carol", "carol", "app.user_id", "carol"),
         ],
     );
     let run = support::parity::run(&cluster, &case).await;
@@ -5103,7 +5086,7 @@ CREATE POLICY readings_visible ON readings FOR SELECT TO PUBLIC USING (starts_at
                  (8, 10, now() + interval '1 day')",
             "CREATE ROLE app_user LOGIN; GRANT SELECT ON readings TO app_user",
         ],
-        vec![Principal::as_role("app_user", "app_user").with_clock()],
+        vec![Principal::as_role("app_user", "app_user")],
     )
     .loading_from_rows()
     // A year back, not on: this guard admits more as time passes, so a later instant
@@ -5508,7 +5491,7 @@ CREATE POLICY docs_deadline ON docs FOR SELECT
                  ('d-after', '2026-01-01 13:00+00')",
             "CREATE ROLE app_user LOGIN; GRANT SELECT ON docs TO app_user",
         ],
-        vec![Principal::as_role("app_user", "app_user").with_clock()],
+        vec![Principal::as_role("app_user", "app_user")],
     );
     let run = support::parity::run(&cluster, &case).await;
     for (object, visible) in [
@@ -6204,9 +6187,9 @@ async fn a_witness_link_and_a_caller_set_gate_do_not_share_a_tupleset(cluster: A
             "CREATE ROLE app_reader LOGIN; GRANT SELECT ON ALL TABLES IN SCHEMA public TO app_reader",
         ],
         vec![
-            user_holder("alice", "app_reader", &["alice"]).with_clock(),
-            user_holder("bob", "app_reader", &["bob"]).with_clock(),
-            user_holder("carol", "app_reader", &["carol"]).with_clock(),
+            user_holder("alice", "app_reader", &["alice"]),
+            user_holder("bob", "app_reader", &["bob"]),
+            user_holder("carol", "app_reader", &["carol"]),
         ],
     )
     .with_settings(caller_and_subjects());
@@ -6397,8 +6380,7 @@ CREATE POLICY docs_delete ON docs FOR DELETE USING (
             "app_reader",
             "app.user_id",
             "expired_member",
-        )
-        .with_clock()],
+        )],
     );
     let run = support::parity::run(&cluster, &case).await;
     for (statement, allowed) in [

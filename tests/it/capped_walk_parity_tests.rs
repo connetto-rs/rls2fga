@@ -102,7 +102,7 @@ fn resource(prefix: &str, suffix: &str) -> String {
 }
 
 fn acting(member: &str, installation: Option<&str>) -> Principal {
-    let mut principal = Principal::as_role(member, "app_reader").with_clock();
+    let mut principal = Principal::as_role(member, "app_reader");
     principal
         .session
         .push(("app.user_id".into(), member.into()));

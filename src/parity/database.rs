@@ -14,19 +14,29 @@ use diesel::{
     pg::PgConnection,
     prelude::*,
     result::Error as DieselError,
-    sql_types::{Jsonb, Text},
+    sql_types::{BigInt, Jsonb, Text},
 };
 use serde_json::Value;
 use sql_traits::parity::{identifier, Case};
 use sqlparser::{ast::Statement, dialect::PostgreSqlDialect, parser::Parser};
 
 use super::ParityError;
+use crate::types::RequestNormalization;
 
 /// One row as `to_jsonb` prints it.
 #[derive(QueryableByName)]
 pub(super) struct JsonbRow {
     #[diesel(sql_type = Jsonb)]
     pub(super) row: Value,
+}
+
+/// The database's clock and `TimeZone`.
+#[derive(QueryableByName)]
+struct Clock {
+    #[diesel(sql_type = BigInt)]
+    micros: i64,
+    #[diesel(sql_type = Text)]
+    zone: String,
 }
 
 diesel::table! {
@@ -38,6 +48,7 @@ diesel::table! {
 #[diesel::declare_sql_function]
 extern "SQL" {
     fn current_setting(name: Text) -> Text;
+    fn lower(value: Text) -> Text;
 }
 
 /// A fresh PostgreSQL 18 database holding one case's roles, `schema.sql` and `seed.sql`,
@@ -145,6 +156,38 @@ impl Database {
                 .map(|row| row.row)
                 .collect(),
         )
+    }
+
+    /// The instant the database's clock reads, in microseconds since 2000-01-01 UTC, and
+    /// the `TimeZone` its sessions run in.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database's error when the query fails.
+    pub(super) fn clock(&mut self) -> Result<(i64, String), DieselError> {
+        let clock: Clock = diesel::sql_query(
+            "SELECT ((extract(epoch FROM now()) - 946684800) * 1000000)::int8 AS micros, \
+             current_setting('TimeZone') AS zone",
+        )
+        .get_result(&mut self.connection)?;
+        Ok((clock.micros, clock.zone))
+    }
+
+    /// What `function` returns for `text` under the database's own collation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database's error when the query fails.
+    pub(super) fn normalize(
+        &mut self,
+        function: RequestNormalization,
+        text: &str,
+    ) -> Result<String, DieselError> {
+        match function {
+            RequestNormalization::Lower => {
+                diesel::select(lower(text)).get_result(&mut self.connection)
+            }
+        }
     }
 
     /// The row the table owner's `statement` returns, rolled back.

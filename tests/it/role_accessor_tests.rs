@@ -341,7 +341,6 @@ mod parity {
         let cluster = Cluster::start().await;
         let principal = |subject: &str, role: &str| {
             Principal::with_setting(subject, "reader", "request.jwt.claim.role", role)
-                .with_context(serde_json::json!({ "request_jwt_claim_role": role }))
         };
         let case = ParityCase::reading(
             "role-accessor-setting",

@@ -85,6 +85,9 @@ pub mod output;
 pub mod parity;
 /// SQL schema parsing and function body analysis.
 pub mod parser;
+/// What one `PostgreSQL` request contributes to every `OpenFGA` check, and the checks
+/// deciding one row of a statement.
+pub mod request;
 /// Compiling one subscription filter, rather than a whole schema's policies.
 pub mod term;
 /// High-level builder/facade for classification and `OpenFGA` translation.

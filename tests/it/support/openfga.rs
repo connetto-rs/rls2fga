@@ -5,7 +5,6 @@ use openfga_client::client::{
     ReadAuthorizationModelRequest, TupleKey, TupleKeyWithoutCondition,
 };
 use openfga_client::tonic::transport::Channel;
-use rls2fga::types::RequestPrincipal;
 
 pub(crate) type GrpcClient = OpenFgaServiceClient<Channel>;
 
@@ -67,14 +66,31 @@ pub(crate) fn record_tuple(record: &rls2fga::types::Record) -> TupleKey {
     }
 }
 
-/// Check as a request acting as the suite's acting role.
+/// Check as a request acting as the suite's acting role, which only a subject of the
+/// caller type states, since `pg_role#usage` admits no other.
 pub(crate) async fn check_allowed(
     client: &OpenFgaClient<Channel>,
     user: &str,
     relation: &str,
     object: &str,
 ) -> bool {
-    check_allowed_with_context(client, user, relation, object, serde_json::json!({})).await
+    let is_caller = user
+        .split_once(':')
+        .is_some_and(|(type_name, _)| type_name == rls2fga::generator::well_known::USER_TYPE);
+    let acting = if is_caller {
+        vec![acting_kind(user, super::deployment::ACTING_ROLE)]
+    } else {
+        Vec::new()
+    };
+    check(
+        client,
+        user,
+        relation,
+        object,
+        acting,
+        serde_json::json!({}),
+    )
+    .await
 }
 
 /// The contextual tuple stating that `user` acts as the role `kind`, which every check
@@ -158,76 +174,37 @@ pub(crate) fn make_conditional_tuple(
     }
 }
 
-/// Check with a request context, which is where a condition's remaining parameters
-/// come from, as a request acting as the suite's acting role.
-pub(crate) async fn check_allowed_with_context(
+/// Ask `row_check` as `request` makes it, with the request's facts beside the check's own.
+pub(crate) async fn check_requested(
     client: &OpenFgaClient<Channel>,
-    user: &str,
-    relation: &str,
-    object: &str,
-    context: serde_json::Value,
+    request: &rls2fga::request::Request,
+    row_check: &rls2fga::request::RowCheck,
 ) -> bool {
-    check_as(
+    let contextual = request
+        .contextual
+        .iter()
+        .chain(&row_check.contextual)
+        .map(record_tuple)
+        .collect();
+    check(
         client,
-        super::deployment::ACTING_ROLE,
-        &[],
-        user,
-        relation,
-        object,
-        context,
-        Vec::new(),
+        &request.user,
+        row_check.relation.as_str(),
+        &row_check.object,
+        contextual,
+        serde_json::Value::Object(request.context.clone()),
     )
     .await
 }
 
-/// The contextual tuples stating that `user` acts for each of `principals` whose identity
-/// the check's `settings` map carries.
-fn acting_for(
-    user: &str,
-    principals: &[RequestPrincipal],
-    context: &serde_json::Value,
-) -> Vec<TupleKey> {
-    principals
-        .iter()
-        .filter_map(|principal| {
-            let identity = context
-                .get("settings")?
-                .get(&principal.request_parameter)?
-                .as_str()?;
-            Some(make_tuple(
-                &principal.object(identity),
-                principal.relation.as_str(),
-                user,
-            ))
-        })
-        .collect()
-}
-
-/// Check with a request context as a request acting as the role `kind` and for each of
-/// `principals` the context carries. Only a subject of the caller type states a kind or a
-/// principal, since `pg_role#usage` and a principal's relation admit no other. `carried`
-/// are the facts the check states beside those, which a row no store holds needs.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is one part of the OpenFGA check request"
-)]
-pub(crate) async fn check_as(
+async fn check(
     client: &OpenFgaClient<Channel>,
-    kind: &str,
-    principals: &[RequestPrincipal],
     user: &str,
     relation: &str,
     object: &str,
+    contextual: Vec<TupleKey>,
     context: serde_json::Value,
-    mut carried: Vec<TupleKey>,
 ) -> bool {
-    let is_caller = user
-        .split_once(':')
-        .is_some_and(|(type_name, _)| type_name == rls2fga::generator::well_known::USER_TYPE);
-    if is_caller {
-        carried.extend(acting_for(user, principals, &context));
-        carried.push(acting_kind(user, kind));
-    }
     client
         .check(
             TupleKeyWithoutCondition {
@@ -235,7 +212,7 @@ pub(crate) async fn check_as(
                 relation: relation.to_string(),
                 object: object.to_string(),
             },
-            carried,
+            contextual,
             to_struct(context),
             false,
         )

@@ -5,7 +5,6 @@
 use core::fmt::Write as _;
 use core::time::Duration;
 
-use rls2fga::types::identity::encode_identity;
 use rls2fga::types::ActionStatement;
 use sqlparser::ast::DataType;
 
@@ -655,7 +654,7 @@ async fn a_blocklist_reselecting_the_units_a_walk_up_reached_agrees_with_postgre
 /// A request acting as `subject`, through `installation` where it names one, the empty
 /// string standing for a pooled connection that once carried one.
 fn acting(subject: &str, caller: Option<&str>, installation: Option<&str>) -> Principal {
-    let mut principal = Principal::as_role(subject, "app_reader").with_clock();
+    let mut principal = Principal::as_role(subject, "app_reader");
     for (setting, value) in [
         ("app.user_id", caller),
         ("app.installation_id", installation),
@@ -796,8 +795,8 @@ fn spared_blocks_case(loading_from_rows: bool) -> ParityCase {
         ],
         vec![
             acting("alice", Some("alice"), None),
-            acting("alice_via_i1", Some("alice"), Some("i1")).acting_for("alice"),
-            acting("alice_pooled", Some("alice"), Some("")).acting_for("alice"),
+            acting("alice_via_i1", Some("alice"), Some("i1")),
+            acting("alice_pooled", Some("alice"), Some("")),
             acting("bob", Some("bob"), None),
         ],
     )
@@ -852,8 +851,7 @@ const REQUEST_HELPERS: &str = r#"{
 /// A caller presenting `links` through `installation`, `None` leaving it unset.
 fn presenting(subject: &str, links: &[&str], installation: Option<&str>) -> Principal {
     let mut principal =
-        Principal::with_setting(subject, "app_reader", "app.link_ids", &links.join(","))
-            .with_context(serde_json::json!({ "app_link_ids": links }));
+        Principal::with_setting(subject, "app_reader", "app.link_ids", &links.join(","));
     if let Some(installation) = installation {
         principal
             .session
@@ -935,21 +933,9 @@ const PRESENTED_ROWS_HELPERS: &str = r#"{
     "authz.presented_links": { "kind": "declared_helper" }
 }"#;
 
-/// A caller whose `app.link_rows` holds `rows`, `None` leaving it unset, its checks
-/// listing the key of each row holding both fields as text, in the declared field order.
+/// A caller whose `app.link_rows` holds `rows`, `None` leaving it unset.
 fn presenting_rows(subject: &str, rows: Option<serde_json::Value>) -> Principal {
-    let keys: Vec<String> = rows
-        .iter()
-        .filter_map(serde_json::Value::as_array)
-        .flatten()
-        .filter_map(|row| {
-            let namespace = row.get("namespace_id")?.as_str()?;
-            let id = row.get("id")?.as_str()?;
-            Some(encode_identity([namespace, id]))
-        })
-        .collect();
-    let mut principal = Principal::with_setting(subject, "app_reader", "app.user_id", subject)
-        .with_context(serde_json::json!({ "app_link_rows": keys }));
+    let mut principal = Principal::with_setting(subject, "app_reader", "app.user_id", subject);
     if let Some(rows) = rows {
         principal
             .session
@@ -1269,13 +1255,10 @@ USING ((id, 'organization') IN (SELECT * FROM authz.capped_kinds()));
 ";
 
 /// `O1` holds a permission for `(na, ix)`, `O2` for `(na, iy)` and `(nb, ix)` on two
-/// rows, and `O3` for `(nc, ix)`. The request context carries the namespace set as a list,
-/// empty where the caller set none.
+/// rows, and `O3` for `(nc, ix)`.
 fn namespace_set_pairs_case(loading_from_rows: bool) -> ParityCase {
     let acting = |subject: &str, installation: Option<(&[&str], &str)>| {
-        let namespaces = installation.map_or(&[][..], |(namespaces, _)| namespaces);
-        let mut principal = Principal::with_setting(subject, "app_reader", "app.user_id", subject)
-            .with_context(serde_json::json!({ "app_installation_namespaces": namespaces }));
+        let mut principal = Principal::with_setting(subject, "app_reader", "app.user_id", subject);
         if let Some((namespaces, id)) = installation {
             principal.session.extend([
                 ("app.installation_namespaces".into(), namespaces.join(",")),
@@ -1362,8 +1345,7 @@ const ACTING_INSTALLATION: &str = "00000000-0000-0000-0000-0000000000c3";
 /// A request as `subject` carrying the caller `caller`, through `installation` where it
 /// names one, the empty string standing for a pooled connection that once carried one.
 fn calling(subject: &str, caller: &str, installation: Option<&str>) -> Principal {
-    let mut principal =
-        Principal::with_setting(subject, "app_reader", "app.user_id", caller).acting_for(caller);
+    let mut principal = Principal::with_setting(subject, "app_reader", "app.user_id", caller);
     if let Some(installation) = installation {
         principal
             .session
@@ -1858,7 +1840,7 @@ fn expiring_case(loading_from_rows: bool) -> ParityCase {
         ],
         ["alice", "bob", "carol", "dave", "erin"]
             .into_iter()
-            .map(|subject| caller(subject).with_clock())
+            .map(caller)
             .collect(),
     )
     .with_settings([support::deployment::caller("app.user_id")])
@@ -1932,11 +1914,7 @@ fn invitations_case(loading_from_rows: bool) -> ParityCase {
     let principals = INVITEES
         .iter()
         .map(|(subject, email, links)| {
-            let mut principal = Principal::as_role(subject, "app_reader")
-                .with_context(serde_json::json!({
-                    "app_link_ids": links.split(',').filter(|link| !link.is_empty()).collect::<Vec<_>>()
-                }))
-                .with_clock();
+            let mut principal = Principal::as_role(subject, "app_reader");
             if let Some(email) = email {
                 principal
                     .session
@@ -2088,10 +2066,7 @@ fn repeated_expiry_case(loading_from_rows: bool) -> ParityCase {
              REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM PUBLIC;
              GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app_reader",
         ],
-        ["bob", "frank", "erin"]
-            .into_iter()
-            .map(|subject| caller(subject).with_clock())
-            .collect(),
+        ["bob", "frank", "erin"].into_iter().map(caller).collect(),
     )
     .with_settings([support::deployment::caller("app.user_id")])
     .with_registry(EXPIRING_HELPERS)
@@ -2199,10 +2174,7 @@ fn expiring_grantees_case(arms: GranteeArms, loading_from_rows: bool) -> ParityC
              REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM PUBLIC;
              GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app_reader",
         ],
-        EXPIRING_GRANTEE_CALLERS
-            .into_iter()
-            .map(|subject| caller(subject).with_clock())
-            .collect(),
+        EXPIRING_GRANTEE_CALLERS.into_iter().map(caller).collect(),
     )
     .with_settings([support::deployment::caller("app.user_id")])
     .with_registry(GRANTEE_HELPERS)
@@ -3784,7 +3756,7 @@ fn pair_walk_case(name: &str, schema: &str, registry: &str, loading_from_rows: b
         ],
         PAIR_WALKERS
             .iter()
-            .map(|walker| caller(walker).with_clock())
+            .map(|walker| caller(walker))
             .chain([Principal::as_role("anonymous", "app_reader")])
             .collect(),
     )

@@ -205,7 +205,7 @@ async fn probes_outside_the_case() {
 }
 
 /// A case naming what its database does not hold is no replay, and a caller missing the
-/// identity setting answers an error rather than a verdict.
+/// identity setting is asked as a subject owning no row.
 #[tokio::test]
 #[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
 async fn a_case_its_database_contradicts_is_not_replayed() {
@@ -256,7 +256,80 @@ async fn a_case_its_database_contradicts_is_not_replayed() {
     let mut anonymous = case;
     anonymous.config.callers[0].settings.remove("app.user_id");
     let answered = replayed(&cluster, &anonymous, vec![probe("alice", "docs:1", id)]).await;
-    assert!(error_text(&answered.answers[0].answer).contains("does not set app.user_id"));
+    assert_eq!(answered.answers[0].answer, Answer::Hidden);
+}
+
+const INVITATIONS_SCHEMA: &str = "
+CREATE ROLE app_reader NOLOGIN;
+CREATE TABLE invitations (id INTEGER PRIMARY KEY,
+  email TEXT NOT NULL CHECK (email = lower(email)), team TEXT NOT NULL);
+ALTER TABLE invitations ENABLE ROW LEVEL SECURITY;
+GRANT SELECT ON invitations TO app_reader;
+CREATE POLICY invitee ON invitations FOR SELECT
+  USING (email = lower(NULLIF(current_setting('app.verified_email', true), '')));
+CREATE POLICY team ON invitations FOR SELECT
+  USING (team IN (SELECT jsonb_array_elements_text(current_setting('app.teams', true)::jsonb)));
+";
+
+const INVITATIONS_CALLERS: &str = r#"
+[[settings]]
+name = "app.user_id"
+value = { caller = "text" }
+
+[[settings]]
+name = "app.verified_email"
+value = { scalar = "text" }
+may_be_unset = true
+
+[[settings]]
+name = "app.teams"
+value = { set = { element = "text", packing = "json_array" } }
+may_be_unset = true
+
+[[tables]]
+name = "invitations"
+key = ["id"]
+columns = ["id"]
+
+[[callers]]
+name = "grace"
+role = "app_reader"
+settings = { "app.user_id" = "grace", "app.verified_email" = "Grace@Example.COM", "app.teams" = "[]" }
+
+[[callers]]
+name = "mallory"
+role = "app_reader"
+settings = { "app.user_id" = "mallory", "app.verified_email" = "", "app.teams" = "a,b" }
+"#;
+
+/// The replay lowers an invitee's address in the case's database, as the policy does, and
+/// a caller whose team list `PostgreSQL` cannot read as `JSON` fails every row it reads.
+#[tokio::test]
+#[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
+async fn a_lowered_setting_is_computed_by_the_case_database() {
+    let cluster = cluster().await;
+    let case = Case::parse(
+        "invitations",
+        INVITATIONS_SCHEMA,
+        "INSERT INTO invitations VALUES (1, 'grace@example.com', 'x'), (2, 'bob@example.com', 'y');",
+        INVITATIONS_CALLERS,
+    )
+    .expect("the case parses");
+    let read = r#"SELECT "id" FROM "invitations""#;
+    let replay = replayed(
+        &cluster,
+        &case,
+        vec![
+            probe("grace", "invitations:1", read),
+            probe("grace", "invitations:2", read),
+            probe("mallory", "invitations:1", read),
+        ],
+    )
+    .await;
+    assert_eq!(replay.refusal, None);
+    assert_eq!(replay.answers[0].answer, Answer::Visible);
+    assert_eq!(replay.answers[1].answer, Answer::Hidden);
+    assert!(error_text(&replay.answers[2].answer).contains("app.teams"));
 }
 
 /// Resources moved through a view running with its owner's rights. The table's own

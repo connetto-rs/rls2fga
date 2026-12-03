@@ -452,7 +452,7 @@ async fn indirect_memberships_keep_independent_clock_conditions() {
                  GRANT DELETE ON orders TO app_reader;",
             ],
             ["reader", "blocked", "both"].iter().map(|subject| {
-                Principal::with_setting(subject, "app_reader", "app.user_id", subject).with_clock()
+                Principal::with_setting(subject, "app_reader", "app.user_id", subject)
             }).collect(),
         );
         case.loading_from_rows = from_rows;
@@ -520,7 +520,7 @@ async fn indirect_membership_witnesses_never_mix_rows() {
                  GRANT SELECT ON ALL TABLES IN SCHEMA public TO app_reader;",
             ],
             ["mixed", "reader"].iter().map(|subject| {
-                Principal::with_setting(subject, "app_reader", "app.user_id", subject).with_clock()
+                Principal::with_setting(subject, "app_reader", "app.user_id", subject)
             }).collect(),
         ).also_at(
             "3 years",
@@ -988,16 +988,13 @@ async fn indirect_membership_request_gated_hop_live_parity() {
             reader
                 .session
                 .push(("app.roles".to_string(), "read,write".to_string()));
-            reader.context = serde_json::json!({"app_roles": ["read", "write"]});
-            let mut gateless =
+            let gateless =
                 Principal::with_setting("gateless", "app_reader", "app.user_id", "gateless");
-            gateless.context = serde_json::json!({"app_roles": []});
             let mut outsider =
                 Principal::with_setting("outsider", "app_reader", "app.user_id", "outsider");
             outsider
                 .session
                 .push(("app.roles".to_string(), "read".to_string()));
-            outsider.context = serde_json::json!({"app_roles": ["read"]});
             let mut case = ParityCase::reading(
             &format!("indirect-gate-{table}-{from_rows}"),
             &schema,
