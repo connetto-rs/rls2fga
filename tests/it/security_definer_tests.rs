@@ -729,6 +729,84 @@ fn mutually_recursive_functions_refuse() {
     );
 }
 
+/// The pattern a wrapper's call classifies to through the one function it calls.
+fn wrapped_body_pattern(sql: &str) -> PatternClass {
+    let pattern = docs_using_pattern(sql);
+    let PatternClass::ExpandedFunction(ExpandedFunction { inner: wrapper, .. }) = pattern else {
+        panic!("the wrapper should expand, got {pattern:?}");
+    };
+    let PatternClass::ExpandedFunction(ExpandedFunction { inner, .. }) = wrapper.pattern else {
+        panic!("the wrapped call should expand, got {:?}", wrapper.pattern);
+    };
+    inner.pattern
+}
+
+/// A wrapper calling a function of the same name in another schema calls a distinct
+/// function, whose body is reached rather than refused as a cycle.
+#[test]
+fn a_namesake_in_another_schema_is_not_a_cycle() {
+    let pattern = wrapped_body_pattern(
+        r"
+    CREATE SCHEMA authz;
+    CREATE SCHEMA authz_private;
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    CREATE TABLE doc_members(doc_id UUID, user_id UUID);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION authz_private.is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO public, pg_catalog, pg_temp AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(''app.current_user_id'', true)::uuid)';
+    CREATE FUNCTION authz.is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql AS
+    'SELECT authz_private.is_member(d)';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (authz.is_member(id));
+    ",
+    );
+    assert!(
+        matches!(pattern, PatternClass::P4ExistsMembership(_)),
+        "the namesake's body should classify as its membership, got {pattern:?}"
+    );
+}
+
+/// An overload taking other arguments is a distinct function too.
+#[test]
+fn an_overload_is_not_a_cycle() {
+    let pattern = wrapped_body_pattern(
+        r"
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    CREATE TABLE doc_members(doc_id UUID, user_id UUID);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION is_member(d UUID, setting TEXT) RETURNS BOOLEAN LANGUAGE sql
+    SET search_path TO public, pg_catalog, pg_temp AS
+    'SELECT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = d AND m.user_id = current_setting(setting, true)::uuid)';
+    CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql AS
+    'SELECT is_member(d, ''app.current_user_id'')';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
+    ",
+    );
+    assert!(
+        matches!(pattern, PatternClass::P4ExistsMembership(_)),
+        "the overload's body should classify as its membership, got {pattern:?}"
+    );
+}
+
+/// A call spelling the same function another way, schema-qualified and quoted where the
+/// policy left it bare, still reaches a call of itself.
+#[test]
+fn a_self_call_spelled_otherwise_refuses_the_cycle() {
+    let reason = docs_refusal_reason(
+        r#"
+    CREATE TABLE docs(id UUID PRIMARY KEY);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION is_member(d UUID) RETURNS BOOLEAN LANGUAGE sql AS
+    'SELECT "public".IS_MEMBER(d)';
+    CREATE POLICY docs_sel ON docs FOR SELECT USING (is_member(id));
+    "#,
+    );
+    assert!(
+        reason.contains("cycle"),
+        "the qualified spelling names the same function: {reason}"
+    );
+}
+
 /// A registry declaration wins over the body: an operator who said what a
 /// function means, or that it is unknown, is not second-guessed by expansion.
 #[test]
