@@ -11,6 +11,13 @@
 //! condition, read like a permissive policy whose `USING` judges the stored row and whose
 //! `WITH CHECK` judges the produced one, and its privileges are those the acting role
 //! holds on the view, carried over to the table's columns.
+//!
+//! Row security on the table applies the policies reaching the owner, so where it does not
+//! exempt the owner a row passes those policies, combined as `PostgreSQL` combines a
+//! table's policies, and the view's condition as one more barrier. The condition and those
+//! policies still evaluate in the request, so `current_user`, the `role` setting and the
+//! functions they call answer for the caller, while the relations they read are read with
+//! the owner's rights.
 
 #[cfg(not(feature = "std"))]
 use crate::no_std_prelude::*;
@@ -23,16 +30,17 @@ use crate::classifier::function_registry::FunctionRegistry;
 use crate::classifier::patterns::{
     filter_policies_for_output, ClassifiedPolicy, PolicyMode, StoredClause,
 };
-use crate::classifier::policy_classifier::classify_expr;
+use crate::classifier::policy_classifier::{classify_expr, classify_policy};
+use crate::classifier::recognizers::HelperSets;
 use crate::parser::implied_casts::without_implied_casts;
 use crate::parser::names::table_identity;
 use crate::parser::sql_parser::{
-    ActingRole, ColumnLike, ColumnPrivilege, DatabaseLike, Deployment, RowSecurity, RowStatement,
-    RuleLike, TableLike, TablePrivileges, TriggerLike, ViewLike, WrittenRelation,
+    ActingRole, ColumnLike, ColumnPrivilege, DatabaseLike, Deployment, PolicyLike, RowSecurity,
+    RowStatement, RuleLike, TableLike, TablePrivileges, TriggerLike, ViewLike, WrittenRelation,
 };
 use crate::types::{ColumnName, ConfidenceLevel, Holding, PolicyCommand, TableId, TranslationNote};
 use sql_traits::errors::DeploymentError;
-use sql_traits::structs::PolicyTarget;
+use sql_traits::structs::{GateTerm, GatedCommand, PolicyTarget, RowVersion};
 
 /// Why the model cannot follow what a view running with its owner's rights grants.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -55,9 +63,10 @@ pub(crate) enum PathRefusal {
     /// The catalog does not record whose rights it runs with.
     #[error("its owner is not recorded")]
     UnknownOwner,
-    /// The table's policies reach the owner, so they filter what the view passes on.
-    #[error("the policies of '{0}' reach its owner")]
-    OwnerFiltered(TableId),
+    /// Expanding the policies reaching the owner reads a relation whose policies expand
+    /// back into it, which `PostgreSQL` raises on.
+    #[error("expanding the policies reaching its owner recurses through '{0}'")]
+    OwnerPoliciesRecurse(String),
     /// Reading the table reads the rows of tables inheriting from it.
     #[error("tables inherit from '{0}'")]
     InheritedRows(TableId),
@@ -89,6 +98,15 @@ impl PathHolding {
     }
 }
 
+/// The policies of a table one gate of row security applies to a view's owner, by name.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnerGate {
+    /// The permissive policies, any one of which admits a row.
+    pub(crate) permissive: Vec<String>,
+    /// The restrictive policies, each of which a row has to pass.
+    pub(crate) restrictive: Vec<String>,
+}
+
 /// One view running with its owner's rights through which an acting role reaches the rows
 /// of one table.
 #[derive(Debug, Clone)]
@@ -97,12 +115,18 @@ pub(crate) struct OwnerRightsView {
     pub(crate) view: TableId,
     /// The table its statements land on.
     pub(crate) table: TableId,
+    /// The role owning the view, whose rights read the table and every relation its
+    /// condition and the table's policies read.
+    pub(crate) owner: String,
     /// What a row of the table passes to be a row of the view, over the table's own
     /// columns and without the casts `PostgreSQL` implies around its literals, `None` for a
     /// view admitting every row.
     pub(crate) condition: Option<Expr>,
     /// Whether the row a write produces has to pass the condition too.
     pub(crate) checked: bool,
+    /// The table's policies row security applies to the owner, per command and version of
+    /// the row they judge, `None` where row security exempts the owner.
+    pub(crate) owner_gates: Option<BTreeMap<(GatedCommand, RowVersion), OwnerGate>>,
     /// Per acting role holding a privilege on the view, where it holds each command.
     pub(crate) holdings: BTreeMap<String, PathHolding>,
 }
@@ -113,13 +137,21 @@ impl OwnerRightsView {
         format!("view {}", self.view)
     }
 
+    /// `registry` reading the relations a clause names with the owner's rights.
+    pub(crate) fn read_as_owner(&self, registry: &FunctionRegistry) -> FunctionRegistry {
+        let mut registry = registry.clone();
+        registry.set_relation_reader(Some(&self.owner));
+        registry
+    }
+
     /// The view's condition as the permissive policy it acts as, once per acting role of
-    /// `deployment`, read by `registry` and kept where it meets `min_confidence`.
+    /// `deployment`, read by `registry` with the owner's rights and kept where it meets
+    /// `min_confidence`.
     ///
     /// Its `USING` judges the stored row of a read, an update and a delete. Its `WITH
     /// CHECK` judges the row an insert or an update produces, and admits every row where
     /// the view has no check option, since nothing then constrains that row.
-    pub(crate) fn policies<DB: DatabaseLike>(
+    pub(crate) fn condition_policies<DB: DatabaseLike>(
         &self,
         db: &DB,
         registry: &FunctionRegistry,
@@ -133,7 +165,7 @@ impl OwnerRightsView {
             _ => every_row,
         };
         let table = self.table.to_string();
-        let mut registry = registry.clone();
+        let mut registry = self.read_as_owner(registry);
         let mut policies = Vec::new();
         for role in deployment.acting_roles() {
             registry.set_acting_role(Some(role));
@@ -160,6 +192,43 @@ impl OwnerRightsView {
                 with_check_targets: vec![PolicyTarget::Insert, PolicyTarget::UpdateCheck],
                 illegal_clause: None,
             });
+        }
+        filter_policies_for_output(&policies, min_confidence)
+    }
+
+    /// The table's policies row security applies to the owner, once per acting role of
+    /// `deployment`, read by `registry` with the owner's rights and kept where they meet
+    /// `min_confidence`.
+    pub(crate) fn owner_policies<'db, DB: DatabaseLike>(
+        &self,
+        db: &'db DB,
+        registry: &FunctionRegistry,
+        deployment: &Deployment,
+        helper_sets: &HelperSets<'db, DB>,
+        min_confidence: ConfidenceLevel,
+    ) -> Vec<ClassifiedPolicy> {
+        let Some(gates) = &self.owner_gates else {
+            return Vec::new();
+        };
+        let reaching: BTreeSet<&str> = gates
+            .values()
+            .flat_map(|gate| gate.permissive.iter().chain(&gate.restrictive))
+            .map(String::as_str)
+            .collect();
+        let candidates: Vec<&DB::Policy> = db
+            .policies()
+            .filter(|policy| reaching.contains(policy.name()))
+            .collect();
+        let mut registry = self.read_as_owner(registry);
+        let mut policies = Vec::new();
+        for role in deployment.acting_roles() {
+            registry.set_acting_role(Some(role));
+            policies.extend(
+                candidates
+                    .iter()
+                    .filter_map(|policy| classify_policy(*policy, db, &registry, helper_sets))
+                    .filter(|policy| policy.resolved_table() == Some(&self.table)),
+            );
         }
         filter_policies_for_output(&policies, min_confidence)
     }
@@ -294,11 +363,12 @@ fn view_path<'db, DB: DatabaseLike>(
     if inherited {
         return Err(PathRefusal::InheritedRows(table_id));
     }
-    let owner = view
+    let owner_name = view
         .owner(db)
         .map_err(lookup)?
-        .and_then(|owner| db.role(owner))
         .ok_or(PathRefusal::UnknownOwner)?;
+    let owner = db.role(owner_name).ok_or(PathRefusal::UnknownOwner)?;
+    let mut owner_gates = None;
     for statement in [
         RowStatement::Select,
         RowStatement::Insert { returning: false },
@@ -307,7 +377,21 @@ fn view_path<'db, DB: DatabaseLike>(
     ] {
         match table.row_security(statement, ActingRole::Declared(owner), db) {
             Ok(RowSecurity::Exempt(_)) => {}
-            Ok(_) => return Err(PathRefusal::OwnerFiltered(table_id)),
+            Ok(RowSecurity::Gated(gates)) => {
+                let recorded = owner_gates.get_or_insert_with(BTreeMap::new);
+                for gate in &gates {
+                    recorded.insert(
+                        (gate.command(), gate.row()),
+                        OwnerGate {
+                            permissive: policy_names(gate.permissive()),
+                            restrictive: policy_names(gate.restrictive()),
+                        },
+                    );
+                }
+            }
+            Ok(RowSecurity::InfiniteRecursion { relation }) => {
+                return Err(PathRefusal::OwnerPoliciesRecurse(relation))
+            }
             Err(error) => return Err(PathRefusal::Lookup(error.to_string())),
         }
     }
@@ -371,10 +455,20 @@ fn view_path<'db, DB: DatabaseLike>(
     Ok(Some(OwnerRightsView {
         view: identity.clone(),
         table: table_id,
+        owner: owner_name.to_string(),
         condition,
         checked: view.check_option().is_some(),
+        owner_gates,
         holdings,
     }))
+}
+
+/// The names of the policies `terms` apply.
+fn policy_names<P: PolicyLike>(terms: &[GateTerm<'_, P>]) -> Vec<String> {
+    terms
+        .iter()
+        .map(|term| term.policy().name().to_string())
+        .collect()
 }
 
 /// Rewrites each reference of a view's condition to its table's column, named through

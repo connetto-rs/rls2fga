@@ -482,6 +482,9 @@ pub struct FunctionRegistry {
     sources: DeclaredSources,
     /// The acting role clauses are classified for, which `current_user` names.
     acting_role: Option<String>,
+    /// The role whose rights read the relations a clause names where it is not the acting
+    /// role, as the owner of a view running with its owner's rights reads them.
+    relation_reader: Option<String>,
     /// The `lc_monetary` the schema's `money` literals were written in, which the database
     /// reads them by. `None` refuses every clause casting to `money`.
     monetary_locale: Option<String>,
@@ -507,6 +510,7 @@ impl FunctionRegistry {
             deployment: None,
             sources: DeclaredSources::default(),
             acting_role: None,
+            relation_reader: None,
             monetary_locale: None,
         }
     }
@@ -688,6 +692,20 @@ impl FunctionRegistry {
     /// The acting role clauses are classified for, where one was chosen.
     pub(crate) fn acting_role(&self) -> Option<&str> {
         self.acting_role.as_deref()
+    }
+
+    /// Read the relations a clause names with `role`'s rights from here on, or with the
+    /// acting role's.
+    pub(crate) fn set_relation_reader(&mut self, role: Option<&str>) {
+        self.relation_reader = role.map(str::to_string);
+    }
+
+    /// The role whose rights read the relations a clause names, the one set by
+    /// [`FunctionRegistry::set_relation_reader`] or else the acting role.
+    pub(crate) fn relation_reader(&self) -> Option<&str> {
+        self.relation_reader
+            .as_deref()
+            .or_else(|| self.classified_acting_role())
     }
 
     /// The source at `key` and `path`, if the deployment declares one.

@@ -176,7 +176,8 @@ impl TableReadability {
     }
 }
 
-/// The read determination for `table`, for the acting role `registry` classifies.
+/// The read determination for `table`, for the role whose rights read relations for
+/// `registry`.
 ///
 /// A policy of `table` can hold a residual whose check asks for this very answer, so a walk
 /// reached from inside its own walk answers [`RowTest::Unsettled`], having proven nothing
@@ -201,7 +202,7 @@ pub(crate) fn table_readability<'db, DB: DatabaseLike>(
         .unwrap_or_else(TableReadability::unsettled)
 }
 
-/// The read `PostgreSQL` applies to the role, unsettled where the role is unset.
+/// The read `PostgreSQL` applies to the reading role, unsettled where the role is unset.
 ///
 /// A role no policy reaches reads nothing, a role row security exempts reads everything, and
 /// a read that raises or that sql-traits cannot settle for the role shows nothing.
@@ -212,10 +213,7 @@ fn walk_policies<'db, DB: DatabaseLike>(
     registry: &FunctionRegistry,
     state: &ExpansionState<'_, 'db, DB>,
 ) -> TableReadability {
-    let Some(role) = registry
-        .classified_acting_role()
-        .and_then(|name| db.role(name))
-    else {
+    let Some(role) = registry.relation_reader().and_then(|name| db.role(name)) else {
         return TableReadability::unsettled();
     };
     let row_gates = match table.row_security(RowStatement::Select, role, db) {

@@ -191,6 +191,19 @@ fn checked_moves_with(extra: &str) -> String {
     )
 }
 
+/// The checked move whose owner row security reaches, through an owner policy reading
+/// rows where `read` holds and one updating rows where `using` holds into rows where
+/// `check` holds.
+fn owner_moves(read: &str, using: &str, check: &str) -> String {
+    format!(
+        "{}
+CREATE POLICY resources_move_read ON resources FOR SELECT TO authz_writer USING ({read});
+CREATE POLICY resources_move_update ON resources FOR UPDATE TO authz_writer
+  USING ({using}) WITH CHECK ({check});",
+        variant_schema("rls_owner")
+    )
+}
+
 /// Every judgement `answer` asks, through column gates and every path of an alternative.
 fn every_judgement(answer: &ActionAnswer) -> Vec<&ActionJudgement> {
     match answer {
@@ -259,10 +272,96 @@ fn a_view_running_with_its_readers_rights_opens_no_path() {
 }
 
 #[test]
-fn an_owner_the_table_policies_reach_is_refused() {
-    let sql = variant_schema("rls_owner");
-    let translation = translate(&sql);
+fn an_owner_no_policy_reaches_moves_nothing() {
+    let translation = translate(&variant_schema("rls_owner"));
+    assert_eq!(refusals(&translation), Vec::<String>::new());
+    assert_eq!(
+        answer(&translation, ActionStatement::Update),
+        ActionAnswer::Denied
+    );
+}
+
+/// Whether `statement` reaches rows through the view's path.
+fn through_the_view(translation: &Translation, statement: ActionStatement) -> bool {
+    every_judgement(&answer(translation, statement))
+        .into_iter()
+        .any(|judgement| judgement.type_name.as_str().starts_with("resource_moves"))
+}
+
+#[test]
+fn the_owners_policies_bound_what_the_view_moves() {
+    for (using, check, moves) in [
+        ("TRUE", "TRUE", true),
+        ("FALSE", "TRUE", false),
+        ("TRUE", "FALSE", false),
+    ] {
+        let translation = translate(&owner_moves("TRUE", using, check));
+        assert_eq!(refusals(&translation), Vec::<String>::new());
+        assert_eq!(
+            through_the_view(&translation, ActionStatement::Update),
+            moves,
+            "an owner updating where {using} into rows where {check}"
+        );
+    }
+}
+
+#[test]
+fn the_owners_policies_read_the_callers_role() {
+    let moved = |role: &str| {
+        let condition = format!("current_user = '{role}'");
+        let translation = translate(&owner_moves("TRUE", &condition, "TRUE"));
+        assert_eq!(refusals(&translation), Vec::<String>::new());
+        through_the_view(&translation, ActionStatement::Update)
+    };
+    assert!(moved("app_user"), "current_user names the caller");
+    assert!(!moved("authz_writer"), "current_user never names the owner");
+}
+
+#[test]
+fn the_owners_policies_read_other_tables_with_its_rights() {
+    let membership = "EXISTS (SELECT 1 FROM movers \
+         WHERE movers.resource_id = resources.id \
+           AND movers.user_id = current_setting('app.user_id', true))";
+    let sql = |reader: &str| {
+        format!(
+            "CREATE TABLE movers (resource_id INTEGER NOT NULL, user_id TEXT NOT NULL,
+  PRIMARY KEY (resource_id, user_id));
+ALTER TABLE movers ENABLE ROW LEVEL SECURITY;
+GRANT SELECT ON movers TO {reader};
+CREATE POLICY movers_read ON movers FOR SELECT TO {reader} USING (TRUE);
+{}",
+            owner_moves("TRUE", membership, "TRUE")
+        )
+    };
+    let moved = |reader: &str| {
+        let deployment = caller_deployment_acting_as(&["app_user"], []);
+        let translation = translate_for(&sql(reader), deployment);
+        assert_eq!(refusals(&translation), Vec::<String>::new());
+        through_the_view(&translation, ActionStatement::Update)
+    };
+    assert!(
+        moved("authz_writer"),
+        "the owner reads the movers its policy joins"
+    );
+    assert!(
+        !moved("app_user"),
+        "the caller's reads of movers play no part"
+    );
+}
+
+#[test]
+fn an_owner_whose_policies_recurse_is_refused() {
+    let translation = translate(&owner_moves(
+        "EXISTS (SELECT 1 FROM resources AS parent WHERE parent.id = resources.parent_id)",
+        "TRUE",
+        "TRUE",
+    ));
     assert_eq!(refusals(&translation), ["public.resource_moves app_user"]);
+    assert!(
+        refusal_messages(&translation)[0].contains("recurs"),
+        "{:?}",
+        refusal_messages(&translation)
+    );
     assert_eq!(
         answer(&translation, ActionStatement::Update),
         ActionAnswer::Denied

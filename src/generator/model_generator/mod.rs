@@ -1027,11 +1027,19 @@ pub(crate) fn build_filtered_schema_plan<DB: DatabaseLike>(
     let (paths, refusals) = match registry.deployment() {
         Some(deployment) => {
             let (paths, refusals) = view_paths::discover(db, deployment)?;
+            let helper_sets = HelperSets::new(db, Some(deployment));
             let paths = paths
                 .into_iter()
-                .map(|path| {
-                    let policies = path.policies(db, registry, deployment, min_confidence);
-                    PlannedPath { path, policies }
+                .map(|path| PlannedPath {
+                    condition: path.condition_policies(db, registry, deployment, min_confidence),
+                    owner_policies: path.owner_policies(
+                        db,
+                        registry,
+                        deployment,
+                        &helper_sets,
+                        min_confidence,
+                    ),
+                    path,
                 })
                 .collect();
             (paths, refusals)

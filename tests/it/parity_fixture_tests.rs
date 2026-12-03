@@ -345,6 +345,97 @@ async fn a_statement_through_an_owner_rights_view_is_answered_by_its_table() {
     assert_eq!(answers, expected);
 }
 
+const OWNER_MOVES_SCHEMA: &str = "
+CREATE ROLE app_user NOLOGIN;
+CREATE ROLE authz_mover NOLOGIN;
+CREATE TABLE resources (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL);
+ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, UPDATE (parent_id) ON resources TO authz_mover;
+CREATE POLICY resources_move_read ON resources FOR SELECT TO authz_mover USING (parent_id <> 9);
+CREATE POLICY resources_move_update ON resources FOR UPDATE TO authz_mover
+  USING (current_user = 'app_user') WITH CHECK (parent_id < 3);
+CREATE VIEW resource_moves WITH (check_option = cascaded) AS
+  SELECT id, parent_id FROM resources WHERE parent_id > 0;
+ALTER VIEW resource_moves OWNER TO authz_mover;
+GRANT SELECT, UPDATE (parent_id) ON resource_moves TO app_user;
+";
+
+const OWNER_MOVES_CALLERS: &str = r#"
+[[tables]]
+name = "resource_moves"
+key = ["id"]
+columns = ["id", "parent_id"]
+
+[[callers]]
+name = "app"
+role = "app_user"
+settings = { "app.user_id" = "app", "app.subjects" = "" }
+
+[[writes]]
+table = "resource_moves"
+shape = "update"
+set = { parent_id = 2 }
+
+[[writes]]
+table = "resource_moves"
+shape = "update"
+set = { parent_id = 5 }
+
+[[writes]]
+table = "resource_moves"
+shape = "update"
+set = { parent_id = 0 }
+
+[[writes]]
+table = "resource_moves"
+shape = "update"
+set = { parent_id = 9 }
+"#;
+
+/// A view's owner that row security reaches passes on only what its own policies admit,
+/// those policies reading `current_user` as the caller. Each refused move fails another
+/// check: the owner's `WITH CHECK`, the view's check option, and the owner's read of the
+/// row the move produces.
+#[tokio::test]
+#[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
+async fn an_owner_rights_view_passes_on_what_its_owners_policies_admit() {
+    let cluster = cluster().await;
+    let case = Case::parse(
+        "owner_moves",
+        OWNER_MOVES_SCHEMA,
+        "INSERT INTO resources (id, parent_id) VALUES (1, 1);",
+        OWNER_MOVES_CALLERS,
+    )
+    .expect("the case parses");
+    let table = &case.config.tables[0];
+    let row = "resource_moves:1";
+    let stored = serde_json::json!({ "id": 1, "parent_id": 1 });
+    let mut probes = vec![probe("app", row, &table.statement(Shape::Select))];
+    probes.extend(
+        case.config
+            .writes
+            .iter()
+            .map(|write| probe("app", row, &table.write_statement(write, Some(&stored)))),
+    );
+    let replayed = replayed(&cluster, &case, probes).await;
+    assert_eq!(replayed.refusal, None);
+    let answers: Vec<Answer> = replayed
+        .answers
+        .into_iter()
+        .map(|answer| answer.answer)
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            Answer::Visible,
+            Answer::Changed,
+            Answer::Denied,
+            Answer::Denied,
+            Answer::Denied
+        ]
+    );
+}
+
 fn column_grant_case() -> Case {
     let mut case = case_named("grant_without_update");
     case.schema = case

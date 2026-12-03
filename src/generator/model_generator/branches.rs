@@ -229,7 +229,7 @@ pub(super) fn gate_on_privileges<DB: DatabaseLike>(
 }
 
 /// Place one policy's part for one target in the bucket its mode makes it.
-fn place(bucket: &mut ModeBuckets, mode: PolicyMode, part: PolicyPart) {
+pub(super) fn place(bucket: &mut ModeBuckets, mode: PolicyMode, part: PolicyPart) {
     match (mode, part) {
         (PolicyMode::Permissive, PolicyPart::Grant(expr)) => bucket.permissive.push(expr),
         (PolicyMode::Restrictive, PolicyPart::Grant(expr)) => bucket.restrictive.push(expr),

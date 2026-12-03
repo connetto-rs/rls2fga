@@ -66,33 +66,41 @@ fn classify_policies_with_registry<'db, DB: DatabaseLike>(
     helper_sets: &HelperSets<'db, DB>,
 ) -> Vec<ClassifiedPolicy> {
     db.policies()
-        // A policy iterated out of `db` is in `db`, so its analysis never fails.
-        .filter_map(|policy| ClassifiedPolicy::from_policy(policy, db).ok())
-        .map(|mut classified| {
-            classified.acting_role = registry.acting_role().map(str::to_string);
-            let classify = |expr: &Expr| {
-                classify_clause(
-                    expr,
-                    db,
-                    registry,
-                    &classified.table,
-                    classified.command,
-                    Some(classified.mode),
-                    helper_sets,
-                )
-            };
-
-            // An absent clause is not `TRUE`: PostgreSQL stores no qual for it, and
-            // with no permissive qual the command falls closed. An unreadable one is the
-            // generator's to refuse.
-            let using = classified.using().map(classify);
-            let with_check = classified.with_check().map(classify);
-
-            classified.using_classification = using;
-            classified.with_check_classification = with_check;
-            classified
-        })
+        .filter_map(|policy| classify_policy(policy, db, registry, helper_sets))
         .collect()
+}
+
+/// Classify `policy` for the acting role `registry` names, `None` for a policy whose
+/// analysis fails, which no policy iterated out of `db` does.
+pub(crate) fn classify_policy<'db, DB: DatabaseLike>(
+    policy: &DB::Policy,
+    db: &'db DB,
+    registry: &FunctionRegistry,
+    helper_sets: &HelperSets<'db, DB>,
+) -> Option<ClassifiedPolicy> {
+    let mut classified = ClassifiedPolicy::from_policy(policy, db).ok()?;
+    classified.acting_role = registry.acting_role().map(str::to_string);
+    let classify = |expr: &Expr| {
+        classify_clause(
+            expr,
+            db,
+            registry,
+            &classified.table,
+            classified.command,
+            Some(classified.mode),
+            helper_sets,
+        )
+    };
+
+    // An absent clause is not `TRUE`: PostgreSQL stores no qual for it, and with no
+    // permissive qual the command falls closed. An unreadable one is the generator's to
+    // refuse.
+    let using = classified.using().map(classify);
+    let with_check = classified.with_check().map(classify);
+
+    classified.using_classification = using;
+    classified.with_check_classification = with_check;
+    Some(classified)
 }
 
 /// Maximum recursion depth for `classify_expr`.
