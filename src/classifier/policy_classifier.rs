@@ -43,7 +43,8 @@ pub fn classify_policies_with_effective_registry<DB: DatabaseLike>(
 ) -> (Vec<ClassifiedPolicy>, FunctionRegistry) {
     let mut effective_registry = registry.clone();
     effective_registry.enrich_from_schema(db, deployment);
-    // A helper's set depends on no acting role, so every role's pass reads one answer.
+    // A helper's set depends on no acting role unless its body reads the one a request
+    // selected, so every role's pass reads one answer, and such a helper one per role.
     let helper_sets = HelperSets::new(db, Some(deployment));
     let mut classified = Vec::new();
     for role in deployment.acting_roles() {

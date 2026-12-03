@@ -1794,19 +1794,25 @@ fn bounded_by_no_time<DB: DatabaseLike>(
 /// answered once per call and handed to every later call written alike.
 ///
 /// A set depends only on the helper, the literals a call passes it and the deployment,
-/// so policies calling one helper alike read its body once.
+/// so policies calling one helper alike read its body once. A body reading the role a
+/// request selected, by passing `current_setting('role')` to another helper, is read
+/// once for each acting role instead.
 pub struct HelperSets<'db, DB: DatabaseLike> {
     /// The database the helpers belong to.
     db: &'db DB,
     /// The deployment the sets are answered under, `None` where nobody declared one,
     /// which refuses every helper.
     deployment: Option<&'db Deployment>,
-    /// The answers so far, keyed on the helper's address in `db`.
-    answered: RefCell<BTreeMap<usize, CallAnswers<'db, DB>>>,
+    /// The answers so far.
+    answered: RefCell<BTreeMap<AnswerKey<'db>, CallAnswers<'db, DB>>>,
 }
 
-/// What `sql-traits` answers for each call of one declared helper, keyed on the literals
-/// the call passes it.
+/// The helper's address in its database and the acting role its answers were answered
+/// for, `None` for answers holding for every acting role.
+type AnswerKey<'db> = (usize, Option<&'db str>);
+
+/// What `sql-traits` answers for each call of one declared helper for one [`AnswerKey`],
+/// keyed on the literals the call passes it.
 type CallAnswers<'db, DB> = BTreeMap<Vec<Value>, Result<Rc<HelperSet<'db, DB>>, HelperSetError>>;
 
 impl<'db, DB: DatabaseLike> HelperSets<'db, DB> {
@@ -1820,7 +1826,8 @@ impl<'db, DB: DatabaseLike> HelperSets<'db, DB> {
         }
     }
 
-    /// The literal arguments of one call of `function` and the set it returns for them.
+    /// The literal arguments of one call of `function` and the set it returns for them to
+    /// a request acting as the role `registry` classifies for.
     fn answered(
         &self,
         function: &'db DB::Function,
@@ -1841,18 +1848,44 @@ impl<'db, DB: DatabaseLike> HelperSets<'db, DB> {
             function: name.clone(),
         })?;
         let address = core::ptr::from_ref(function).addr();
+        let shared = self.answer(function, &values, deployment, (address, None));
+        let answer = match (shared, registry.classified_acting_role()) {
+            // Only a body reading the role a request selected is refused an answer for
+            // every acting role.
+            (Err(HelperSetError::NoActingRole { .. }), Some(role)) => {
+                let role = deployment.acting_roles().find(|acting| *acting == role);
+                self.answer(function, &values, deployment, (address, role))
+            }
+            (shared, _) => shared,
+        };
+        let set = answer.map_err(|source| HelperRefusal::Unanswered {
+            function: name,
+            source: Box::new(source),
+        })?;
+        Ok((values, set))
+    }
+
+    /// The set `function` returns for `values` to a request acting as the role `key`
+    /// names, or to every request where it names none, answered once per `key`.
+    fn answer(
+        &self,
+        function: &'db DB::Function,
+        values: &[Value],
+        deployment: &'db Deployment,
+        key: AnswerKey<'db>,
+    ) -> Result<Rc<HelperSet<'db, DB>>, HelperSetError> {
         let known = self
             .answered
             .borrow()
-            .get(&address)
-            .and_then(|calls| calls.get(values.as_slice()))
+            .get(&key)
+            .and_then(|calls| calls.get(values))
             .cloned();
-        let answer = known.unwrap_or_else(|| {
+        known.unwrap_or_else(|| {
             let answer = function
                 .helper_set(
-                    &values,
+                    values,
                     deployment,
-                    None,
+                    key.1,
                     self.db,
                     &[
                         ArmCondition::Exclusion,
@@ -1866,16 +1899,11 @@ impl<'db, DB: DatabaseLike> HelperSets<'db, DB> {
                 .map(Rc::new);
             self.answered
                 .borrow_mut()
-                .entry(address)
+                .entry(key)
                 .or_default()
-                .insert(values.clone(), answer.clone());
+                .insert(values.to_vec(), answer.clone());
             answer
-        });
-        let set = answer.map_err(|source| HelperRefusal::Unanswered {
-            function: name,
-            source: Box::new(source),
-        })?;
-        Ok((values, set))
+        })
     }
 }
 
@@ -4303,7 +4331,7 @@ mod tests {
     use super::*;
     use crate::parser::expr::parse_expr_for_tests as parse_expr;
     use crate::parser::sql_parser::parse_schema;
-    use crate::test_support::caller_deployment;
+    use crate::test_support::{caller, caller_deployment, LOGIN_ROLE};
 
     /// A registry nobody read for a deployment cannot say which setting is the caller, so
     /// a declared helper it meets is refused naming that, rather than answered against
@@ -4386,5 +4414,61 @@ mod tests {
         assert!(Rc::ptr_eq(&read, &answered(helper("teams_with"), "read")));
         assert!(!Rc::ptr_eq(&read, &answered(helper("teams_with"), "write")));
         assert!(!Rc::ptr_eq(&read, &answered(helper("teams_led"), "read")));
+    }
+
+    /// A helper reading no role a request selected is answered once for every acting
+    /// role, while one passing `current_setting('role')` on is answered for each role
+    /// apart.
+    #[test]
+    fn only_a_helper_reading_the_selected_role_is_answered_per_role() {
+        let db = parse_schema(
+            "CREATE TABLE teams (id TEXT PRIMARY KEY);
+             CREATE TABLE team_grants (team_id TEXT NOT NULL REFERENCES teams (id),
+                 principal_id TEXT NOT NULL, kind TEXT NOT NULL,
+                 PRIMARY KEY (team_id, principal_id, kind));
+             CREATE FUNCTION teams_for(caller_kind TEXT) RETURNS SETOF TEXT
+                 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+                 SELECT g.team_id FROM team_grants g
+                 WHERE g.principal_id = current_setting('app.user_id', true)
+                   AND g.kind = caller_kind
+                 $$;
+             CREATE FUNCTION teams_as_role() RETURNS SETOF TEXT
+                 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+                 SELECT * FROM teams_for(current_setting('role'))
+                 $$;
+             CREATE FUNCTION teams_as_reader() RETURNS SETOF TEXT
+                 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+                 SELECT * FROM teams_for('reader')
+                 $$;
+             CREATE ROLE authz_owner NOLOGIN BYPASSRLS;
+             ALTER FUNCTION teams_for(TEXT) OWNER TO authz_owner;
+             ALTER FUNCTION teams_as_role() OWNER TO authz_owner;
+             ALTER FUNCTION teams_as_reader() OWNER TO authz_owner;
+             GRANT SELECT ON team_grants TO authz_owner;",
+        )
+        .expect("the schema parses");
+        let deployment = Deployment::new(LOGIN_ROLE, ["reader", "writer"], [caller("app.user_id")])
+            .expect("a valid deployment");
+        let helper_sets = HelperSets::new(&db, Some(&deployment));
+        let answered = |name: &str, role: &str| {
+            let function = db
+                .functions()
+                .find(|function| function.name() == name)
+                .expect("the helper is declared");
+            let mut registry = FunctionRegistry::new();
+            registry.set_acting_role(Some(role));
+            let (_, set) = helper_sets
+                .answered(function, &[], &registry)
+                .expect("the call is answered");
+            set
+        };
+
+        assert!(Rc::ptr_eq(
+            &answered("teams_as_reader", "reader"),
+            &answered("teams_as_reader", "writer")
+        ));
+        let reader = answered("teams_as_role", "reader");
+        assert!(Rc::ptr_eq(&reader, &answered("teams_as_role", "reader")));
+        assert!(!Rc::ptr_eq(&reader, &answered("teams_as_role", "writer")));
     }
 }
