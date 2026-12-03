@@ -614,20 +614,6 @@ pub(crate) enum HelperRefusal {
         /// The setting the helper returns the rows of.
         setting: String,
     },
-    /// The parameter a request would present some fields of a set of rows under is one a
-    /// declared setting already takes.
-    #[error(
-        "declared helper '{function}' reads some fields of '{setting}', which a request \
-         would present under '{parameter}', a parameter another declared setting takes"
-    )]
-    SettingParameterTaken {
-        /// The helper.
-        function: String,
-        /// The setting read.
-        setting: String,
-        /// The parameter both would take.
-        parameter: String,
-    },
 }
 
 /// Why whether the request carries a setting does not decide a condition on the setting
@@ -2317,11 +2303,7 @@ fn setting_at_call<DB: DatabaseLike>(
         .iter()
         .map(|(position, label)| (*position, label))
         .collect();
-    let Some(setting) = columns.read(&[selection.key], &labels) else {
-        return Ok(None);
-    };
-    parameter_unclaimed(function, &setting, registry)?;
-    Ok(Some(setting))
+    Ok(columns.read(&[selection.key], &labels))
 }
 
 /// The table whose rows an arm returning `column` of `table` returns, `table` itself
@@ -3142,34 +3124,6 @@ fn spelling_decides_equality<DB: DatabaseLike>(table: &TableId, column: &str, db
             | ColumnKind::Integer
             | ColumnKind::Date
     )
-}
-
-/// Refuses `setting` where the parameter a request presents it under is one another
-/// declared setting takes.
-fn parameter_unclaimed(
-    function: &str,
-    setting: &RequestSetting,
-    registry: &FunctionRegistry,
-) -> Result<(), HelperRefusal> {
-    let parameter = setting.request_parameter();
-    if parameter.as_ref() == setting.source.condition_parameter() {
-        return Ok(());
-    }
-    let sources = registry.sources();
-    let taken = sources.iter().any(|source| {
-        source.condition_parameter() == parameter.as_ref()
-            || sources
-                .normalized(source, RequestNormalization::Lower)
-                .is_some_and(|lowered| lowered.condition_parameter() == parameter.as_ref())
-    });
-    if !taken {
-        return Ok(());
-    }
-    Err(HelperRefusal::SettingParameterTaken {
-        function: function.to_string(),
-        setting: setting.source.setting_key().to_string(),
-        parameter: parameter.to_string(),
-    })
 }
 
 /// The bound as the comparison the request clock completes, `now()` read unshifted.
@@ -4035,7 +3989,6 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
                     }
                 }
                 if let Some(setting) = columns.read(&positions, &read_labels) {
-                    parameter_unclaimed(&name, &setting, registry)?;
                     settings.push(setting);
                     setting_types.push(
                         positions
@@ -4133,7 +4086,6 @@ fn helper_pairs<'set, 'db, DB: DatabaseLike>(
             let Some(setting) = setting.at(&returned, &[]) else {
                 continue;
             };
-            parameter_unclaimed(&name, &setting, registry)?;
             settings.push(setting);
             setting_types.push(
                 returned

@@ -2927,7 +2927,7 @@ fn an_arm_kept_while_a_caller_every_request_sets_is_unset_is_refused() {
 }
 
 /// The reason `translator` refuses the `USING` clause of `policy` in `sql`.
-fn using_refusal(translator: &Translator, sql: &str, policy: &str) -> String {
+pub(crate) fn using_refusal(translator: &Translator, sql: &str, policy: &str) -> String {
     let classified = db_of(sql)
         .classify(translator)
         .into_iter()

@@ -2677,7 +2677,7 @@ fn setting_gate<DB: DatabaseLike>(
     table_plan: &mut TypePlan,
     all_types: &mut BTreeMap<TypeName, TypePlan>,
 ) -> RelationName {
-    let request_parameter = setting.request_parameter();
+    let request_parameter = ctx.condition_parameters.setting_parameter(setting);
     let mut namespace = ctx
         .condition_parameters
         .namespace([setting.source.condition_parameter()]);

@@ -8,7 +8,10 @@ use core::time::Duration;
 use rls2fga::parser::sql_parser::SessionSetting;
 use rls2fga::types::ActionStatement;
 
-use crate::helper_setting_tests::{PRESENTED_FOLDERS, PRESENTED_LINKS, PRESENTED_TEAMS};
+use crate::helper_setting_tests::{
+    COLLIDING_SETTING, LABELLED_HELPERS, LABELLED_SETTINGS, PRESENTED_FOLDERS, PRESENTED_LINKS,
+    PRESENTED_TEAMS,
+};
 use crate::support;
 use crate::support::deployment::{delimited_set, text_row_set};
 use crate::support::parity::{assert_agrees, assert_postgres, Cluster, ParityCase, Principal};
@@ -230,6 +233,96 @@ async fn a_walk_from_a_set_of_rows_agrees_with_postgres() {
         expect("lowest", "team_notes:t3", true);
         expect("middle", "team_notes:t1", false);
         expect("middle", "team_notes:t3", true);
+        assert_agrees(&case, &run);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, postgres:18, and openfga/openfga containers"]
+async fn a_set_of_rows_read_at_a_label_agrees_with_postgres() {
+    let cluster = Cluster::start().await;
+    for loading_from_rows in [false, true] {
+        let case = case(
+            "helper-setting-labels",
+            (
+                LABELLED_SETTINGS,
+                "INSERT INTO counted VALUES ('c1'), ('c2'), ('c3');
+                 INSERT INTO flagged VALUES ('f1'), ('f2');
+                 INSERT INTO pinned VALUES ('p1'), ('p2');
+                 INSERT INTO resources VALUES ('n1', 'r1'), ('n1', 'r2'), ('n1', 'r3'), ('n2', 'r1');
+                 INSERT INTO grants VALUES ('n1', 'r1', 'bob', 'reader'), ('n1', 'r2', 'bob', 'writer'),
+                   ('n1', 'r3', 'carol', 'reader'), ('n2', 'r1', 'carol', 'reader');
+                 INSERT INTO owned_docs VALUES ('d1', 'bob'), ('d2', 'bob'), ('d3', 'carol');
+                 INSERT INTO doc_roles VALUES ('d1', 'bob', 'reader'), ('d2', 'bob', 'writer'),
+                   ('d3', 'bob', 'reader')",
+            ),
+            vec![
+                Principal::as_role("anonymous", "app_reader"),
+                presenting(
+                    "counter",
+                    &[(
+                        "app.counts",
+                        r#"[{"id": "c1", "n": 1}, {"id": "c2", "n": 2}, {"id": "c3", "n": "1"}]"#,
+                    )],
+                ),
+                presenting(
+                    "flagger",
+                    &[(
+                        "app.flags",
+                        r#"[{"id": "f1", "flag": true}, {"id": "f2", "flag": false}]"#,
+                    )],
+                ),
+                presenting("pinner", &[("app.pins", "p2")]),
+                presenting(
+                    "bob",
+                    &[
+                        ("app.user_id", "bob"),
+                        (
+                            "app.shares",
+                            r#"[{"namespace_id": "n1", "id": "r2", "role": "reader"},
+                                {"namespace_id": "n2", "id": "r1", "role": "writer"}]"#,
+                        ),
+                        ("app.doc_roles", r#"[{"id": "d2", "role": "reader"}]"#),
+                    ],
+                ),
+                presenting(
+                    "impostor",
+                    &[
+                        ("app.user_id", "dave"),
+                        (
+                            COLLIDING_SETTING,
+                            r#"[{"namespace_id": "n1", "id": "r3"}]"#,
+                        ),
+                    ],
+                ),
+            ],
+            (
+                crate::helper_setting_tests::labelled_settings(),
+                LABELLED_HELPERS,
+            ),
+            loading_from_rows,
+        );
+        let run = support::parity::run_before(&cluster, &case, DEADLINE).await;
+        let expect = |subject: &str, object: &str, allowed| {
+            assert_postgres(
+                &case,
+                &run,
+                subject,
+                object,
+                ActionStatement::Select,
+                allowed,
+            );
+        };
+        expect("counter", "counted:c1", true);
+        expect("counter", "counted:c2", false);
+        expect("counter", "counted:c3", true);
+        expect("flagger", "flagged:f1", true);
+        expect("flagger", "flagged:f2", false);
+        expect("pinner", "pinned:p2", true);
+        expect("pinner", "pinned:p1", false);
+        expect("bob", "owned_docs:d1", true);
+        expect("bob", "owned_docs:d2", true);
+        expect("bob", "owned_docs:d3", false);
         assert_agrees(&case, &run);
     }
 }

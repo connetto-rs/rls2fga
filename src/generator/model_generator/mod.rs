@@ -912,6 +912,22 @@ impl ConditionParameterAllocator {
         ConditionParameterNamespace { used }
     }
 
+    /// The parameter a request presents `setting` under, its source's own where it reads
+    /// the whole source, and otherwise its derived name, rehashed where a request source
+    /// holds that name.
+    fn setting_parameter(&self, setting: &RequestSetting) -> ConditionParameterName {
+        let parameter = setting.request_parameter().into_owned();
+        if parameter == *setting.source.condition_parameter()
+            || !self.request_sources.contains_key(&parameter)
+        {
+            return parameter;
+        }
+        clamped_parameter(ConditionParameterName::derived(&format!(
+            "{parameter}_{}",
+            stable_hex_suffix(parameter.as_str())
+        )))
+    }
+
     /// What a condition compares a row with for `threshold`. The instant shifted by a
     /// fixed length is the request clock and a CEL duration, and every other threshold
     /// is a parameter of its own.
@@ -949,14 +965,19 @@ impl ConditionParameterAllocator {
         if self.request_sources.contains_key(&name) {
             name = derived(&format!("{name}_{}", stable_hex_suffix(name.as_str())));
         }
-        if name.as_str().len() <= MAX_PARAMETER_NAME_CHARS {
-            return name;
-        }
-        let suffix = stable_hex_suffix(name.as_str());
-        let mut clamped = name.to_string();
-        clamped.truncate(MAX_PARAMETER_NAME_CHARS - suffix.len() - 1);
-        derived(&format!("{clamped}_{suffix}"))
+        clamped_parameter(name)
     }
+}
+
+/// `name`, cut and ended by a hash of itself where it is longer than a model takes.
+fn clamped_parameter(name: ConditionParameterName) -> ConditionParameterName {
+    if name.as_str().len() <= MAX_PARAMETER_NAME_CHARS {
+        return name;
+    }
+    let suffix = stable_hex_suffix(name.as_str());
+    let mut clamped = name.to_string();
+    clamped.truncate(MAX_PARAMETER_NAME_CHARS - suffix.len() - 1);
+    ConditionParameterName::derived(&format!("{clamped}_{suffix}"))
 }
 
 /// What a condition compares a row with for one clock threshold.
