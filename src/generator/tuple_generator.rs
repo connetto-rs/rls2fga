@@ -1263,6 +1263,7 @@ pub(crate) fn render_tuple_source_inner<DB: DatabaseLike>(
         TupleSource::RequestShareGate {
             join_table,
             identity_cols,
+            shared,
             share_type,
             relation,
             condition,
@@ -1364,13 +1365,14 @@ pub(crate) fn render_tuple_source_inner<DB: DatabaseLike>(
                 (false, _) => "Caller-value",
                 (true, false) => "Caller-set and caller-value",
             };
+            let distinct = if *shared { "DISTINCT " } else { "" };
             Some(TupleQuery {
                 comment: format!(
                     "-- {compared} share on {share_type} carrying {members}, \
                      evaluated by condition {condition}"
                 ),
                 sql: format!(
-                    "SELECT {object_sql} AS object, '{relation}' AS relation, \
+                    "SELECT {distinct}{object_sql} AS object, '{relation}' AS relation, \
                      {wildcard_subject} AS subject,\n\
                      \x20 '{condition}' AS condition, \
                      jsonb_build_object({context}) AS context\n\

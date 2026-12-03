@@ -324,12 +324,16 @@ pub(crate) enum TupleSource {
 
     /// A share row keyed on its own primary key, gated by a conditional wildcard comparing
     /// its member values with request values, every comparison holding on that one row.
+    /// Also the objects of a type standing for the values a request presents, named by
+    /// those values in several rows, each written once.
     RequestShareGate {
         /// Table whose rows record the grants.
         join_table: TableId,
-        /// Primary key of `join_table`, which the share object is keyed on so each row is
-        /// its own object.
+        /// Columns of `join_table` the share object is keyed on, its primary key, so each
+        /// row is its own object, or the values compared, so each value is.
         identity_cols: Vec<ColumnName>,
+        /// Whether several rows may name one object, so each is written once.
+        shared: bool,
         /// Synthetic type the share objects belong to.
         share_type: TypeName,
         relation: RelationName,
@@ -493,6 +497,9 @@ pub(crate) struct ShareComparison {
     /// of them in order, the row and the caller each joining their values into one key.
     /// Empty where the one member column is compared as it is.
     pub row_fields: Vec<String>,
+    /// The fields of the set of rows the caller keeps only the rows holding a text in,
+    /// each beside that text, before joining the rest. Empty for every row it holds.
+    pub row_labels: Vec<(String, String)>,
     /// Condition parameter the caller supplies in every check context.
     pub request_parameter: String,
     /// Session setting the caller's value mirrors, so the contract can name it.
@@ -755,6 +762,7 @@ pub(crate) enum TupleSourceKey<'a> {
         share_type: &'a TypeName,
         join_table: &'a TableId,
         identity_cols: &'a [ColumnName],
+        shared: bool,
         relation: &'a RelationName,
         condition: &'a ConditionName,
         compared: ShareComparisonsKey<'a>,
@@ -1226,6 +1234,7 @@ impl TupleSource {
             Self::RequestShareGate {
                 join_table,
                 identity_cols,
+                shared,
                 share_type,
                 relation,
                 condition,
@@ -1236,6 +1245,7 @@ impl TupleSource {
                 share_type,
                 join_table,
                 identity_cols,
+                shared: *shared,
                 relation,
                 condition,
                 compared: ShareComparisonsKey(compared),
@@ -1653,6 +1663,7 @@ mod tests {
         let share = |clock: bool, request_conjunct: bool| TupleSource::RequestShareGate {
             join_table: table("shares"),
             identity_cols: vec![ColumnName::from_stored("id")],
+            shared: false,
             share_type: TypeName::canonicalized("shares"),
             relation: owner_user_relation(),
             condition: ConditionName::canonicalized("in_set"),
@@ -1660,6 +1671,7 @@ mod tests {
                 row_parameter: "member".to_string(),
                 member_cols: vec![ColumnName::from_stored("viewer")],
                 row_fields: Vec::new(),
+                row_labels: Vec::new(),
                 request_parameter: "subjects".to_string(),
                 setting_key: "app.subjects".to_string(),
                 normalization: None,

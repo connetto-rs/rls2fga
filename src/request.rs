@@ -323,17 +323,40 @@ impl Translation {
                     context.insert(parameter, Value::Array(elements));
                 }
                 SettingValue::RowSet { fields } => {
-                    let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
                     let rows = match reader.node(source) {
                         None => Vec::new(),
-                        Some(node) => {
-                            row_keys(node, &names).ok_or_else(|| RequestError::Malformed {
-                                setting: source.setting_key().to_owned(),
-                                expected: "a JSON array of objects",
-                            })?
-                        }
+                        Some(node) => row_objects(node).ok_or_else(|| RequestError::Malformed {
+                            setting: source.setting_key().to_owned(),
+                            expected: "a JSON array of objects",
+                        })?,
                     };
-                    context.insert(parameter, Value::Array(rows));
+                    let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+                    // A helper reading some of the fields, or the rows holding a label in a
+                    // field, compares them under a parameter of its own.
+                    for note in self.notes() {
+                        if let TranslationNote::CallerSuppliesConditionParameter {
+                            parameter: derived,
+                            setting_key: Some(key),
+                            row_fields,
+                            row_labels,
+                            ..
+                        } = note
+                        {
+                            if source.path().is_empty()
+                                && key == source.setting_key()
+                                && *derived != parameter
+                                && !context.contains_key(derived)
+                            {
+                                let derived_names: Vec<&str> =
+                                    row_fields.iter().map(String::as_str).collect();
+                                context.insert(
+                                    derived.clone(),
+                                    Value::Array(row_keys(&rows, &derived_names, row_labels)),
+                                );
+                            }
+                        }
+                    }
+                    context.insert(parameter, Value::Array(row_keys(&rows, &names, &[])));
                 }
                 SettingValue::Caller(_)
                 | SettingValue::Principal { .. }
@@ -748,31 +771,47 @@ fn set_elements(node: Read<'_>, packing: &SetPacking) -> Option<Vec<Value>> {
     }
 }
 
-/// Each row of a set of rows, its `fields` joined by [`encode_identity`], `None` where
-/// `jsonb_to_recordset` raises. A row missing a field or holding `null` in one never
-/// equals a row of columns, so it is left out.
-fn row_keys(node: Read<'_>, fields: &[&str]) -> Option<Vec<Value>> {
-    let rows = node.array()?;
-    let mut keys = Vec::with_capacity(rows.len());
-    for row in rows {
-        let Value::Object(mut row) = row else {
-            return None;
-        };
-        let parts: Option<Vec<String>> = fields
-            .iter()
-            .map(|field| {
-                row.remove(*field)
+/// The objects of a set of rows, `None` where `jsonb_to_recordset` raises.
+fn row_objects(node: Read<'_>) -> Option<Vec<Map<String, Value>>> {
+    node.array()?
+        .into_iter()
+        .map(|row| match row {
+            Value::Object(row) => Some(row),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each of `rows` holding the text of each of `labels` in its field, its `fields` joined
+/// by [`encode_identity`]. A row missing a field or holding `null` in one never equals a
+/// row of columns, so it is left out.
+fn row_keys(
+    rows: &[Map<String, Value>],
+    fields: &[&str],
+    labels: &[(String, String)],
+) -> Vec<Value> {
+    rows.iter()
+        .filter(|row| {
+            labels.iter().all(|(field, text)| {
+                row.get(field)
                     .filter(|value| !value.is_null())
-                    .map(json_text)
+                    .is_some_and(|value| json_text(value.clone()) == *text)
             })
-            .collect();
-        if let Some(parts) = parts {
-            keys.push(Value::String(encode_identity(
+        })
+        .filter_map(|row| {
+            let parts = fields
+                .iter()
+                .map(|field| {
+                    row.get(*field)
+                        .filter(|value| !value.is_null())
+                        .map(|value| json_text(value.clone()))
+                })
+                .collect::<Option<Vec<String>>>()?;
+            Some(Value::String(encode_identity(
                 parts.iter().map(String::as_str),
-            )));
-        }
-    }
-    Some(keys)
+            )))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -825,17 +864,30 @@ mod tests {
 
     #[test]
     fn a_set_of_rows_lists_each_complete_row_in_field_order() {
-        let node = Read::Text(
+        let rows = row_objects(Read::Text(
             r#"[{"id": "b", "namespace_id": "a"}, {"id": "c"}, {"id": "x y", "namespace_id": "n"}]"#,
-        );
+        ))
+        .expect("an array of objects");
         assert_eq!(
-            row_keys(node, &["namespace_id", "id"]),
-            Some(Vec::from([
+            row_keys(&rows, &["namespace_id", "id"], &[]),
+            Vec::from([
                 Value::String("a|b".into()),
                 Value::String(encode_identity(["n", "x y"])),
-            ]))
+            ])
         );
-        assert_eq!(row_keys(Read::Text("[1]"), &["id"]), None);
-        assert_eq!(row_keys(Read::Text("{}"), &["id"]), None);
+        assert_eq!(row_objects(Read::Text("[1]")), None);
+        assert_eq!(row_objects(Read::Text("{}")), None);
+    }
+
+    #[test]
+    fn a_labelled_set_of_rows_lists_only_rows_holding_each_label() {
+        let rows = row_objects(Read::Text(
+            r#"[{"id": "a", "role": "reader"}, {"id": "b", "role": "writer"}, {"id": "c"}, {"id": "d", "role": null}, {"id": 7, "role": "reader"}]"#,
+        ))
+        .expect("an array of objects");
+        assert_eq!(
+            row_keys(&rows, &["id"], &[("role".into(), "reader".into())]),
+            Vec::from([Value::String("a".into()), Value::String("7".into())])
+        );
     }
 }

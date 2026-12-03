@@ -861,6 +861,7 @@ pub(crate) fn describe_tuple_source<DB: DatabaseLike>(
         TupleSource::RequestShareGate {
             join_table,
             identity_cols,
+            shared: _,
             share_type,
             relation,
             condition,

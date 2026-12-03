@@ -912,6 +912,22 @@ impl ConditionParameterAllocator {
         ConditionParameterNamespace { used }
     }
 
+    /// The parameter a request presents `setting` under, its source's own where it reads
+    /// the whole source, and otherwise its derived name, rehashed where a request source
+    /// holds that name.
+    fn setting_parameter(&self, setting: &RequestSetting) -> ConditionParameterName {
+        let parameter = setting.request_parameter().into_owned();
+        if parameter == *setting.source.condition_parameter()
+            || !self.request_sources.contains_key(&parameter)
+        {
+            return parameter;
+        }
+        clamped_parameter(ConditionParameterName::derived(&format!(
+            "{parameter}_{}",
+            stable_hex_suffix(parameter.as_str())
+        )))
+    }
+
     /// What a condition compares a row with for `threshold`. The instant shifted by a
     /// fixed length is the request clock and a CEL duration, and every other threshold
     /// is a parameter of its own.
@@ -949,14 +965,19 @@ impl ConditionParameterAllocator {
         if self.request_sources.contains_key(&name) {
             name = derived(&format!("{name}_{}", stable_hex_suffix(name.as_str())));
         }
-        if name.as_str().len() <= MAX_PARAMETER_NAME_CHARS {
-            return name;
-        }
-        let suffix = stable_hex_suffix(name.as_str());
-        let mut clamped = name.to_string();
-        clamped.truncate(MAX_PARAMETER_NAME_CHARS - suffix.len() - 1);
-        derived(&format!("{clamped}_{suffix}"))
+        clamped_parameter(name)
     }
+}
+
+/// `name`, cut and ended by a hash of itself where it is longer than a model takes.
+fn clamped_parameter(name: ConditionParameterName) -> ConditionParameterName {
+    if name.as_str().len() <= MAX_PARAMETER_NAME_CHARS {
+        return name;
+    }
+    let suffix = stable_hex_suffix(name.as_str());
+    let mut clamped = name.to_string();
+    clamped.truncate(MAX_PARAMETER_NAME_CHARS - suffix.len() - 1);
+    ConditionParameterName::derived(&format!("{clamped}_{suffix}"))
 }
 
 /// What a condition compares a row with for one clock threshold.
@@ -1652,6 +1673,7 @@ pub(crate) fn build_plan_typing<DB: DatabaseLike>(
                 separator: None,
                 is_list: false,
                 row_fields: Vec::new(),
+                row_labels: Vec::new(),
                 normalization: None,
             }),
     );
@@ -2037,7 +2059,7 @@ fn note_request_contracts(plan: &TypePlan, notes: &mut Vec<TranslationNote>) {
         Option<String>,
         Option<String>,
         bool,
-        Vec<String>,
+        (Vec<String>, Vec<(String, String)>),
         Option<RequestNormalization>,
     );
     let mut contracts: BTreeSet<Contract> = BTreeSet::new();
@@ -2057,7 +2079,7 @@ fn note_request_contracts(plan: &TypePlan, notes: &mut Vec<TranslationNote>) {
                     Some(setting_key.clone()),
                     separator.clone(),
                     matches!(comparison, RequestComparison::CallerSetHolds),
-                    Vec::new(),
+                    (Vec::new(), Vec::new()),
                     *normalization,
                 ));
             }
@@ -2069,7 +2091,7 @@ fn note_request_contracts(plan: &TypePlan, notes: &mut Vec<TranslationNote>) {
                         Some(compared.setting_key.clone()),
                         compared.separator.clone(),
                         matches!(compared.comparison, RequestComparison::CallerSetHolds),
-                        compared.row_fields.clone(),
+                        (compared.row_fields.clone(), compared.row_labels.clone()),
                         compared.normalization,
                     )
                 }));
@@ -2080,7 +2102,7 @@ fn note_request_contracts(plan: &TypePlan, notes: &mut Vec<TranslationNote>) {
                     Some(atom.setting_key.clone()),
                     atom.separator.clone(),
                     matches!(atom.comparison, RequestComparison::CallerSetHolds),
-                    Vec::new(),
+                    (Vec::new(), Vec::new()),
                     atom.normalization,
                 ));
             }
@@ -2090,20 +2112,23 @@ fn note_request_contracts(plan: &TypePlan, notes: &mut Vec<TranslationNote>) {
                     Some(presence.setting_key.clone()),
                     None,
                     false,
-                    Vec::new(),
+                    (Vec::new(), Vec::new()),
                     None,
                 ));
             }
             _ => {}
         }
     }
-    for (parameter, setting_key, separator, is_list, row_fields, normalization) in contracts {
+    for (parameter, setting_key, separator, is_list, (row_fields, row_labels), normalization) in
+        contracts
+    {
         notes.push(TranslationNote::CallerSuppliesConditionParameter {
             parameter,
             setting_key,
             separator,
             is_list,
             row_fields,
+            row_labels,
             normalization,
         });
     }

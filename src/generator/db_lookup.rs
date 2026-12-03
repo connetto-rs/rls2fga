@@ -133,7 +133,7 @@ pub(crate) fn row_uniquely_keys<DB: DatabaseLike>(
     not_null_unique_keys(table_info, db).any(|key| covered(&key))
 }
 
-fn declared_column<'db, DB: DatabaseLike>(
+pub(crate) fn declared_column<'db, DB: DatabaseLike>(
     table: &TableId,
     column: &str,
     db: &'db DB,
