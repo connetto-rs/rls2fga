@@ -1198,8 +1198,7 @@ fn emit_blocked_set<DB: DatabaseLike>(
                 if holder.is_none() && pattern.pairs.settings.is_empty() {
                     continue;
                 }
-                rows_reaching_pairs(pattern, holder, ctx, table_plan, all_types)
-                    .unwrap_or_else(|| deny_expr(table_plan))
+                rows_reaching_pairs(pattern, holder, ctx, table_plan, all_types)?
             }
             ExcludedSet::Flag(flag) => translate_pattern(
                 &flag.pattern,
