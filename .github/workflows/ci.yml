@@ -41,9 +41,9 @@ jobs:
       - name: Run quality checks
         run: |
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --all-features -- -D warnings
-          cargo test --workspace --all-features --no-run --lib --tests
-          cargo test --workspace --doc --all-features
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-features --no-run --lib --tests
+          cargo test --locked --workspace --doc --all-features
 
   no-std:
     name: no_std build (thumbv7em-none-eabi)
@@ -62,7 +62,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build lib without std for a bare-metal target
-        run: cargo build --lib --no-default-features --target thumbv7em-none-eabi
+        run: cargo build --locked --lib --no-default-features --target thumbv7em-none-eabi
 
   msrv:
     name: Minimum supported Rust (1.92)
@@ -83,8 +83,8 @@ jobs:
 
       - name: Check both libraries on the declared rust-version
         run: |
-          cargo check --workspace --lib --all-features
-          cargo check --workspace --lib --no-default-features
+          cargo check --locked --workspace --lib --all-features
+          cargo check --locked --workspace --lib --no-default-features
 
   docs:
     name: Rustdoc (warnings denied)
@@ -103,7 +103,7 @@ jobs:
       - name: Build docs
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --all-features --no-deps
+        run: cargo doc --locked --all-features --no-deps
 
   coverage:
     name: Coverage and runtime parity (${{ matrix.label }})
@@ -168,9 +168,9 @@ jobs:
           SHARDS: ${{ matrix.shards }}
         run: |
           if [ "$SHARD" -eq 0 ]; then
-            cargo llvm-cov -p rls2fga -p rls2fga-types --no-report --features parity --lib --test flat_contract
+            cargo llvm-cov --locked -p rls2fga -p rls2fga-types --no-report --features parity --lib --test flat_contract
           fi
-          mapfile -t names < <(cargo llvm-cov -p rls2fga --no-report --features parity --test it -- --list --format terse | sed -n 's/: test$//p' | LC_ALL=C sort)
+          mapfile -t names < <(cargo llvm-cov --locked -p rls2fga --no-report --features parity --test it -- --list --format terse | sed -n 's/: test$//p' | LC_ALL=C sort)
           slice=()
           for index in "${!names[@]}"; do
             if (( index % SHARDS == SHARD )); then
@@ -182,7 +182,7 @@ jobs:
             exit 1
           fi
           echo "Shard $SHARD of $SHARDS runs ${#slice[@]} of ${#names[@]} tests"
-          cargo llvm-cov -p rls2fga --no-report --features parity --test it -- --exact "${slice[@]}"
+          cargo llvm-cov --locked -p rls2fga --no-report --features parity --test it -- --exact "${slice[@]}"
 
       - name: Verify Docker availability
         if: matrix.suite == 'containers'
@@ -196,7 +196,7 @@ jobs:
 
       - name: Run the container-backed suites
         if: matrix.suite == 'containers'
-        run: cargo llvm-cov -p rls2fga --no-report --features parity --test it -- --ignored --test-threads="$(nproc)"
+        run: cargo llvm-cov --locked -p rls2fga --no-report --features parity --test it -- --ignored --test-threads="$(nproc)"
 
       - name: Report coverage for both workspace packages
         run: cargo llvm-cov report -p rls2fga -p rls2fga-types --lcov --output-path lcov.info
