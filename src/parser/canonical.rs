@@ -12,8 +12,8 @@ use sqlparser::{
 };
 use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer, SemanticContext, Site};
 use sqlparser_expr_eval::{
-    CallResolution, Callee, CastDescription, Coercion, CommonType, CommonTypeKind, Context,
-    Evaluation, Guarantees, MembershipCoercions, OperatorCoercions, OperatorDescription,
+    CallResolution, Callee, CastDescription, CastResolution, Coercion, CommonType, CommonTypeKind,
+    Context, Evaluation, Guarantees, MembershipCoercions, OperatorCoercions, OperatorDescription,
     PatternCoercions, QuantifiedCoercions, QueryEvaluation, RangeCoercions, Resolved, TextRules,
     Type,
 };
@@ -229,7 +229,7 @@ impl<Proofs: Context> Context for OutputReferences<Proofs> {
         &mut self,
         cast: &Expr,
         source: &Type<Self::Type>,
-    ) -> Result<Option<Coercion<Self::Cast, Self::Type>>, Self::Error> {
+    ) -> Result<CastResolution<Self::Cast, Self::Type>, Self::Error> {
         self.proofs.explicit_cast(cast, source)
     }
 
@@ -237,7 +237,7 @@ impl<Proofs: Context> Context for OutputReferences<Proofs> {
         &mut self,
         source: &Type<Self::Type>,
         target: &Type<Self::Type>,
-    ) -> Result<Option<Coercion<Self::Cast, Self::Type>>, Self::Error> {
+    ) -> Result<CastResolution<Self::Cast, Self::Type>, Self::Error> {
         self.proofs.explicit_coercion(source, target)
     }
 

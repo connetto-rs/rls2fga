@@ -24,9 +24,10 @@ use sqlparser::ast::{
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 use sqlparser_canonicalize::SemanticContext;
 use sqlparser_expr_eval::{
-    coerce, evaluate, evaluate_with_facts, Coercion, CoercionStep, Context, Evaluation,
-    EvaluationSettings, Guarantees, MembershipCoercions, MembershipElement, OperatorCoercions,
-    PatternCoercions, QuantifiedCoercions, QuantifiedElements, RangeCoercions, Type, Volatility,
+    coerce, evaluate, evaluate_with_facts, CastResolution, Coercion, CoercionStep, Context,
+    Evaluation, EvaluationSettings, Guarantees, MembershipCoercions, MembershipElement,
+    OperatorCoercions, PatternCoercions, QuantifiedCoercions, QuantifiedElements, RangeCoercions,
+    Type, Volatility,
 };
 
 use crate::classifier::recognizers::unparenthesize;
@@ -814,7 +815,7 @@ fn read_before_domain_check<C: Context>(context: &mut C, occurrence: &Expr) -> b
     ) {
         return false;
     }
-    let Ok(Some(mut plan)) =
+    let Ok(CastResolution::Coercion(mut plan)) =
         context.explicit_cast(occurrence, &Type::Builtin(BuiltinType::Unknown))
     else {
         return false;
