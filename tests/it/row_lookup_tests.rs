@@ -483,43 +483,33 @@ fn an_inline_lookup_over_a_derived_table_is_not_read() {
     assert_eq!(classified.confidence, ConfidenceLevel::D, "{classified:?}");
 }
 
+/// The insert check `authz.allowed()` of a schema declaring `allowed` as `body`.
+fn check_calling(body: &str) -> ClassifiedExpr {
+    let schema = schema("SELECT NULL::uuid", "authz.allowed()").replace(
+        "ALTER TABLE objects ENABLE ROW LEVEL SECURITY;",
+        &format!(
+            "CREATE FUNCTION authz.allowed() RETURNS BOOLEAN LANGUAGE sql STABLE {body}\n\
+             ALTER TABLE objects ENABLE ROW LEVEL SECURITY;"
+        ),
+    );
+    Schema::parse(&format!("{ROLES}{schema}"))
+        .expect("schema parses")
+        .classify(&translator(settings(false)))
+        .into_iter()
+        .find(|policy| policy.table_name() == "objects")
+        .and_then(|policy| policy.with_check_classification().cloned())
+        .expect("the insert check classifies")
+}
+
 /// A whole check calling a function reads its body only where that body is one
 /// `LANGUAGE sql` expression, and names what keeps any other body unread.
 #[test]
 fn a_check_calling_a_body_it_cannot_read_names_why() {
-    fn unreadable_check_schema(declaration: &str) -> String {
-        schema("SELECT NULL::uuid", "authz.allowed()").replace(
-            "ALTER TABLE objects ENABLE ROW LEVEL SECURITY;",
-            &format!("{declaration}\nALTER TABLE objects ENABLE ROW LEVEL SECURITY;"),
-        )
-    }
-
-    for (declaration, reason) in [
-        (
-            "CREATE FUNCTION authz.allowed() RETURNS BOOLEAN STABLE AS $$ SELECT true $$;",
-            "declares no language",
-        ),
-        (
-            "CREATE FUNCTION authz.allowed() RETURNS BOOLEAN LANGUAGE sql STABLE \
-    BEGIN ATOMIC SELECT true; END;",
-            "has no readable body",
-        ),
-    ] {
-        let schema = unreadable_check_schema(declaration);
-        let schema = Schema::parse(&format!("{ROLES}{schema}")).expect("schema parses");
-        let schema = if reason == "declares no language" {
-            schema.parser_only("A function without a language remains parser-only")
-        } else {
-            schema
-        };
-        let classified = schema
-            .classify(&translator(settings(false)))
-            .into_iter()
-            .find(|policy| policy.table_name() == "objects")
-            .and_then(|policy| policy.with_check_classification().cloned())
-            .expect("the insert check classifies");
-        assert!(refusal(&classified).contains(reason), "{classified:?}");
-    }
+    let classified = check_calling("BEGIN ATOMIC SELECT true; END;");
+    assert!(
+        refusal(&classified).contains("has no readable body"),
+        "{classified:?}"
+    );
 }
 
 /// A `STRICT` function called with `NULL` returns `NULL` without running its body, so a

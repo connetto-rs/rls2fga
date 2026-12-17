@@ -47,7 +47,7 @@ diesel = { version = "2", optional = true, default-features = false, features = 
 url = { version = "2", optional = true }
 thiserror = { version = "2", default-features = false }
 # Policy literals and request zones name IANA zones, which PostgreSQL reads from its tz database.
-sql-values = { version = "0.8", default-features = false, features = ["tzdb"] }
+sql-values = { version = "0.9", default-features = false, features = ["tzdb"] }
 
 [dev-dependencies]
 # The web app's settings, which the web example suite compiles in, read their deployment

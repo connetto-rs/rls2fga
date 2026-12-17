@@ -4911,6 +4911,7 @@ fn function_has_current_user_arg_returns_false_for_function_with_no_arg_list() {
         name: ObjectName::from(vec![sqlparser::ast::Ident::new("my_func")]),
         args: FunctionArguments::None,
         filter: None,
+        keep: None,
         null_treatment: None,
         over: None,
         within_group: Vec::new(),
@@ -4933,6 +4934,7 @@ fn recognize_pg_has_role_returns_none_for_no_arg_list() {
         name: ObjectName::from(vec![sqlparser::ast::Ident::new("pg_has_role")]),
         args: FunctionArguments::None,
         filter: None,
+        keep: None,
         null_treatment: None,
         over: None,
         within_group: Vec::new(),
@@ -5557,7 +5559,7 @@ fn a_residual_comparing_an_inexact_column_to_a_literal_is_recognized() {
         &review_membership("s.weight > 3 AND s.weight > (SELECT max(cutoff) FROM tiers)"),
     );
     assert!(
-        sql.contains("weight > CAST(3 AS DOUBLE PRECISION)"),
+        sql.contains("weight > CAST('3' AS DOUBLE PRECISION)"),
         "a stored number against a constant needs no session, got: {sql}"
     );
 }

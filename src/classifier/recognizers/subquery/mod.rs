@@ -1159,7 +1159,6 @@ fn membership_exists_from_in_subquery<DB: DatabaseLike>(
                 sqlparser_expr_eval::evaluate_with_facts(
                     original,
                     &sqlparser::dialect::PostgreSqlDialect {},
-                    &sqlparser_expr_eval::PostgreSqlOptions::default(),
                     &mut proofs.view(),
                     &sqlparser_expr_eval::Guarantees::new(),
                     sqlparser_expr_eval::EvaluationSettings::default(),

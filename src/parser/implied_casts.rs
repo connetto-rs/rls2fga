@@ -24,9 +24,10 @@ use sqlparser::ast::{
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 use sqlparser_canonicalize::SemanticContext;
 use sqlparser_expr_eval::{
-    coerce, evaluate, evaluate_with_facts, Coercion, CoercionStep, Context, Evaluation,
-    EvaluationSettings, Guarantees, MembershipCoercions, MembershipElement, OperatorCoercions,
-    PatternCoercions, QuantifiedCoercions, QuantifiedElements, RangeCoercions, Type, Volatility,
+    coerce, evaluate, evaluate_with_facts, CastResolution, Coercion, CoercionStep, Context,
+    Evaluation, EvaluationSettings, Guarantees, MembershipCoercions, MembershipElement,
+    OperatorCoercions, PatternCoercions, QuantifiedCoercions, QuantifiedElements, RangeCoercions,
+    Type, Volatility,
 };
 
 use crate::classifier::recognizers::unparenthesize;
@@ -488,13 +489,7 @@ fn converted_operand<C: SemanticContext>(
     if sqlparser_expr_eval::coercion_volatility(context, conversion)
         .is_ok_and(|volatility| volatility == Volatility::Immutable)
     {
-        if let Ok(value) = evaluate(
-            operand,
-            &PostgreSqlDialect {},
-            &sqlparser_expr_eval::PostgreSqlOptions::default(),
-            context,
-            &Guarantees::new(),
-        ) {
+        if let Ok(value) = evaluate(operand, &PostgreSqlDialect {}, context, &Guarantees::new()) {
             if let Ok(converted) = coerce(context, value, conversion) {
                 if let Some(constant) = constant_expression(&converted) {
                     return constant;
@@ -772,7 +767,6 @@ fn folded_literal_casts<DB: DatabaseLike>(
                 if let Ok(facts) = evaluate_with_facts(
                     occurrence,
                     &PostgreSqlDialect {},
-                    &sqlparser_expr_eval::PostgreSqlOptions::default(),
                     &mut view,
                     &Guarantees::new(),
                     EvaluationSettings::default(),
@@ -814,7 +808,7 @@ fn read_before_domain_check<C: Context>(context: &mut C, occurrence: &Expr) -> b
     ) {
         return false;
     }
-    let Ok(Some(mut plan)) =
+    let Ok(CastResolution::Coercion(mut plan)) =
         context.explicit_cast(occurrence, &Type::Builtin(BuiltinType::Unknown))
     else {
         return false;
@@ -844,7 +838,6 @@ fn pushed_constructor_casts<DB: DatabaseLike>(
         if let Ok(facts) = evaluate_with_facts(
             &expression,
             &PostgreSqlDialect {},
-            &sqlparser_expr_eval::PostgreSqlOptions::default(),
             &mut view,
             &Guarantees::new(),
             EvaluationSettings::default(),
@@ -1085,6 +1078,7 @@ fn rebuilt<C: SemanticContext>(
                 expr,
                 pattern,
                 escape_char,
+                ..
             }
             | Expr::ILike {
                 negated,
@@ -1115,8 +1109,9 @@ fn rebuilt<C: SemanticContext>(
                     replacements,
                 ))
             });
-            Some(if matches!(current, Expr::Like { .. }) {
+            Some(if let Expr::Like { kind, .. } = current {
                 Expr::Like {
+                    kind: *kind,
                     negated: *negated,
                     any: false,
                     expr,
@@ -1816,7 +1811,6 @@ mod tests {
             let value = evaluate(
                 &expression,
                 &PostgreSqlDialect {},
-                &sqlparser_expr_eval::PostgreSqlOptions::default(),
                 &mut context,
                 &Guarantees::new(),
             )

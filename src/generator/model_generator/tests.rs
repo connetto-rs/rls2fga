@@ -1481,6 +1481,7 @@ fn positional_function_arg_returns_none_for_non_list_args() {
         name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("test_fn"))]),
         args: FunctionArguments::None,
         filter: None,
+        keep: None,
         null_treatment: None,
         over: None,
         within_group: vec![],

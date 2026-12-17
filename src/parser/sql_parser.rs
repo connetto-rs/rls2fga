@@ -25,7 +25,7 @@ pub enum SchemaError {
 /// naming a column that resolves to nothing. Those refusals are what keeps the
 /// rest of the pipeline total, since it resolves references eagerly.
 pub fn parse_schema(sql: &str) -> Result<ParserDB, SchemaError> {
-    Ok(schema_options().parse::<PostgreSqlDialect>(sql)?)
+    Ok(schema_options().parse(&PostgreSqlDialect {}, sql)?)
 }
 
 /// [`parse_schema`] for a schema created in a session whose `TimeZone` is `zone`.
@@ -43,7 +43,7 @@ pub fn parse_schema(sql: &str) -> Result<ParserDB, SchemaError> {
 pub fn parse_schema_in_time_zone(sql: &str, zone: &str) -> Result<ParserDB, SchemaError> {
     Ok(schema_options()
         .with_session_time_zone(zone)?
-        .parse::<PostgreSqlDialect>(sql)?)
+        .parse(&PostgreSqlDialect {}, sql)?)
 }
 
 fn schema_options() -> ParseOptions {

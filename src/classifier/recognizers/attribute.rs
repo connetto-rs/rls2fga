@@ -1606,7 +1606,9 @@ fn folded_literal_with_targets<'expression>(
         sql_values::postgres::CastValue::Bpchar(text) => {
             Some(AttributeLiteral::Text(text.as_text().to_string()))
         }
-        sql_values::postgres::CastValue::Date(_)
+        sql_values::postgres::CastValue::Float4(_)
+        | sql_values::postgres::CastValue::Float8(_)
+        | sql_values::postgres::CastValue::Date(_)
         | sql_values::postgres::CastValue::Timestamp(_)
         | sql_values::postgres::CastValue::TimestampTz(_)
         | sql_values::postgres::CastValue::Time(_)

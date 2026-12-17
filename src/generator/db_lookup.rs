@@ -184,7 +184,7 @@ pub(crate) fn column_compares_bytewise<DB: DatabaseLike>(
     declared_column(table, column, db).is_some_and(|column| match column.collation(db) {
         Ok(ColumnCollation::DatabaseDefault) => true,
         Ok(ColumnCollation::Named(named)) => named.postgres_deterministic() == Some(true),
-        Ok(ColumnCollation::Unknown) | Err(_) => false,
+        Ok(ColumnCollation::Unknown | ColumnCollation::Absent) | Err(_) => false,
     })
 }
 
@@ -207,7 +207,9 @@ pub(crate) fn key_collation_refusal<DB: DatabaseLike>(
         Ok(ColumnCollation::Named(named)) => {
             format!("the collation {}", displayed_collation(&named))
         }
-        Ok(ColumnCollation::Unknown) | Err(_) => "a collation the schema does not resolve".into(),
+        Ok(ColumnCollation::Unknown | ColumnCollation::Absent) | Err(_) => {
+            "a collation the schema does not resolve".into()
+        }
     };
     Some(format!(
         "{table}.{column} compares under {collation}, which PostgreSQL can find equal for two \

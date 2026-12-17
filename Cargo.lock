@@ -437,6 +437,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "console"
 version = "0.16.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -600,8 +609,8 @@ dependencies = [
 
 [[package]]
 name = "diesel"
-version = "2.4.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#cf9647843566d8caf81b4078fe349c44d6216c3a"
+version = "2.4.1"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#07ae7f46c14180bf90a840b236cf43c9c70b4afc"
 dependencies = [
  "bigdecimal",
  "bitflags",
@@ -627,7 +636,7 @@ dependencies = [
 [[package]]
 name = "diesel_attribute_parser"
 version = "0.1.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#cf9647843566d8caf81b4078fe349c44d6216c3a"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#07ae7f46c14180bf90a840b236cf43c9c70b4afc"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -636,8 +645,8 @@ dependencies = [
 
 [[package]]
 name = "diesel_derives"
-version = "2.4.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#cf9647843566d8caf81b4078fe349c44d6216c3a"
+version = "2.4.1"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#07ae7f46c14180bf90a840b236cf43c9c70b4afc"
 dependencies = [
  "diesel_attribute_parser",
  "diesel_table_macro_syntax",
@@ -650,7 +659,7 @@ dependencies = [
 [[package]]
 name = "diesel_table_macro_syntax"
 version = "0.4.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#cf9647843566d8caf81b4078fe349c44d6216c3a"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#07ae7f46c14180bf90a840b236cf43c9c70b4afc"
 dependencies = [
  "syn 3.0.10",
 ]
@@ -696,7 +705,7 @@ checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 [[package]]
 name = "dsl_auto_type"
 version = "0.3.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#cf9647843566d8caf81b4078fe349c44d6216c3a"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#07ae7f46c14180bf90a840b236cf43c9c70b4afc"
 dependencies = [
  "darling",
  "either",
@@ -717,6 +726,18 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "encode_unicode"
@@ -1373,9 +1394,9 @@ dependencies = [
 
 [[package]]
 name = "inventory"
-version = "0.3.26"
+version = "0.3.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f6a34cdc93c0207f6866c9d06c997c5d1dba66f39aac2866d351f5911f67da1"
+checksum = "5e1441be27a32db5bbd5cc938e6f105fb6b3b89a00b89640c85faed43d1287fe"
 dependencies = [
  "rustversion",
 ]
@@ -1971,7 +1992,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5591bac6554a8348b2290eb1209da5ed2bc794e1"
 dependencies = [
  "diesel",
  "pg_diesel_core",
@@ -1985,7 +2006,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5591bac6554a8348b2290eb1209da5ed2bc794e1"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -2001,7 +2022,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg14"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5591bac6554a8348b2290eb1209da5ed2bc794e1"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -2012,7 +2033,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg15"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5591bac6554a8348b2290eb1209da5ed2bc794e1"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -2023,7 +2044,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg16"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5591bac6554a8348b2290eb1209da5ed2bc794e1"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -2034,7 +2055,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg17"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5591bac6554a8348b2290eb1209da5ed2bc794e1"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -2045,7 +2066,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d9610c8255fddd95687bfc3c56ec2f8f7f6464e3"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5591bac6554a8348b2290eb1209da5ed2bc794e1"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -2098,6 +2119,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
+]
+
+[[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
+]
+
+[[package]]
+name = "postgres-jsonb-canonical"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7cefe35610bb56653dd85d53b2c00504c05415ab9b4581de1a2c2cc83e86bbb5"
+dependencies = [
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -2544,8 +2587,9 @@ dependencies = [
 [[package]]
 name = "rlsish"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/rlsish?branch=main#602d2b992d6f68fd001471123e64e88240a804e6"
+source = "git+https://github.com/connetto-rs/rlsish?branch=main#14704de4bd6bceb37b6239c85d8a1662d0c9a244"
 dependencies = [
+ "sql-predicate-vm",
  "sql-traits",
  "sqlparser",
  "thiserror",
@@ -2908,9 +2952,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "sql-predicate-vm"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/sql-predicate-vm?branch=main#791b14bf2ed3d0b2b31a4e3b90f268613d12ab8a"
+dependencies = [
+ "bigdecimal",
+ "chrono",
+ "postcard",
+ "postgres-jsonb-canonical",
+ "serde",
+ "serde_json",
+ "sql-traits",
+ "sql-values",
+ "sqlparser",
+ "sqlparser-canonicalize",
+ "sqlparser-expr-eval",
+ "sqlstate 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#c6174ef37bcbb51ee2ef24032d03e45a6674b202"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#09b35ad00978d49cb7d857c7d70b277ba0073fb1"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -2924,6 +2989,7 @@ dependencies = [
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",
  "sqlparser-plpgsql-dataflow",
+ "sqlparser-walk",
  "sqlstate 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "stacker",
  "thiserror",
@@ -2934,17 +3000,20 @@ dependencies = [
 
 [[package]]
 name = "sql-values"
-version = "0.8.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#b858b06d914f15d3c2e4ac4d8cce4570186d36b1"
+version = "0.9.0"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#57cd9f3c96c3b95a5c2189ec14e57b95e7a1b0c6"
 dependencies = [
+ "bigdecimal",
  "jiff 0.2.46",
+ "serde",
+ "sqlstate 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror",
 ]
 
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#140ff042897f7deb18f1bbcfc53c49a39a976180"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#c397e87769ae53d14d3f38fd995a7007c2255815"
 dependencies = [
  "log",
  "recursive",
@@ -2954,35 +3023,39 @@ dependencies = [
 
 [[package]]
 name = "sqlparser-canonicalize"
-version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#c7a0bf0758357b92b1d7c8dfe8dc11671d438ed0"
+version = "0.3.0"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#43091f4251e7c47e3e468f9224c2b563c93e31e9"
 dependencies = [
  "recursive",
  "seahash",
  "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
+ "sqlparser-walk",
  "thiserror",
 ]
 
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#279a42e62745f5393e3c748ea8aee9408143f86b"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#ab4d8a027c63d5c7ecf2d835ece8051cd95941ff"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
  "rpds",
  "sql-values",
  "sqlparser",
+ "sqlparser-walk",
+ "sqlstate 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
 name = "sqlparser-plpgsql"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-plpgsql?branch=main#6b1c998713848831ba2c85909d202601bc89dbe8"
+source = "git+https://github.com/connetto-rs/sqlparser-plpgsql?branch=main#83a285db4bdbbc05bbf46d700431fd48c86acda0"
 dependencies = [
  "sqlparser",
+ "sqlparser-walk",
  "sqlstate 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror",
 ]
@@ -2990,19 +3063,28 @@ dependencies = [
 [[package]]
 name = "sqlparser-plpgsql-dataflow"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#6fad5492b706711824df05d3a24d477646182a44"
+source = "git+https://github.com/connetto-rs/sqlparser-plpgsql-dataflow?branch=main#57db5fb071920092c0ff532e0ec534b1ce5c1db5"
 dependencies = [
  "sqlparser",
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",
+ "sqlparser-walk",
  "sqlstate 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror",
 ]
 
 [[package]]
+name = "sqlparser-walk"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/sqlparser-walk?branch=main#29424188e8bebc2a510acd5919fdbbd725ac428b"
+dependencies = [
+ "sqlparser",
+]
+
+[[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#140ff042897f7deb18f1bbcfc53c49a39a976180"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#c397e87769ae53d14d3f38fd995a7007c2255815"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3018,7 +3100,7 @@ checksum = "858cea190fe7555971c35a5eb336858f1bf962a2bd7ceb8704fb1759b36af2cd"
 [[package]]
 name = "sqlstate"
 version = "0.2.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=main#cf9647843566d8caf81b4078fe349c44d6216c3a"
+source = "git+https://github.com/diesel-rs/diesel?branch=main#07ae7f46c14180bf90a840b236cf43c9c70b4afc"
 
 [[package]]
 name = "stable_deref_trait"
@@ -3584,6 +3666,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

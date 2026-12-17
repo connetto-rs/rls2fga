@@ -2535,8 +2535,8 @@ fn held_edges<DB: DatabaseLike>(
     function: &str,
     table: &DB::Table,
     time_bounds: &[TimeBound<'_, DB>],
-    exclusions: &[sql_traits::structs::ExcludedSet<'_, DB>],
-    caps: &[RowCap<'_, DB>],
+    exclusions: &[sql_traits::structs::ExcludedSet<'_, DB, &DB::Column>],
+    caps: &[RowCap<'_, DB, CapOperand<'_, DB>>],
     db: &DB,
     registry: &FunctionRegistry,
 ) -> Result<Option<HeldEdges>, HelperRefusal> {
@@ -2921,7 +2921,7 @@ fn outside_sets<DB: DatabaseLike>(
 fn declared_exclusion<'db, DB: DatabaseLike>(
     function: &str,
     (table, column): (&DB::Table, &'db DB::Column),
-    excluded: &sql_traits::structs::ExcludedSet<'db, DB>,
+    excluded: &sql_traits::structs::ExcludedSet<'db, DB, &'db DB::Column>,
     db: &DB,
     registry: &FunctionRegistry,
     named: impl FnOnce() -> Result<TableId, HelperRefusal>,
@@ -3151,7 +3151,7 @@ fn time_bound<DB: DatabaseLike>(bound: &TimeBound<'_, DB>) -> HelperTimeBound {
 /// column where it has one.
 fn grant_rows<DB: DatabaseLike>(
     table: &DB::Table,
-    restrictions: &[Restriction<'_, DB>],
+    restrictions: &[Restriction<&DB::Column>],
     read_labels: Vec<AttributePredicate>,
     db: &DB,
 ) -> Result<GrantRows, HelperRefusal> {
@@ -3301,7 +3301,7 @@ fn caller_identity(text: &str, data_type: &DataType) -> Option<String> {
 /// `sql-traits` keeps only the literal kinds [`literal`] reads, and a value it ever
 /// kept otherwise is dropped, which narrows, since the relations load no row for an
 /// empty list.
-fn restriction<DB: DatabaseLike>(kept: &Restriction<'_, DB>) -> AttributePredicate {
+fn restriction<Column: ColumnLike>(kept: &Restriction<&Column>) -> AttributePredicate {
     let test = match kept {
         Restriction::In(set) => {
             AttributeTest::In(set.values().iter().filter_map(literal).collect())
@@ -3712,7 +3712,7 @@ fn helper_join<DB: DatabaseLike>(
     table: &TableId,
     other: &DB::Table,
     columns: &[(&DB::Column, &DB::Column)],
-    (restrictions, time_bounds): (&[Restriction<'_, DB>], &[TimeBound<'_, DB>]),
+    (restrictions, time_bounds): (&[Restriction<&DB::Column>], &[TimeBound<'_, DB>]),
     db: &DB,
 ) -> Result<HelperJoin, HelperRefusal> {
     let other = table_identity(other);
@@ -3751,7 +3751,10 @@ fn helper_join<DB: DatabaseLike>(
 
 /// Whether `cap` keeps the rows whose `object`, the arm's own key, the helper it calls
 /// returns, for every request alike.
-fn caps_own_key<DB: DatabaseLike>(cap: &RowCap<'_, DB>, object: &DB::Column) -> bool {
+fn caps_own_key<DB: DatabaseLike>(
+    cap: &RowCap<'_, DB, CapOperand<'_, DB>>,
+    object: &DB::Column,
+) -> bool {
     cap.lift().is_none()
         && matches!(cap.operands(), [CapOperand::Column(column)] if same_column::<DB>(column, object))
 }
@@ -3759,7 +3762,7 @@ fn caps_own_key<DB: DatabaseLike>(cap: &RowCap<'_, DB>, object: &DB::Column) -> 
 /// The call whose keys at `level` a cap on the arm's own key `object` keeps the rows of.
 fn within_call<DB: DatabaseLike>(
     function: &str,
-    cap: &RowCap<'_, DB>,
+    cap: &RowCap<'_, DB, CapOperand<'_, DB>>,
     object: &DB::Column,
     level: &TableId,
     db: &DB,
@@ -3792,7 +3795,7 @@ struct PairsCall<'a, 'db, DB: DatabaseLike> {
 
 impl<'a, 'db, DB: DatabaseLike> PairsCall<'a, 'db, DB> {
     /// The call `cap` keeps the rows within.
-    fn within(cap: &'a RowCap<'db, DB>) -> Self {
+    fn within(cap: &'a RowCap<'db, DB, CapOperand<'db, DB>>) -> Self {
         Self {
             read: ReadSet::read(cap.source(), cap.set()),
             operands: cap.operands(),
@@ -3803,7 +3806,7 @@ impl<'a, 'db, DB: DatabaseLike> PairsCall<'a, 'db, DB> {
 
     /// The call `excluded` keeps the rows outside, compared with `operands`, its columns.
     fn outside(
-        excluded: &'a sql_traits::structs::ExcludedSet<'db, DB>,
+        excluded: &'a sql_traits::structs::ExcludedSet<'db, DB, &'db DB::Column>,
         operands: &'a [CapOperand<'db, DB>],
     ) -> Self {
         Self {
@@ -3825,7 +3828,7 @@ fn column_operands<'db, DB: DatabaseLike>(columns: &[&'db DB::Column]) -> Vec<Ca
 /// level's row.
 fn helper_cap<'db, DB: DatabaseLike>(
     function: &str,
-    (table, joined): (&DB::Table, &[JoinedRow<'db, DB>]),
+    (table, joined): (&DB::Table, &[JoinedRow<'db, DB, &'db DB::Column>]),
     call: &PairsCall<'_, 'db, DB>,
     db: &DB,
     registry: &FunctionRegistry,
@@ -3872,7 +3875,7 @@ fn edge_cap<DB: DatabaseLike>(
 /// no tuple names it, so the exclusion is refused unless both sides are proven `NOT NULL`.
 fn paired_cap<'db, DB: DatabaseLike, L>(
     function: &str,
-    (table, joined): (&DB::Table, &[JoinedRow<'db, DB>]),
+    (table, joined): (&DB::Table, &[JoinedRow<'db, DB, &'db DB::Column>]),
     call: &PairsCall<'_, 'db, DB>,
     db: &DB,
     registry: &FunctionRegistry,
@@ -4363,7 +4366,7 @@ struct HeldOperand<'a, 'db, DB: DatabaseLike> {
     /// Its position among the cap's operands.
     position: usize,
     /// The joined row it is read from beside that row's index, `None` for the held row.
-    joined: Option<(usize, &'a JoinedRow<'db, DB>)>,
+    joined: Option<(usize, &'a JoinedRow<'db, DB, &'db DB::Column>)>,
     /// The column read.
     column: &'db DB::Column,
     /// The held row's column holding the same value, `None` where no join equates one.
@@ -4433,7 +4436,7 @@ struct PairedCap<'a, 'db, DB: DatabaseLike> {
     /// The table of the capped rows.
     table: &'a DB::Table,
     /// The rows each capped row joins.
-    joined: &'a [JoinedRow<'db, DB>],
+    joined: &'a [JoinedRow<'db, DB, &'db DB::Column>],
     /// The arms returning the pairs.
     arms: CapArms<'a, 'db, DB>,
 }

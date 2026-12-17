@@ -135,7 +135,7 @@ fn parse_as_creator(schema: &str, creator: &str, time_zone: &str) -> Result<Pars
         .with_access_resolution(AccessResolution::OpenWorld)
         .with_session_role(creator)
         .with_session_time_zone(time_zone)?
-        .parse::<PostgreSqlDialect>(&schema)?)
+        .parse(&PostgreSqlDialect {}, &schema)?)
 }
 
 diesel::define_sql_function! {

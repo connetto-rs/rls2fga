@@ -606,11 +606,6 @@ enum BodyRefusal {
          LANGUAGE sql body expands"
     )]
     Language { function: String, language: String },
-    #[error(
-        "Function '{function}' declares no language, and only a single-expression \
-         LANGUAGE sql body expands"
-    )]
-    NoLanguage { function: String },
     #[error("The body of '{function}' does not parse back ({error}), so the call is not expanded")]
     Unparsable { function: String, error: String },
     #[error(
@@ -638,15 +633,10 @@ fn call_body<DB: DatabaseLike>(
     match function.stored_language().as_deref() {
         Some("sql") => {}
         _ if compared => return None,
-        Some(_) => {
+        _ => {
             return Some(Err(BodyRefusal::Language {
                 function: function_name(),
                 language: function.language().unwrap_or("unknown").to_string(),
-            }))
-        }
-        None => {
-            return Some(Err(BodyRefusal::NoLanguage {
-                function: function_name(),
             }))
         }
     }

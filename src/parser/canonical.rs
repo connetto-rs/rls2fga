@@ -12,10 +12,10 @@ use sqlparser::{
 };
 use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer, SemanticContext, Site};
 use sqlparser_expr_eval::{
-    CallResolution, Callee, CastDescription, Coercion, CommonType, CommonTypeKind, Context,
-    Evaluation, Guarantees, MembershipCoercions, OperatorCoercions, OperatorDescription,
-    PatternCoercions, QuantifiedCoercions, QueryEvaluation, RangeCoercions, Resolved, TextRules,
-    Type,
+    CallResolution, Callee, CastDescription, CastResolution, Coercion, CommonType, CommonTypeKind,
+    Context, Evaluation, Guarantees, MembershipCoercions, OperatorCoercions, OperatorDescription,
+    PatternCoercions, Planning, QuantifiedCoercions, QueryEvaluation, RangeCoercions, Resolved,
+    TextRules, Type,
 };
 
 pub(crate) fn canonical_expression<Database: DatabaseLike>(
@@ -49,9 +49,13 @@ pub(crate) fn canonical_expression<Database: DatabaseLike>(
         proofs: proofs.view(),
         columns: references.columns,
     };
-    Canonicalizer::new(&PostgreSqlDialect {})
-        .normalize_with_context(expression, &mut context, Site::Value)
-        .map(|canonical| canonical.to_string())
+    Canonicalizer::normalize_with_context(
+        &PostgreSqlDialect {},
+        expression,
+        &mut context,
+        Site::Value,
+    )
+    .map(|canonical| canonical.to_string())
 }
 
 struct ReferenceNames<'expression, 'database, Database: DatabaseLike> {
@@ -229,7 +233,7 @@ impl<Proofs: Context> Context for OutputReferences<Proofs> {
         &mut self,
         cast: &Expr,
         source: &Type<Self::Type>,
-    ) -> Result<Option<Coercion<Self::Cast, Self::Type>>, Self::Error> {
+    ) -> Result<CastResolution<Self::Cast, Self::Type>, Self::Error> {
         self.proofs.explicit_cast(cast, source)
     }
 
@@ -237,7 +241,7 @@ impl<Proofs: Context> Context for OutputReferences<Proofs> {
         &mut self,
         source: &Type<Self::Type>,
         target: &Type<Self::Type>,
-    ) -> Result<Option<Coercion<Self::Cast, Self::Type>>, Self::Error> {
+    ) -> Result<CastResolution<Self::Cast, Self::Type>, Self::Error> {
         self.proofs.explicit_coercion(source, target)
     }
 
@@ -387,8 +391,8 @@ impl<Proofs: Context> Context for OutputReferences<Proofs> {
         self.proofs.collation(name)
     }
 
-    fn may_plan_as_constant(&self, reference: &Self::Reference) -> bool {
-        self.proofs.may_plan_as_constant(reference)
+    fn planning(&mut self, expression: &Expr) -> Result<Planning, Self::Error> {
+        self.proofs.planning(expression)
     }
 }
 
@@ -399,7 +403,8 @@ mod tests {
 
     #[test]
     fn catalog_scalar_subquery_references_have_one_executable_spelling() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             r#"CREATE TABLE paper_shares (weight INT, "Weight" TEXT);"#,
         )
         .unwrap();
@@ -428,7 +433,8 @@ mod tests {
 
     #[test]
     fn shadowing_query_aliases_preserve_correlated_column_bindings() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE paper_shares (weight INT); CREATE TABLE other_rows (id INT);",
         )
         .unwrap();

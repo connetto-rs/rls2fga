@@ -248,6 +248,7 @@ impl VisitorMut for Deparsed {
                     }
                 } else {
                     Expr::Like {
+                        kind: sqlparser::ast::LikeKind::Like,
                         negated,
                         any: false,
                         expr: subject,
