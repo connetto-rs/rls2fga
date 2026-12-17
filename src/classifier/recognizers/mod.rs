@@ -545,10 +545,10 @@ pub(super) use crate::parser::expr::string_literal;
 /// Constant boolean policy.
 pub fn recognize_p10_constant_bool<DB: DatabaseLike>(
     expr: &Expr,
-    _db: &DB,
+    database: &DB,
     _registry: &FunctionRegistry,
 ) -> Option<ClassifiedExpr> {
-    constant_bool_value(expr).map(|value| ClassifiedExpr {
+    constant_bool_value(expr, database).map(|value| ClassifiedExpr {
         pattern: PatternClass::P10ConstantBool(ConstantBool { value }),
         confidence: ConfidenceLevel::A,
     })
@@ -557,7 +557,7 @@ pub fn recognize_p10_constant_bool<DB: DatabaseLike>(
 /// Boolean flag check.
 pub fn recognize_p6<DB: DatabaseLike>(
     expr: &Expr,
-    _db: &DB,
+    database: &DB,
     registry: &FunctionRegistry,
 ) -> Option<ClassifiedExpr> {
     /// Pick confidence: A when the column is explicitly registered, B otherwise.
@@ -572,7 +572,7 @@ pub fn recognize_p6<DB: DatabaseLike>(
         }
     }
 
-    if let Some((col_name, is_true)) = extract_boolean_column_equality(expr) {
+    if let Some((col_name, is_true)) = extract_boolean_column_equality(expr, database) {
         if is_true && is_public_flag_column_name(col_name.as_str()) {
             return Some(ClassifiedExpr {
                 pattern: PatternClass::P6BooleanFlag(BooleanFlag {
@@ -605,8 +605,8 @@ pub fn recognize_p6<DB: DatabaseLike>(
 }
 
 /// Negated public-flag check: not expressible as static `OpenFGA` tuples.
-pub fn is_negated_boolean_flag(expr: &Expr) -> Option<String> {
-    if let Some((col_name, value)) = extract_boolean_column_equality(expr) {
+pub fn is_negated_boolean_flag<DB: DatabaseLike>(expr: &Expr, database: &DB) -> Option<String> {
+    if let Some((col_name, value)) = extract_boolean_column_equality(expr, database) {
         if !value && is_public_flag_column_name(col_name.as_str()) {
             return Some(col_name.to_string());
         }
@@ -625,7 +625,10 @@ pub fn is_negated_boolean_flag(expr: &Expr) -> Option<String> {
     }
 }
 
-fn extract_boolean_column_equality(expr: &Expr) -> Option<(ColumnName, bool)> {
+fn extract_boolean_column_equality<DB: DatabaseLike>(
+    expr: &Expr,
+    database: &DB,
+) -> Option<(ColumnName, bool)> {
     let Expr::BinaryOp {
         left,
         op: BinaryOperator::Eq,
@@ -635,27 +638,39 @@ fn extract_boolean_column_equality(expr: &Expr) -> Option<(ColumnName, bool)> {
         return None;
     };
 
-    if let (Some(col), Some(value)) = (extract_column_name(left), constant_bool_value(right)) {
+    if let (Some(col), Some(value)) = (
+        extract_column_name(left),
+        constant_bool_value(right, database),
+    ) {
         return Some((col, value));
     }
-    if let (Some(value), Some(col)) = (constant_bool_value(left), extract_column_name(right)) {
+    if let (Some(value), Some(col)) = (
+        constant_bool_value(left, database),
+        extract_column_name(right),
+    ) {
         return Some((col, value));
     }
 
     None
 }
 
-pub(crate) fn constant_bool_value(expr: &Expr) -> Option<bool> {
-    match unwrap_cast_or_nested(expr) {
-        Expr::Value(v) => match &v.value {
-            Value::Boolean(b) => Some(*b),
-            _ => None,
-        },
-        // A negation is not a wrapper: it changes the answer, so it is read here.
-        Expr::UnaryOp {
-            op: UnaryOperator::Not,
-            expr: inner,
-        } => constant_bool_value(inner).map(|value| !value),
+pub(crate) fn constant_bool_value<DB: DatabaseLike>(expr: &Expr, database: &DB) -> Option<bool> {
+    let mut proofs = sql_traits::prelude::SemanticProofs::for_expression(
+        expr,
+        &sql_traits::prelude::ExpressionScope::Empty,
+        database,
+        sql_traits::prelude::IdentifierCase::AsWritten,
+    )
+    .ok()?;
+    let evaluated = sqlparser_expr_eval::evaluate(
+        expr,
+        &sqlparser::dialect::PostgreSqlDialect {},
+        &mut proofs.view(),
+        &sqlparser_expr_eval::Guarantees::new(),
+    )
+    .ok()?;
+    match evaluated.constant()? {
+        sql_values::postgres::PgValue::Boolean(value) => Some(*value),
         _ => None,
     }
 }
@@ -666,8 +681,8 @@ pub(crate) fn constant_bool_value(expr: &Expr) -> Option<bool> {
 /// admits nothing as soon as either side does, and an `OR` only when both do. Answered from
 /// the expression rather than from its classification, since a pattern graded `no_access`
 /// may equally be one the crate could not translate, which says nothing about the database.
-pub(crate) fn is_constantly_false(expr: &Expr) -> bool {
-    if constant_bool_value(expr) == Some(false) {
+pub(crate) fn is_constantly_false<DB: DatabaseLike>(expr: &Expr, database: &DB) -> bool {
+    if constant_bool_value(expr, database) == Some(false) {
         return true;
     }
     match unparenthesize(expr) {
@@ -675,12 +690,12 @@ pub(crate) fn is_constantly_false(expr: &Expr) -> bool {
             left,
             op: BinaryOperator::And,
             right,
-        } => is_constantly_false(left) || is_constantly_false(right),
+        } => is_constantly_false(left, database) || is_constantly_false(right, database),
         Expr::BinaryOp {
             left,
             op: BinaryOperator::Or,
             right,
-        } => is_constantly_false(left) && is_constantly_false(right),
+        } => is_constantly_false(left, database) && is_constantly_false(right, database),
         _ => false,
     }
 }

@@ -141,6 +141,50 @@ CREATE POLICY p_all ON docs FOR ALL TO PUBLIC
 }
 
 #[test]
+fn rounding_boolean_cast_policy_grants_nothing() {
+    let denied = translate(
+        "CREATE TABLE t (id UUID PRIMARY KEY);
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p ON t USING (FALSE);",
+        None,
+    );
+    for expression in [
+        "TRUE::integer::numeric(1,-1)::integer::boolean",
+        "1 = 2",
+        "CASE WHEN TRUE THEN TRUE::integer::numeric(1,-1)::integer::boolean ELSE FALSE END",
+        "CASE WHEN TRUE::integer::numeric(1,-1)::integer::boolean THEN TRUE ELSE FALSE END",
+        "TRUE AND TRUE::integer::numeric(1,-1)::integer::boolean",
+    ] {
+        let model = translate(
+            &format!(
+                "CREATE TABLE t (id UUID PRIMARY KEY);
+                 ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY p ON t USING ({expression});"
+            ),
+            None,
+        );
+        assert_eq!(model.model(), denied.model(), "{expression}");
+    }
+}
+
+#[test]
+fn rounding_boolean_cast_check_grants_nothing() {
+    let model = translate(
+        "CREATE TABLE t (id UUID PRIMARY KEY);
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p ON t FOR INSERT WITH CHECK (TRUE::integer::numeric(1,-1)::integer::boolean);",
+        None,
+    );
+    let denied = translate(
+        "CREATE TABLE t (id UUID PRIMARY KEY);
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p ON t FOR INSERT WITH CHECK (FALSE);",
+        None,
+    );
+    assert_eq!(model.model(), denied.model());
+}
+
+#[test]
 fn constant_true_false_policies_are_not_unknown() {
     const CONSTANT_POLICIES: &str = r"
 CREATE TABLE docs (id UUID PRIMARY KEY);

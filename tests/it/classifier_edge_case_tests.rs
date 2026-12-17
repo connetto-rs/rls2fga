@@ -663,24 +663,24 @@ CREATE POLICY p ON docs FOR SELECT USING (is_public IS FALSE);
 
 #[test]
 fn constant_true_classified_as_p10() {
-    let classified = classifications(&{
-        let sql = r"
-CREATE TABLE docs(id UUID PRIMARY KEY);
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY p ON docs FOR SELECT USING (TRUE);
-";
-        support::deployment::db(sql)
-    });
-    assert_eq!(classified.len(), 1);
-    let c = classified[0].using_classification().unwrap();
-    assert!(
-        matches!(
-            &c.pattern,
-            PatternClass::P10ConstantBool(ConstantBool { value: true })
-        ),
-        "TRUE should classify as P10, got: {:?}",
-        c.pattern
-    );
+    for expression in ["TRUE", "'t'::boolean"] {
+        let database = support::deployment::db(&format!(
+            "CREATE TABLE docs(id UUID PRIMARY KEY);
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p ON docs FOR SELECT USING ({expression});"
+        ));
+        let classified = classifications(&database);
+        assert_eq!(classified.len(), 1);
+        let classification = classified[0].using_classification().unwrap();
+        assert!(
+            matches!(
+                &classification.pattern,
+                PatternClass::P10ConstantBool(ConstantBool { value: true })
+            ),
+            "{expression} produced {:?}",
+            classification.pattern
+        );
+    }
 }
 
 #[test]

@@ -106,9 +106,10 @@ pub(crate) const MAX_CLASSIFY_DEPTH: u32 = 64;
 /// an OR-tree of the TRUE-branch conditions.  Returns `None` when the CASE has
 /// a non-boolean result, is not a simple searched CASE, or a FALSE branch
 /// precedes a TRUE branch, whose veto the OR-tree cannot carry.
-fn normalize_boolean_case(
+fn normalize_boolean_case<DB: DatabaseLike>(
     conditions: &[sqlparser::ast::CaseWhen],
     else_result: Option<&Expr>,
+    database: &DB,
 ) -> Option<Expr> {
     if conditions.is_empty() {
         return None;
@@ -117,7 +118,7 @@ fn normalize_boolean_case(
     // ELSE must be FALSE or absent (absent ELSE in a boolean context is NULL,
     // which we treat as false).
     if let Some(else_expr) = else_result {
-        if recognizers::constant_bool_value(else_expr) != Some(false) {
+        if recognizers::constant_bool_value(else_expr, database) != Some(false) {
             return None;
         }
     }
@@ -126,7 +127,7 @@ fn normalize_boolean_case(
     let mut true_conditions: Vec<Expr> = Vec::new();
     let mut false_branch_seen = false;
     for case_when in conditions {
-        match recognizers::constant_bool_value(&case_when.result) {
+        match recognizers::constant_bool_value(&case_when.result, database) {
             // CASE evaluates in order: an earlier FALSE branch vetoes rows this
             // condition matches, so granting past it widens.
             Some(true) if false_branch_seen => return None,
@@ -1082,7 +1083,7 @@ fn classify_expr_inner<'db, DB: DatabaseLike>(
         ..
     } = expr
     {
-        if let Some(rewritten) = normalize_boolean_case(conditions, else_result.as_deref()) {
+        if let Some(rewritten) = normalize_boolean_case(conditions, else_result.as_deref(), db) {
             return classify_expr_depth(&rewritten, db, registry, table, command, depth + 1, state);
         }
     }
@@ -1622,7 +1623,7 @@ fn recognize_leaf<'db, DB: DatabaseLike>(
 
     // Detect negated public-flag: `is_public = FALSE`, `col IS FALSE`, `col IS NOT TRUE`.
     // to P9 (attribute condition) since they cannot be expressed as static OpenFGA tuples.
-    if let Some(col) = recognizers::is_negated_boolean_flag(expr) {
+    if let Some(col) = recognizers::is_negated_boolean_flag(expr, db) {
         return Some(unknown_d(
             expr,
             format!(

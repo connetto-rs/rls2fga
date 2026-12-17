@@ -773,6 +773,13 @@ fn a_membership_read_policy_that_cannot_admit_a_row_denies_the_guarded_table() {
     assert_membership_table_denied(denied_read_policies());
 }
 
+#[test]
+fn a_rounded_constant_false_membership_policy_denies_the_guarded_table() {
+    assert_membership_table_denied(&[
+        "CREATE POLICY pm ON m FOR SELECT USING (TRUE::integer::numeric(1,-1)::integer::boolean);",
+    ]);
+}
+
 /// Every policy set in `policies` must leave the guarded table without reads, stop loading
 /// membership rows, and say why.
 fn assert_membership_table_denied(policies: &[&str]) {
@@ -1903,6 +1910,7 @@ CREATE POLICY resources_delete ON resources FOR DELETE USING (
 fn denied_read_policies() -> &'static [&'static str] {
     &[
         "CREATE POLICY pm ON m FOR SELECT USING (false);",
+        "CREATE POLICY pm ON m FOR SELECT USING (1 = 2);",
         // Parenthesised the way pg_dump writes it back.
         "CREATE POLICY pm ON m FOR SELECT USING ((false));",
         "CREATE POLICY pm ON m FOR SELECT USING (NOT true);",
@@ -1941,8 +1949,6 @@ fn possible_read_policies() -> &'static [&'static str] {
         "CREATE POLICY pm ON m FOR SELECT USING (m.user_id = current_setting('app.user_id', true));",
         // 0 rows for this data only, and the crate cannot tell, so it must not claim to.
         "CREATE POLICY pm ON m FOR SELECT USING (m.user_id = 'nobody');",
-        // 0 rows, but the crate folds no arithmetic, so this is not proven either.
-        "CREATE POLICY pm ON m FOR SELECT USING (1 = 2);",
         // One empty policy beside a live one still leaves the live one granting.
         "CREATE POLICY pm ON m FOR SELECT USING (false);\n\
          CREATE POLICY pm2 ON m FOR SELECT USING (m.user_id = current_setting('app.user_id', true));",

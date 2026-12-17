@@ -250,23 +250,25 @@ fn walk_policies<'db, DB: DatabaseLike>(
         else {
             return TableReadability::Unreadable;
         };
-        if permissive.iter().all(|using| is_constantly_false(using))
+        if permissive
+            .iter()
+            .all(|using| is_constantly_false(using, db))
             || restrictive
                 .iter()
-                .any(|(_, using)| is_constantly_false(using))
+                .any(|(_, using)| is_constantly_false(using, db))
         {
             return TableReadability::Unreadable;
         }
         if !permissive
             .iter()
-            .any(|using| constant_bool_value(using) == Some(true))
+            .any(|using| constant_bool_value(using, db) == Some(true))
         {
             rows.push(RowTest::AnyOf(
                 permissive.into_iter().map(classify).collect(),
             ));
         }
         for (term, using) in restrictive {
-            if constant_bool_value(using) == Some(true) {
+            if constant_bool_value(using, db) == Some(true) {
                 continue;
             }
             let pattern = classify(using);

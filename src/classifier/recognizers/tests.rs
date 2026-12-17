@@ -2637,6 +2637,29 @@ CREATE TABLE memberships(doc_id UUID, user_id UUID);
 }
 
 #[test]
+fn recognize_p10_evaluates_boolean_casts() {
+    let database = db_with_docs_and_members();
+    let registry = FunctionRegistry::new();
+    for (expression, expected) in [
+        ("TRUE::integer::numeric(1,-1)::integer::boolean", false),
+        ("TRUE", true),
+        ("'t'::boolean", true),
+    ] {
+        let classified = recognize_p10_constant_bool(&parse_expr(expression), &database, &registry);
+        assert!(
+            matches!(
+                classified,
+                Some(ClassifiedExpr {
+                    pattern: PatternClass::P10ConstantBool(ConstantBool { value }),
+                    confidence: ConfidenceLevel::A,
+                }) if value == expected
+            ),
+            "{expression} produced {classified:?}"
+        );
+    }
+}
+
+#[test]
 fn recognize_p10_and_p6_cover_non_matching_variants() {
     let db = db_with_docs_and_members();
     let registry = FunctionRegistry::new();
@@ -3577,21 +3600,22 @@ CREATE TABLE tasks(id UUID PRIMARY KEY, project_id UUID REFERENCES projects(id))
 
 #[test]
 fn is_negated_boolean_flag_is_false_and_is_not_true() {
+    let database = db_with_docs_and_members();
     let is_false = parse_expr("is_public IS FALSE");
     assert_eq!(
-        is_negated_boolean_flag(&is_false),
+        is_negated_boolean_flag(&is_false, &database),
         Some("is_public".to_string())
     );
 
     let is_not_true = parse_expr("is_published IS NOT TRUE");
     assert_eq!(
-        is_negated_boolean_flag(&is_not_true),
+        is_negated_boolean_flag(&is_not_true, &database),
         Some("is_published".to_string())
     );
 
     // Non-public-flag column -> None
     let non_flag = parse_expr("status IS FALSE");
-    assert!(is_negated_boolean_flag(&non_flag).is_none());
+    assert!(is_negated_boolean_flag(&non_flag, &database).is_none());
 }
 
 #[test]
@@ -5374,13 +5398,13 @@ fn is_literal_or_temporal_rejects_arbitrary_functions() {
     );
 }
 
-/// A qual that is not true rejects the row, so the question is whether the expression can
-/// ever be true. Only what the crate can prove counts: it folds no arithmetic and reads no
-/// data, so `1 = 2` and a comparison against a literal are both live as far as it knows.
+/// Constant false operands reject rows through conjunctions and disjunctions.
 #[test]
 fn is_constantly_false_propagates_over_the_boolean_tree() {
+    let database = db_with_docs_and_members();
     for empty in [
         "false",
+        "1 = 2",
         "(false)",
         "((false))",
         "NOT true",
@@ -5393,7 +5417,7 @@ fn is_constantly_false_propagates_over_the_boolean_tree() {
         "false AND some_function(owner)",
     ] {
         assert!(
-            is_constantly_false(&parse_expr(empty)),
+            is_constantly_false(&parse_expr(empty), &database),
             "`{empty}` admits no row whatever the data holds"
         );
     }
@@ -5404,15 +5428,13 @@ fn is_constantly_false_propagates_over_the_boolean_tree() {
         "false OR owner = current_user",
         "owner = current_user OR false",
         "true AND owner = current_user",
-        // Not folded, so not proven.
-        "1 = 2",
         "owner = 'nobody'",
         // Nothing is proven about an unknown alone.
         "some_function(owner)",
         "NOT false",
     ] {
         assert!(
-            !is_constantly_false(&parse_expr(live)),
+            !is_constantly_false(&parse_expr(live), &database),
             "`{live}` may admit a row, so nothing may claim otherwise"
         );
     }

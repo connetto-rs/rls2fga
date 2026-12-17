@@ -505,9 +505,24 @@ fn check_calling(body: &str) -> ClassifiedExpr {
 /// `LANGUAGE sql` expression, and names what keeps any other body unread.
 #[test]
 fn a_check_calling_a_body_it_cannot_read_names_why() {
-    let classified = check_calling("BEGIN ATOMIC SELECT true; END;");
+    let classified =
+        check_calling("BEGIN ATOMIC SELECT EXISTS (SELECT 1 FROM public.namespaces); END;");
     assert!(
         refusal(&classified).contains("has no readable body"),
+        "{classified:?}"
+    );
+}
+
+/// A `BEGIN ATOMIC` body that always returns `true` admits every row, as `PostgreSQL`
+/// does, even though the call is not expanded.
+#[test]
+fn a_check_calling_a_constant_true_atomic_body_admits_every_row() {
+    let classified = check_calling("BEGIN ATOMIC SELECT true; END;");
+    assert!(
+        matches!(
+            classified.pattern,
+            PatternClass::P10ConstantBool(ConstantBool { value: true })
+        ),
         "{classified:?}"
     );
 }
